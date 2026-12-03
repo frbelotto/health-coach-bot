@@ -1,0 +1,39 @@
+from __future__ import annotations
+
+from pydantic_ai import Agent, BinaryContent
+
+from app.ai.factory import build_model
+from app.ai.models import IntentRoute
+from app.ai.prompts import ROUTER_SYSTEM_PROMPT
+from app.config import Settings
+
+
+def create_router_agent(settings: Settings) -> Agent[None, IntentRoute]:
+    return Agent(
+        model=build_model(settings),
+        output_type=IntentRoute,
+        system_prompt=ROUTER_SYSTEM_PROMPT,
+        output_retries=2,
+    )
+
+
+async def classify_intent(
+    settings: Settings,
+    *,
+    text: str | None = None,
+    audio_bytes: bytes | None = None,
+    audio_media_type: str = "audio/ogg",
+    agent: Agent[None, IntentRoute] | None = None,
+) -> IntentRoute:
+    """Classifica texto ou áudio solto entre registro, atualização de perfil ou conversa com Coach."""
+    router_agent = agent or create_router_agent(settings)
+    parts: list[str | BinaryContent] = []
+    if text:
+        parts.append(text)
+    if audio_bytes:
+        parts.append(BinaryContent(data=audio_bytes, media_type=audio_media_type))
+    if not parts:
+        parts.append("Olá")
+
+    result = await router_agent.run(parts)
+    return result.output

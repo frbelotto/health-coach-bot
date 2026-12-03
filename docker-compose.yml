@@ -1,0 +1,25 @@
+services:
+  health-coach:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: health-coach-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - DATABASE_PATH=/app/data/health_coach.db
+      - MEDIA_CACHE_DIR=/app/data/media_cache
+      - OAUTH_HOST=0.0.0.0
+      - OAUTH_PORT=8080
+    ports:
+      # Bind estrito em loopback: zero exposição pública. Acesso externo apenas via Tailscale Serve ou túnel SSH.
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

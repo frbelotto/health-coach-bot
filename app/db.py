@@ -1,0 +1,598 @@
+from __future__ import annotations
+
+import json
+import logging
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+import aiosqlite
+from cryptography.fernet import Fernet, InvalidToken
+
+logger = logging.getLogger(__name__)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(UTC).isoformat()
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+@dataclass(slots=True)
+class OAuthTokenRecord:
+    access_token: str
+    refresh_token: str
+    expires_at: datetime
+    refresh_issued_at: datetime
+    scope: str
+    expiry_alert_sent: bool
+
+
+@dataclass(slots=True)
+class MealDraftRecord:
+    id: int
+    telegram_user_id: int
+    chat_id: int
+    preview_message_id: int | None
+    status: str
+    granularity_mode: str
+    draft_json: str
+    message_history_json: str | None
+    media_paths: list[str]
+    created_at: datetime
+    updated_at: datetime
+    expires_at: datetime
+
+
+@dataclass(slots=True)
+class LoggedEntryRecord:
+    id: int
+    draft_id: int | None
+    telegram_user_id: int
+    data_type: str
+    resource_names: list[str]
+    summary_text: str
+    undone: bool
+    created_at: datetime
+
+
+@dataclass(slots=True)
+class UserProfileRecord:
+    telegram_user_id: int
+    goal: str
+    dietary_preferences: str
+    restrictions: str
+    notes: str
+    updated_at: datetime
+
+
+class Database:
+    """Camada de persistência assíncrona em SQLite."""
+
+    def __init__(self, db_path: Path, encryption_key: str = "") -> None:
+        self.db_path = db_path
+        self._fernet: Fernet | None = (
+            Fernet(encryption_key.encode("utf-8")) if encryption_key.strip() else None
+        )
+
+    def _encrypt(self, value: str) -> str:
+        if not self._fernet or not value:
+            return value
+        token = self._fernet.encrypt(value.encode("utf-8")).decode("utf-8")
+        return f"fernet:{token}"
+
+    def _decrypt(self, value: str) -> str:
+        if not value:
+            return value
+        if value.startswith("fernet:"):
+            if not self._fernet:
+                raise RuntimeError(
+                    "Token criptografado encontrado no SQLite, mas TOKEN_ENCRYPTION_KEY não está configurada."
+                )
+            raw = value.removeprefix("fernet:").encode("utf-8")
+            try:
+                return self._fernet.decrypt(raw).decode("utf-8")
+            except InvalidToken as exc:
+                raise RuntimeError("Falha ao descriptografar token com TOKEN_ENCRYPTION_KEY.") from exc
+        return value
+
+    @asynccontextmanager
+    async def _connect(self) -> AsyncIterator[aiosqlite.Connection]:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        async with aiosqlite.connect(self.db_path) as conn:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute("PRAGMA journal_mode=WAL;")
+            await conn.execute("PRAGMA foreign_keys=ON;")
+            yield conn
+
+    async def init(self) -> None:
+        async with self._connect() as conn:
+            await conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS oauth_tokens (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    access_token TEXT NOT NULL,
+                    refresh_token TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    refresh_issued_at TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    expiry_alert_sent INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS oauth_states (
+                    state TEXT PRIMARY KEY,
+                    expires_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS meal_drafts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    telegram_user_id INTEGER NOT NULL,
+                    chat_id INTEGER NOT NULL,
+                    preview_message_id INTEGER,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    granularity_mode TEXT NOT NULL DEFAULT 'auto',
+                    draft_json TEXT NOT NULL,
+                    message_history_json TEXT,
+                    media_paths_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_meal_drafts_user_status
+                    ON meal_drafts (telegram_user_id, status, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS logged_entries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    draft_id INTEGER,
+                    telegram_user_id INTEGER NOT NULL,
+                    data_type TEXT NOT NULL,
+                    resource_names_json TEXT NOT NULL,
+                    summary_text TEXT NOT NULL,
+                    undone INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (draft_id) REFERENCES meal_drafts(id) ON DELETE SET NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS user_profile (
+                    telegram_user_id INTEGER PRIMARY KEY,
+                    goal TEXT NOT NULL DEFAULT '',
+                    dietary_preferences TEXT NOT NULL DEFAULT '',
+                    restrictions TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS coach_messages (
+                    telegram_user_id INTEGER PRIMARY KEY,
+                    messages_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            await conn.commit()
+
+    # ------------------------------------------------------------------
+    # OAuth states & tokens
+    # ------------------------------------------------------------------
+    async def save_oauth_state(self, state: str, ttl_minutes: int = 15) -> None:
+        expires_at = _iso(_utc_now() + timedelta(minutes=ttl_minutes))
+        async with self._connect() as conn:
+            await conn.execute("DELETE FROM oauth_states WHERE expires_at < ?", (_iso(_utc_now()),))
+            await conn.execute(
+                "INSERT OR REPLACE INTO oauth_states (state, expires_at) VALUES (?, ?)",
+                (state, expires_at),
+            )
+            await conn.commit()
+
+    async def consume_oauth_state(self, state: str) -> bool:
+        now = _iso(_utc_now())
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT state, expires_at FROM oauth_states WHERE state = ?",
+                (state,),
+            )
+            row = await cur.fetchone()
+            if not row:
+                return False
+            await conn.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
+            await conn.commit()
+            return str(row["expires_at"]) >= now
+
+    async def save_oauth_tokens(
+        self,
+        *,
+        access_token: str,
+        refresh_token: str,
+        expires_in_seconds: int,
+        scope: str,
+        reset_refresh_issued_at: bool = True,
+    ) -> None:
+        now = _utc_now()
+        expires_at = now + timedelta(seconds=max(expires_in_seconds - 60, 30))
+        existing = await self.get_oauth_tokens()
+
+        if reset_refresh_issued_at or existing is None:
+            refresh_issued_at = now
+            expiry_alert_sent = 0
+        else:
+            refresh_issued_at = existing.refresh_issued_at
+            expiry_alert_sent = 1 if existing.expiry_alert_sent else 0
+
+        async with self._connect() as conn:
+            await conn.execute(
+                """
+                INSERT INTO oauth_tokens (
+                    id, access_token, refresh_token, expires_at,
+                    refresh_issued_at, scope, expiry_alert_sent, updated_at
+                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    access_token = excluded.access_token,
+                    refresh_token = excluded.refresh_token,
+                    expires_at = excluded.expires_at,
+                    refresh_issued_at = excluded.refresh_issued_at,
+                    scope = excluded.scope,
+                    expiry_alert_sent = excluded.expiry_alert_sent,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    self._encrypt(access_token),
+                    self._encrypt(refresh_token),
+                    _iso(expires_at),
+                    _iso(refresh_issued_at),
+                    scope,
+                    expiry_alert_sent,
+                    _iso(now),
+                ),
+            )
+            await conn.commit()
+
+    async def get_oauth_tokens(self) -> OAuthTokenRecord | None:
+        async with self._connect() as conn:
+            cur = await conn.execute("SELECT * FROM oauth_tokens WHERE id = 1")
+            row = await cur.fetchone()
+            if not row:
+                return None
+            return OAuthTokenRecord(
+                access_token=self._decrypt(str(row["access_token"])),
+                refresh_token=self._decrypt(str(row["refresh_token"])),
+                expires_at=_parse_iso(str(row["expires_at"])) or _utc_now(),
+                refresh_issued_at=_parse_iso(str(row["refresh_issued_at"])) or _utc_now(),
+                scope=str(row["scope"]),
+                expiry_alert_sent=bool(row["expiry_alert_sent"]),
+            )
+
+    async def mark_oauth_expiry_alert_sent(self) -> None:
+        async with self._connect() as conn:
+            await conn.execute("UPDATE oauth_tokens SET expiry_alert_sent = 1 WHERE id = 1")
+            await conn.commit()
+
+    # ------------------------------------------------------------------
+    # Meal drafts
+    # ------------------------------------------------------------------
+    async def create_meal_draft(
+        self,
+        *,
+        telegram_user_id: int,
+        chat_id: int,
+        granularity_mode: str,
+        draft_json: str,
+        message_history_json: str | None,
+        media_paths: list[str],
+        ttl_minutes: int = 30,
+    ) -> MealDraftRecord:
+        now = _utc_now()
+        expires_at = now + timedelta(minutes=ttl_minutes)
+        async with self._connect() as conn:
+            # Expira rascunhos anteriores ainda ativos deste usuário
+            await conn.execute(
+                """
+                UPDATE meal_drafts
+                SET status = 'expired', updated_at = ?
+                WHERE telegram_user_id = ? AND status = 'active'
+                """,
+                (_iso(now), telegram_user_id),
+            )
+            cur = await conn.execute(
+                """
+                INSERT INTO meal_drafts (
+                    telegram_user_id, chat_id, status, granularity_mode,
+                    draft_json, message_history_json, media_paths_json,
+                    created_at, updated_at, expires_at
+                ) VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    telegram_user_id,
+                    chat_id,
+                    granularity_mode,
+                    draft_json,
+                    message_history_json,
+                    json.dumps(media_paths),
+                    _iso(now),
+                    _iso(now),
+                    _iso(expires_at),
+                ),
+            )
+            draft_id = int(cur.lastrowid)
+            await conn.commit()
+        record = await self.get_meal_draft(draft_id)
+        assert record is not None
+        return record
+
+    def _row_to_draft(self, row: aiosqlite.Row) -> MealDraftRecord:
+        return MealDraftRecord(
+            id=int(row["id"]),
+            telegram_user_id=int(row["telegram_user_id"]),
+            chat_id=int(row["chat_id"]),
+            preview_message_id=(
+                int(row["preview_message_id"]) if row["preview_message_id"] is not None else None
+            ),
+            status=str(row["status"]),
+            granularity_mode=str(row["granularity_mode"]),
+            draft_json=str(row["draft_json"]),
+            message_history_json=(
+                str(row["message_history_json"]) if row["message_history_json"] else None
+            ),
+            media_paths=list(json.loads(str(row["media_paths_json"] or "[]"))),
+            created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
+            updated_at=_parse_iso(str(row["updated_at"])) or _utc_now(),
+            expires_at=_parse_iso(str(row["expires_at"])) or _utc_now(),
+        )
+
+    async def get_meal_draft(self, draft_id: int) -> MealDraftRecord | None:
+        async with self._connect() as conn:
+            cur = await conn.execute("SELECT * FROM meal_drafts WHERE id = ?", (draft_id,))
+            row = await cur.fetchone()
+            return self._row_to_draft(row) if row else None
+
+    async def get_active_meal_draft(self, telegram_user_id: int) -> MealDraftRecord | None:
+        now = _iso(_utc_now())
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                """
+                SELECT * FROM meal_drafts
+                WHERE telegram_user_id = ? AND status = 'active' AND expires_at > ?
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                (telegram_user_id, now),
+            )
+            row = await cur.fetchone()
+            return self._row_to_draft(row) if row else None
+
+    async def update_meal_draft(
+        self,
+        draft_id: int,
+        *,
+        preview_message_id: int | None = None,
+        status: str | None = None,
+        granularity_mode: str | None = None,
+        draft_json: str | None = None,
+        message_history_json: str | None = None,
+        media_paths: list[str] | None = None,
+        ttl_minutes: int | None = None,
+    ) -> None:
+        fields: list[str] = ["updated_at = ?"]
+        now = _utc_now()
+        values: list[Any] = [_iso(now)]
+
+        if preview_message_id is not None:
+            fields.append("preview_message_id = ?")
+            values.append(preview_message_id)
+        if status is not None:
+            fields.append("status = ?")
+            values.append(status)
+        if granularity_mode is not None:
+            fields.append("granularity_mode = ?")
+            values.append(granularity_mode)
+        if draft_json is not None:
+            fields.append("draft_json = ?")
+            values.append(draft_json)
+        if message_history_json is not None:
+            fields.append("message_history_json = ?")
+            values.append(message_history_json)
+        if media_paths is not None:
+            fields.append("media_paths_json = ?")
+            values.append(json.dumps(media_paths))
+        if ttl_minutes is not None:
+            fields.append("expires_at = ?")
+            values.append(_iso(now + timedelta(minutes=ttl_minutes)))
+
+        values.append(draft_id)
+        sql = f"UPDATE meal_drafts SET {', '.join(fields)} WHERE id = ?"
+        async with self._connect() as conn:
+            await conn.execute(sql, values)
+            await conn.commit()
+
+    async def expire_and_collect_stale_media(self) -> list[str]:
+        """Marca rascunhos vencidos como 'expired' e retorna paths de mídia para exclusão."""
+        now = _iso(_utc_now())
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                """
+                SELECT id, media_paths_json FROM meal_drafts
+                WHERE (status = 'active' AND expires_at <= ?)
+                   OR (status IN ('saved', 'cancelled', 'expired') AND media_paths_json != '[]')
+                """,
+                (now,),
+            )
+            rows = await cur.fetchall()
+            paths: list[str] = []
+            ids: list[int] = []
+            for row in rows:
+                ids.append(int(row["id"]))
+                paths.extend(json.loads(str(row["media_paths_json"] or "[]")))
+
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                await conn.execute(
+                    f"""
+                    UPDATE meal_drafts
+                    SET status = CASE WHEN status = 'active' THEN 'expired' ELSE status END,
+                        media_paths_json = '[]',
+                        updated_at = ?
+                    WHERE id IN ({placeholders})
+                    """,
+                    [now, *ids],
+                )
+                await conn.commit()
+            return paths
+
+    # ------------------------------------------------------------------
+    # Logged entries (Undo support)
+    # ------------------------------------------------------------------
+    async def create_logged_entry(
+        self,
+        *,
+        draft_id: int | None,
+        telegram_user_id: int,
+        data_type: str,
+        resource_names: list[str],
+        summary_text: str,
+    ) -> LoggedEntryRecord:
+        now = _utc_now()
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO logged_entries (
+                    draft_id, telegram_user_id, data_type,
+                    resource_names_json, summary_text, undone, created_at
+                ) VALUES (?, ?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    draft_id,
+                    telegram_user_id,
+                    data_type,
+                    json.dumps(resource_names),
+                    summary_text,
+                    _iso(now),
+                ),
+            )
+            entry_id = int(cur.lastrowid)
+            await conn.commit()
+        entry = await self.get_logged_entry(entry_id)
+        assert entry is not None
+        return entry
+
+    async def get_logged_entry(self, entry_id: int) -> LoggedEntryRecord | None:
+        async with self._connect() as conn:
+            cur = await conn.execute("SELECT * FROM logged_entries WHERE id = ?", (entry_id,))
+            row = await cur.fetchone()
+            if not row:
+                return None
+            return LoggedEntryRecord(
+                id=int(row["id"]),
+                draft_id=int(row["draft_id"]) if row["draft_id"] is not None else None,
+                telegram_user_id=int(row["telegram_user_id"]),
+                data_type=str(row["data_type"]),
+                resource_names=list(json.loads(str(row["resource_names_json"]))),
+                summary_text=str(row["summary_text"]),
+                undone=bool(row["undone"]),
+                created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
+            )
+
+    async def mark_logged_entry_undone(self, entry_id: int) -> None:
+        async with self._connect() as conn:
+            await conn.execute("UPDATE logged_entries SET undone = 1 WHERE id = ?", (entry_id,))
+            await conn.commit()
+
+    # ------------------------------------------------------------------
+    # User profile & Coach short memory
+    # ------------------------------------------------------------------
+    async def get_user_profile(self, telegram_user_id: int) -> UserProfileRecord | None:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM user_profile WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            row = await cur.fetchone()
+            if not row:
+                return None
+            return UserProfileRecord(
+                telegram_user_id=int(row["telegram_user_id"]),
+                goal=str(row["goal"]),
+                dietary_preferences=str(row["dietary_preferences"]),
+                restrictions=str(row["restrictions"]),
+                notes=str(row["notes"]),
+                updated_at=_parse_iso(str(row["updated_at"])) or _utc_now(),
+            )
+
+    async def upsert_user_profile(
+        self,
+        telegram_user_id: int,
+        *,
+        goal: str | None = None,
+        dietary_preferences: str | None = None,
+        restrictions: str | None = None,
+        notes: str | None = None,
+    ) -> UserProfileRecord:
+        existing = await self.get_user_profile(telegram_user_id)
+        now = _iso(_utc_now())
+        new_goal = goal if goal is not None else (existing.goal if existing else "")
+        new_prefs = (
+            dietary_preferences
+            if dietary_preferences is not None
+            else (existing.dietary_preferences if existing else "")
+        )
+        new_restr = (
+            restrictions
+            if restrictions is not None
+            else (existing.restrictions if existing else "")
+        )
+        new_notes = notes if notes is not None else (existing.notes if existing else "")
+
+        async with self._connect() as conn:
+            await conn.execute(
+                """
+                INSERT INTO user_profile (
+                    telegram_user_id, goal, dietary_preferences, restrictions, notes, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(telegram_user_id) DO UPDATE SET
+                    goal = excluded.goal,
+                    dietary_preferences = excluded.dietary_preferences,
+                    restrictions = excluded.restrictions,
+                    notes = excluded.notes,
+                    updated_at = excluded.updated_at
+                """,
+                (telegram_user_id, new_goal, new_prefs, new_restr, new_notes, now),
+            )
+            await conn.commit()
+        profile = await self.get_user_profile(telegram_user_id)
+        assert profile is not None
+        return profile
+
+    async def get_coach_messages_json(self, telegram_user_id: int) -> str | None:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT messages_json FROM coach_messages WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            row = await cur.fetchone()
+            return str(row["messages_json"]) if row else None
+
+    async def save_coach_messages_json(self, telegram_user_id: int, messages_json: str) -> None:
+        async with self._connect() as conn:
+            await conn.execute(
+                """
+                INSERT INTO coach_messages (telegram_user_id, messages_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(telegram_user_id) DO UPDATE SET
+                    messages_json = excluded.messages_json,
+                    updated_at = excluded.updated_at
+                """,
+                (telegram_user_id, messages_json, _iso(_utc_now())),
+            )
+            await conn.commit()
