@@ -4,7 +4,6 @@ import html
 import logging
 import uuid
 from datetime import datetime
-from pathlib import Path
 
 from telegram import Update
 from telegram.constants import ChatAction

@@ -13,7 +13,7 @@ def create_router_agent(settings: Settings) -> Agent[None, IntentRoute]:
         model=build_model(settings),
         output_type=IntentRoute,
         system_prompt=ROUTER_SYSTEM_PROMPT,
-        output_retries=2,
+        retries=2,
     )
 
 

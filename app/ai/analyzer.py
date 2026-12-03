@@ -32,7 +32,7 @@ def create_analyzer_agent(settings: Settings) -> Agent[None, MealAnalysisResult]
         model=build_model(settings),
         output_type=MealAnalysisResult,
         system_prompt=ANALYZER_SYSTEM_PROMPT,
-        output_retries=2,
+        retries=2,
     )
 
 
