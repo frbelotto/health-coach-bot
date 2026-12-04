@@ -9,9 +9,8 @@ from app.config import Settings
 
 
 def ensure_provider_env(settings: Settings) -> None:
-    """Garante que variáveis de ambiente esperadas pelos provedores (GOOGLE_API_KEY / GEMINI_API_KEY) estejam populadas."""
-    if settings.gemini_api_key:
-        os.environ.setdefault("GOOGLE_API_KEY", settings.gemini_api_key)
+    """Ensure the Gemini API key is exported without setting both GOOGLE_API_KEY and GEMINI_API_KEY."""
+    if settings.gemini_api_key and not os.environ.get("GOOGLE_API_KEY"):
         os.environ.setdefault("GEMINI_API_KEY", settings.gemini_api_key)
 
 

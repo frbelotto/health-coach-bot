@@ -4,7 +4,7 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import httpx
+import httpx2
 import pytest
 
 from app.config import Settings
@@ -73,17 +73,17 @@ async def test_client_create_delete_and_range_summary(tmp_path: Path) -> None:
 
     calls: list[tuple[str, str]] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         calls.append((request.method, request.url.path))
         if request.url.path.endswith("/nutrition-log/dataPoints") and request.method == "POST":
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={"done": True, "response": {"name": "users/me/dataTypes/nutrition-log/dataPoints/dp-1"}},
             )
         if request.url.path.endswith("/nutrition-log/dataPoints:batchDelete"):
-            return httpx.Response(200, json={"done": True, "response": {}})
+            return httpx2.Response(200, json={"done": True, "response": {}})
         if request.url.path.endswith("/nutrition-log/dataPoints:dailyRollUp"):
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "rollupDataPoints": [
@@ -100,7 +100,7 @@ async def test_client_create_delete_and_range_summary(tmp_path: Path) -> None:
                 },
             )
         if request.url.path.endswith("/hydration-log/dataPoints:dailyRollUp"):
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "rollupDataPoints": [
@@ -112,7 +112,7 @@ async def test_client_create_delete_and_range_summary(tmp_path: Path) -> None:
                 },
             )
         if request.url.path.endswith("/steps/dataPoints:dailyRollUp"):
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "rollupDataPoints": [
@@ -124,9 +124,9 @@ async def test_client_create_delete_and_range_summary(tmp_path: Path) -> None:
                 },
             )
         if request.url.path.endswith("/active-energy-burned/dataPoints:dailyRollUp"):
-            return httpx.Response(200, json={"rollupDataPoints": []})
+            return httpx2.Response(200, json={"rollupDataPoints": []})
         if request.url.path.endswith("/sleep/dataPoints:reconcile"):
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "dataPoints": [
@@ -144,7 +144,7 @@ async def test_client_create_delete_and_range_summary(tmp_path: Path) -> None:
                 },
             )
         if request.url.path.endswith("/exercise/dataPoints:reconcile"):
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "dataPoints": [
@@ -160,10 +160,10 @@ async def test_client_create_delete_and_range_summary(tmp_path: Path) -> None:
                     ]
                 },
             )
-        return httpx.Response(404, json={"error": "not mocked"})
+        return httpx2.Response(404, json={"error": "not mocked"})
 
-    transport = httpx.MockTransport(handler)
-    async with httpx.AsyncClient(transport=transport) as http_client:
+    transport = httpx2.MockTransport(handler)
+    async with httpx2.AsyncClient(transport=transport) as http_client:
         settings = Settings(database_path=tmp_path / "test.db")
         gh = GoogleHealthClient(settings, db, http_client=http_client)
 
