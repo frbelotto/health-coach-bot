@@ -100,7 +100,11 @@ def format_daily_summary(summary: DailyHealthSummary) -> str:
     return "\n".join(lines)
 
 
-def format_profile(profile: UserProfileRecord | None) -> str:
+def format_profile(
+    profile: UserProfileRecord | None,
+    *,
+    active_language: str | None = None,
+) -> str:
     """Format the user's optional Coach profile in Telegram-safe HTML."""
     if not profile:
         return (
@@ -110,9 +114,10 @@ def format_profile(profile: UserProfileRecord | None) -> str:
             "or use <code>/profile clear</code> to reset."
         )
 
+    display_lang = (profile.preferred_language or active_language or "").strip()
     lang_line = (
-        f"🌐 <b>AI Language:</b> {html.escape(profile.preferred_language)}\n"
-        if profile.preferred_language
+        f"🌐 <b>AI Language:</b> {html.escape(display_lang)}\n"
+        if display_lang
         else ""
     )
     return (

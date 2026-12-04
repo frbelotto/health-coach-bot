@@ -60,5 +60,7 @@ def build_coach_system_prompt(language: str) -> str:
         f"{COACH_SYSTEM_PROMPT}\n\n"
         f"Language & Formatting:\n"
         f"- Always respond in {lang}, concisely for mobile Telegram reading.\n"
+        f"- When calling `update_user_profile_context`, write the profile fields "
+        f"(`goal`, `dietary_preferences`, `restrictions`, `notes`) in {lang}.\n"
         f"- Always query Google Health tools first and never fabricate numbers."
     )

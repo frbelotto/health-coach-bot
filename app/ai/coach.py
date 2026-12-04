@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 
+from pydantic import BaseModel, Field
 from pydantic_ai import Agent, BinaryContent, RunContext
 from pydantic_ai.messages import (
     ModelMessage,
@@ -21,6 +23,109 @@ from app.google_health.client import GoogleHealthAuthError, GoogleHealthClient
 from app.google_health.queries import get_daily_summary, get_health_range_summary
 
 OMITTED_MEDIA_PLACEHOLDER = "[Audio/media attachment omitted from history]"
+logger = logging.getLogger(__name__)
+_PROFILE_TEXT_CACHE: dict[tuple[str, str], str] = {}
+_MAX_PROFILE_CACHE_SIZE = 64
+
+
+class TranslatedProfileFields(BaseModel):
+    """Structured translation of persisted user profile fields."""
+
+    goal: str = Field(default="", description="Translated user fitness or health goal.")
+    dietary_preferences: str = Field(default="", description="Translated dietary preferences.")
+    restrictions: str = Field(default="", description="Translated dietary restrictions.")
+    notes: str = Field(default="", description="Translated personal notes.")
+
+
+def _is_english_language(language: str) -> bool:
+    """Return True when the configured language is English or unset."""
+    normalized = language.strip().lower()
+    return (
+        not normalized
+        or normalized == "en"
+        or normalized.startswith("en-")
+        or normalized.startswith("en_")
+        or normalized.startswith("english")
+    )
+
+
+async def translate_profile_fields(
+    settings: Settings,
+    *,
+    goal: str,
+    dietary_preferences: str,
+    restrictions: str,
+    notes: str,
+    target_language: str,
+    agent: Agent[None, TranslatedProfileFields] | None = None,
+) -> TranslatedProfileFields:
+    """Translate non-empty user profile fields into target_language."""
+    if not any(field.strip() for field in (goal, dietary_preferences, restrictions, notes)):
+        return TranslatedProfileFields()
+
+    translator = agent or Agent(
+        model=build_model(settings),
+        output_type=TranslatedProfileFields,
+        system_prompt=(
+            "You translate short user health profile fields accurately. "
+            "Translate each non-empty field into the requested target language, "
+            "preserving meaning and keeping empty fields as empty strings."
+        ),
+        retries=1,
+    )
+    prompt = (
+        f"Target language: {target_language}\n"
+        f"goal: {goal}\n"
+        f"dietary_preferences: {dietary_preferences}\n"
+        f"restrictions: {restrictions}\n"
+        f"notes: {notes}"
+    )
+    result = await translator.run(prompt)
+    return result.output
+
+
+async def localize_profile_message(
+    settings: Settings,
+    html_text: str,
+    language: str,
+    *,
+    agent: Agent[None, str] | None = None,
+) -> str:
+    """Translate a Telegram HTML profile message into language with in-memory caching and English fallback."""
+    if _is_english_language(language):
+        return html_text
+
+    cache_key = (language.strip().lower(), html_text)
+    cached = _PROFILE_TEXT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    translator = agent or Agent(
+        model=build_model(settings),
+        output_type=str,
+        system_prompt=(
+            "You translate short Telegram HTML messages accurately. "
+            "Preserve all Telegram HTML tags (<b>, <i>, <code>), emojis, line breaks, "
+            "and literal slash commands such as `/profile clear` verbatim. "
+            "Return only the translated HTML text with no markdown code fences."
+        ),
+        retries=1,
+    )
+    try:
+        result = await translator.run(
+            f"Translate this Telegram HTML message into {language}:\n\n{html_text}"
+        )
+        translated = result.output.strip()
+        if not translated:
+            return html_text
+    except Exception as exc:
+        logger.warning("Could not localize profile message to %s: %s", language, exc)
+        return html_text
+
+    if len(_PROFILE_TEXT_CACHE) >= _MAX_PROFILE_CACHE_SIZE:
+        _PROFILE_TEXT_CACHE.clear()
+    _PROFILE_TEXT_CACHE[cache_key] = translated
+    return translated
 
 
 @dataclass(slots=True)
