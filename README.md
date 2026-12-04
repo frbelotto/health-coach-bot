@@ -8,8 +8,8 @@ A private, single-user personal health assistant on **Telegram**, integrated wit
 - **Interactive Preview & Conversational Refinement:** Every AI-parsed entry creates a draft with inline buttons (**Save to Google Health**, **Toggle Split/Merge**, **Cancel**) and supports follow-up text or voice refinements (portions, ingredients, timestamp, meal type).
 - **Atomic Rollback & Post-Save Undo:** If a multi-entry save partially fails, already-created Google Health records are automatically rolled back via `:batchDelete`. Saved entries also include an inline **Undo** button.
 - **Data-Backed Health Coach:** Ask questions about your nutrition, hydration, steps, active energy, workouts, and sleep. The Coach queries Google Health API v4 in parallel and maintains a sanitized short-term conversation window in SQLite alongside an optional user profile (`/profile`).
-- **Quota-Saving Deterministic Commands:** `/today`, `/water`, `/profile`, and `/language` execute directly without consuming AI tokens. Automatic model fallback (`FallbackModel`) handles rate limits (`429`) seamlessly.
-- **Multilingual AI, English UI:** Bot commands, buttons, and system messages use clean English, while AI analysis and coaching respond in your configured language (`BOT_LANGUAGE` or `/language`, e.g., `en-US`, `pt-BR`, `es-ES`).
+- **Quota-Saving Deterministic Commands:** `/today`, `/profile`, and `/language` execute directly without consuming AI tokens (`/profile` localizes and caches its output when a non-English language is active). Automatic model fallback (`FallbackModel`) handles rate limits (`429`) seamlessly.
+- **Multilingual AI, English UI:** Bot commands, buttons, and system messages use clean English, while AI analysis, coaching, and `/profile` content adapt to your configured language (`BOT_LANGUAGE` or `/language`, e.g., `en-US`, `pt-BR`, `es-ES`).
 - **Proactive Background Jobs:** Periodic cleanup of expired drafts and cached media, 6th-day OAuth renewal reminders for Google Cloud *Testing* mode, and scheduled weekly health summaries.
 - **Privacy & Zero Public Ports:** Restricted to a single `ALLOWED_TELEGRAM_USER_ID`, uses Telegram *long polling*, binds the OAuth callback server to `127.0.0.1:8080` (exposed privately via Tailscale Serve or SSH tunnel), and supports Fernet encryption at rest for OAuth refresh tokens.
 
@@ -33,10 +33,9 @@ A private, single-user personal health assistant on **Telegram**, integrated wit
 | `/auth` | Generate Google Health OAuth 2.0 authorization links | No |
 | `/authcode <code>` | Exchange a manual OAuth authorization code (headless fallback) | No |
 | `/today` | Show today's nutrition, hydration, steps, active energy, and sleep summary | No |
-| `/water <ml>` | Log water intake directly (e.g., `/water 500`) | No |
 | `/summary` | Generate an on-demand 7-day Coach health summary | Yes |
-| `/profile` | View or update your goal, dietary preferences, and restrictions | No |
-| `/language [code]` | View or set your preferred AI response language (e.g., `/language en-US`, `/language pt-BR`) | No |
+| `/profile` | View or clear your goal, dietary preferences, and restrictions (localized to your active language) | Cached |
+| `/language [code]` | View or set your preferred AI language (translates stored profile fields if present) | No |
 
 ## Quick Start
 
