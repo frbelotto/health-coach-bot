@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import logging
 import secrets
 from urllib.parse import urlencode
@@ -23,9 +24,27 @@ GOOGLE_HEALTH_SCOPES = [
     "https://www.googleapis.com/auth/googlehealth.sleep.readonly",
 ]
 
+OAUTH_SECURITY_HEADERS = {
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+
+
+def _extract_oauth_error_code(resp: httpx2.Response) -> str:
+    """Extract only the safe OAuth error code from a token endpoint error response."""
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict) and payload.get("error"):
+            return str(payload["error"])
+    except Exception:
+        pass
+    return "unknown_error"
+
 
 async def build_authorization_url(settings: Settings, db: Database) -> str:
-    """Gera a URL OAuth 2.0 com proteção anti-CSRF via state persistido no SQLite."""
+    """Build OAuth 2.0 authorization URL with anti-CSRF state persisted in SQLite."""
     state = secrets.token_urlsafe(24)
     await db.save_oauth_state(state, ttl_minutes=15)
 
@@ -49,11 +68,11 @@ async def exchange_code_for_tokens(
     db: Database,
     http_client: httpx2.AsyncClient | None = None,
 ) -> None:
-    """Troca authorization_code por access_token + refresh_token e salva no SQLite."""
+    """Exchange authorization_code for access_token + refresh_token and persist in SQLite."""
     payload = {
         "code": code.strip(),
         "client_id": settings.google_client_id,
-        "client_secret": settings.google_client_secret,
+        "client_secret": settings.google_client_secret.get_secret_value(),
         "redirect_uri": settings.google_redirect_uri,
         "grant_type": "authorization_code",
     }
@@ -63,10 +82,15 @@ async def exchange_code_for_tokens(
     try:
         resp = await client.post(GOOGLE_TOKEN_URL, data=payload)
         if resp.status_code >= 400:
-            logger.error("Erro na troca de código OAuth (%s): %s", resp.status_code, resp.text)
+            error_code = _extract_oauth_error_code(resp)
+            logger.error(
+                "OAuth authorization code exchange failed (status=%s, error=%s)",
+                resp.status_code,
+                error_code,
+            )
             raise HTTPException(
                 status_code=400,
-                detail=f"Falha ao trocar authorization_code: {resp.text}",
+                detail="Failed to exchange authorization code with Google OAuth.",
             )
         data = resp.json()
     finally:
@@ -79,7 +103,7 @@ async def exchange_code_for_tokens(
     scope = str(data.get("scope", " ".join(GOOGLE_HEALTH_SCOPES)))
 
     if not access_token:
-        raise HTTPException(status_code=400, detail="Resposta OAuth sem access_token.")
+        raise HTTPException(status_code=400, detail="OAuth response did not include access_token.")
 
     if not refresh_token:
         existing = await db.get_oauth_tokens()
@@ -88,7 +112,7 @@ async def exchange_code_for_tokens(
         else:
             raise HTTPException(
                 status_code=400,
-                detail="Google não retornou refresh_token. Refaça com prompt=consent.",
+                detail="Google did not return a refresh_token. Retry with prompt=consent.",
             )
 
     await db.save_oauth_tokens(
@@ -101,7 +125,7 @@ async def exchange_code_for_tokens(
 
 
 def create_oauth_app(settings: Settings, db: Database) -> FastAPI:
-    """Cria a aplicação FastAPI local (escutando apenas via Tailscale / loopback)."""
+    """Create local FastAPI OAuth app (exposed only via Tailscale Serve or loopback)."""
     app = FastAPI(title="Mini Health Coach OAuth", docs_url=None, redoc_url=None)
 
     @app.get("/healthz")
@@ -110,10 +134,10 @@ def create_oauth_app(settings: Settings, db: Database) -> FastAPI:
 
     @app.get("/oauth/start")
     async def oauth_start() -> RedirectResponse:
-        if not settings.google_client_id or not settings.google_client_secret:
+        if not settings.google_client_id or not settings.google_client_secret.get_secret_value():
             raise HTTPException(
                 status_code=500,
-                detail="GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET não configurados.",
+                detail="GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET are not configured.",
             )
         url = await build_authorization_url(settings, db)
         return RedirectResponse(url=url)
@@ -125,32 +149,35 @@ def create_oauth_app(settings: Settings, db: Database) -> FastAPI:
         error: str | None = Query(default=None),
     ) -> HTMLResponse:
         if error:
+            escaped_error = html.escape(error)
             return HTMLResponse(
                 content=(
-                    "<h2>Autorização cancelada ou negada</h2>"
-                    f"<p>Erro informado pelo Google: <code>{error}</code></p>"
-                    "<p>Volte ao Telegram e use <code>/auth</code> para tentar novamente.</p>"
+                    "<h2>Authorization cancelled or denied</h2>"
+                    f"<p>Error reported by Google: <code>{escaped_error}</code></p>"
+                    "<p>Return to Telegram and run <code>/auth</code> to try again.</p>"
                 ),
                 status_code=400,
+                headers=OAUTH_SECURITY_HEADERS,
             )
 
         if not code or not state:
-            raise HTTPException(status_code=400, detail="Parâmetros code/state ausentes.")
+            raise HTTPException(status_code=400, detail="Missing code/state query parameters.")
 
         valid_state = await db.consume_oauth_state(state)
         if not valid_state:
-            raise HTTPException(status_code=400, detail="State inválido ou expirado.")
+            raise HTTPException(status_code=400, detail="Invalid or expired OAuth state.")
 
         await exchange_code_for_tokens(code=code, settings=settings, db=db)
 
         return HTMLResponse(
             content=(
                 "<html><body style='font-family: -apple-system, sans-serif; padding: 24px;'>"
-                "<h2>✅ Google Health conectado!</h2>"
-                "<p>Os tokens foram salvos com segurança na sua VPS.</p>"
-                "<p>Você já pode fechar esta aba e voltar para o Telegram.</p>"
+                "<h2>✅ Google Health connected!</h2>"
+                "<p>Your tokens have been securely stored on your server.</p>"
+                "<p>You can now close this tab and return to Telegram.</p>"
                 "</body></html>"
-            )
+            ),
+            headers=OAUTH_SECURITY_HEADERS,
         )
 
     return app

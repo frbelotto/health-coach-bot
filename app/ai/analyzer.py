@@ -9,12 +9,12 @@ from pydantic_ai.messages import ModelMessagesTypeAdapter
 
 from app.ai.factory import build_model
 from app.ai.models import MealAnalysisResult
-from app.ai.prompts import ANALYZER_SYSTEM_PROMPT
+from app.ai.prompts import build_analyzer_system_prompt
 from app.config import Settings
 
 
 def optimize_image_bytes(raw_bytes: bytes, max_side: int = 1280, quality: int = 85) -> bytes:
-    """Redimensiona e normaliza orientação EXIF de fotos do iPhone para economizar tokens."""
+    """Resize and normalize EXIF orientation of photos to save tokens."""
     with Image.open(io.BytesIO(raw_bytes)) as img:
         img = ImageOps.exif_transpose(img)
         if img.mode not in ("RGB", "L"):
@@ -27,11 +27,17 @@ def optimize_image_bytes(raw_bytes: bytes, max_side: int = 1280, quality: int = 
         return out.getvalue()
 
 
-def create_analyzer_agent(settings: Settings) -> Agent[None, MealAnalysisResult]:
+def create_analyzer_agent(
+    settings: Settings,
+    *,
+    language: str | None = None,
+) -> Agent[None, MealAnalysisResult]:
+    """Create the Pydantic AI agent responsible for meal and hydration analysis."""
+    active_language = language or settings.bot_language
     return Agent(
         model=build_model(settings),
         output_type=MealAnalysisResult,
-        system_prompt=ANALYZER_SYSTEM_PROMPT,
+        system_prompt=build_analyzer_system_prompt(active_language),
         retries=2,
     )
 
@@ -44,17 +50,18 @@ async def analyze_new_meal(
     image_bytes: bytes | None = None,
     audio_bytes: bytes | None = None,
     audio_media_type: str = "audio/ogg",
+    language: str | None = None,
     agent: Agent[None, MealAnalysisResult] | None = None,
 ) -> tuple[MealAnalysisResult, str]:
-    """Analisa uma nova refeição (foto/áudio/texto) e retorna (resultado, message_history_json)."""
-    analyzer = agent or create_analyzer_agent(settings)
+    """Analyze a new meal (photo/audio/text) and return (result, message_history_json)."""
+    analyzer = agent or create_analyzer_agent(settings, language=language)
     context_header = (
-        f"Horário atual do usuário: {now_local.isoformat()} "
-        f"(fuso horário: {settings.user_timezone})."
+        f"User current local time: {now_local.isoformat()} "
+        f"(timezone: {settings.user_timezone})."
     )
     parts: list[str | BinaryContent] = [context_header]
     if caption_or_text:
-        parts.append(f"Texto/legenda do usuário: {caption_or_text}")
+        parts.append(f"User text/caption: {caption_or_text}")
     if image_bytes:
         parts.append(BinaryContent(data=image_bytes, media_type="image/jpeg"))
     if audio_bytes:
@@ -74,10 +81,11 @@ async def refine_meal(
     refinement_text: str | None = None,
     audio_bytes: bytes | None = None,
     audio_media_type: str = "audio/ogg",
+    language: str | None = None,
     agent: Agent[None, MealAnalysisResult] | None = None,
 ) -> tuple[MealAnalysisResult, str]:
-    """Refina um rascunho existente mantendo o histórico da conversa e mídia ativa."""
-    analyzer = agent or create_analyzer_agent(settings)
+    """Refine an existing meal draft while preserving conversation history and active media."""
+    analyzer = agent or create_analyzer_agent(settings, language=language)
     history = (
         ModelMessagesTypeAdapter.validate_json(previous_history_json.encode("utf-8"))
         if previous_history_json
@@ -86,13 +94,13 @@ async def refine_meal(
 
     parts: list[str | BinaryContent] = [
         (
-            f"Horário atual: {now_local.isoformat()} ({settings.user_timezone}). "
-            f"Rascunho atual JSON: {current_draft.model_dump_json()}. "
-            "Aplique o ajuste solicitado pelo usuário mantendo os demais dados consistentes."
+            f"Current local time: {now_local.isoformat()} ({settings.user_timezone}). "
+            f"Current draft JSON: {current_draft.model_dump_json()}. "
+            "Apply the user's requested adjustment while keeping all other details consistent."
         )
     ]
     if refinement_text:
-        parts.append(f"Ajuste do usuário: {refinement_text}")
+        parts.append(f"User adjustment: {refinement_text}")
     if audio_bytes:
         parts.append(BinaryContent(data=audio_bytes, media_type=audio_media_type))
 

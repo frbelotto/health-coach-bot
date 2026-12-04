@@ -1,0 +1,368 @@
+# Architecture — Mini Health Coach (`health-coach-bot`)
+
+This document describes the functional, data, security, and deployment architecture of **Mini Health Coach**, a private single-user health assistant that connects **Telegram**, **Pydantic AI**, and the **Google Health API v4**.
+
+---
+
+## 1. Overview & Design Principles
+
+| Principle | Implementation | Rationale |
+| --- | --- | --- |
+| **Single-User Private Assistant** | Every Telegram update and callback is gated by `ALLOWED_TELEGRAM_USER_ID`; all other users are ignored. | Eliminates multi-tenant complexity and prevents unauthorized access to personal health data. |
+| **Zero Exposed Public Ports** | Telegram uses outbound *long polling*; FastAPI OAuth binds to `127.0.0.1:8080` and is reached privately via **Tailscale Serve** or SSH tunnel. | Removes the need for public DNS, TLS certificate management, or firewall ingress rules on the VPS. |
+| **Provider-Agnostic AI** | Built on **Pydantic AI** using `<provider>:<model>` identifiers and `FallbackModel`. | Allows switching LLM providers or models via `.env` without changing application logic. |
+| **Quota-Saving Deterministic Paths** | `/today`, `/water`, `/profile`, and `/language` bypass LLMs completely; photos are EXIF-normalized and resized to `1280px` JPEG. | Preserves Free Tier LLM quotas and keeps common operations instantaneous. |
+| **English UI + Universal AI Language** | Bot commands, inline buttons, and system messages use consistent EN-US, while AI prompts inject the user's configured language (`BOT_LANGUAGE` or `user_profile.preferred_language`). | Keeps the codebase and UI uniform for open-source contributors while supporting any spoken language for meal logging and coaching. |
+
+---
+
+## 2. System Context & Component Diagram
+
+```mermaid
+flowchart LR
+    User["Telegram User (Phone or Desktop)"]
+    TG["Telegram Bot API"]
+    Tailnet["Tailscale Serve (Private HTTPS)"]
+    GAuth["Google OAuth 2.0"]
+    GHealth["Google Health API v4"]
+    LLM["LLM Provider (Gemini / Fallback)"]
+
+    subgraph Host["VPS / Docker Container"]
+        Main["app.main (Asyncio Runner)"]
+        Bot["app.telegram (Handlers, Callbacks, JobQueue)"]
+        AI["app.ai (Router, Analyzer, Coach, Factory)"]
+        GH["app.google_health (Client, Queries, Models)"]
+        OAuth["app.oauth_server (FastAPI on 127.0.0.1:8080)"]
+        DB[("SQLite WAL + Media Cache")]
+    end
+
+    User -->|"Messages, Photos, Voice, Commands"| TG
+    TG <-->|"Outbound Long Polling"| Bot
+    User -->|"OAuth Consent Redirect"| Tailnet
+    Tailnet -->|"Private Loopback Proxy"| OAuth
+    OAuth <-->|"Auth Code & Token Exchange"| GAuth
+    Main --> Bot
+    Main --> OAuth
+    Bot --> AI
+    Bot --> GH
+    Bot --> DB
+    AI -->|"Structured Output & Tools"| LLM
+    AI --> GH
+    GH <-->|"REST API (Bearer Token)"| GHealth
+    OAuth --> DB
+    GH --> DB
+```
+
+---
+
+## 3. End-to-End Functional Flows
+
+### 3.1 Meal Logging, Refinement, Atomic Rollback & Undo
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant TG as Telegram Handlers
+    participant AI as Meal Analyzer
+    participant DB as SQLite
+    participant GH as Google Health API
+
+    User->>TG: Send meal photo / voice / text
+    TG->>TG: Resize photo (max 1280px) & cache locally
+    TG->>AI: analyze_new_meal (media + active language)
+    AI-->>TG: MealAnalysisResult + message_history_json
+    TG->>DB: Insert meal_drafts (status=active)
+    TG-->>User: Preview + [Save] [Toggle Split/Merge] [Cancel]
+
+    opt Iterative Refinement
+        User->>TG: Reply with text or voice adjustment
+        TG->>AI: refine_meal (previous_history_json + current_draft)
+        AI-->>TG: Updated MealAnalysisResult + history
+        TG->>DB: Update active draft
+        TG-->>User: Updated preview
+    end
+
+    User->>TG: Tap [Save to Google Health]
+    TG->>GH: create_nutrition_log / create_hydration_log
+    alt Partial Failure (e.g. 2nd item fails)
+        GH-->>TG: Error on subsequent item
+        TG->>GH: batch_delete(created_resource_names)
+        TG-->>User: Sanitized rollback error message
+    else All Entries Created
+        TG->>DB: Mark draft saved + insert logged_entries
+        TG->>TG: Delete cached media files
+        TG-->>User: Saved confirmation + [Undo] button
+    end
+
+    opt Post-Save Undo
+        User->>TG: Tap [Undo]
+        TG->>GH: batch_delete(logged_entries.resource_names)
+        TG->>DB: Mark logged_entries undone=1
+        TG-->>User: Entry removed confirmation
+    end
+```
+
+### 3.2 Coach Q&A with Parallel Google Health Queries & Sanitized Memory
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant TG as Telegram Handlers
+    participant Router as Intent Router
+    participant Coach as Health Coach Agent
+    participant GH as Google Health Queries
+    participant DB as SQLite
+
+    User->>TG: Send question (text or voice)
+    TG->>Router: classify_intent
+    Router-->>TG: IntentRoute (intent=coach_question)
+    TG->>DB: Load coach_messages + user_profile
+    TG->>Coach: run_coach_chat (trimmed history + deps)
+
+    opt Needs Real Health Data
+        Coach->>GH: fetch_daily_health_data / fetch_range_health_data
+        par Parallel API Calls via asyncio.gather
+            GH->>GH: daily_rollup (nutrition-log, hydration-log)
+            GH->>GH: daily_rollup (steps, active-energy-burned)
+            GH->>GH: reconcile (sleep, exercise)
+        end
+        GH-->>Coach: Consolidated WeeklyHealthSummary JSON
+    end
+
+    Coach-->>TG: Personalized response (in active language)
+    TG->>DB: sanitize_history_for_storage (strip audio bytes) & save coach_messages
+    TG-->>User: Coach reply
+```
+
+### 3.3 Zero-AI Deterministic Commands
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant TG as Telegram Handlers
+    participant GH as Google Health Queries
+    participant DB as SQLite
+
+    alt /today
+        User->>TG: /today
+        TG->>GH: get_daily_summary (today in USER_TIMEZONE)
+        GH-->>TG: DailyHealthSummary
+        TG-->>User: Formatted daily nutrition, water, steps, sleep
+    else /water 500
+        User->>TG: /water 500
+        TG->>GH: create_hydration_log (500 ml)
+        TG->>DB: Insert logged_entries
+        TG-->>User: Water logged + [Undo] button
+    else /profile
+        User->>TG: /profile [updates]
+        TG->>DB: get_user_profile / upsert_user_profile
+        TG-->>User: Current or updated profile summary
+    else /language pt-BR
+        User->>TG: /language pt-BR
+        TG->>DB: upsert_user_profile (preferred_language="pt-BR")
+        TG-->>User: Active AI language confirmation
+    end
+```
+
+### 3.4 OAuth 2.0 Flow via Tailscale Serve & Fernet Encryption
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant TG as Telegram Handlers
+    participant OAuth as FastAPI OAuth Server
+    participant DB as SQLite
+    participant Google as Google OAuth 2.0
+
+    User->>TG: /auth
+    TG->>DB: save_oauth_state (random state, 15m TTL)
+    TG-->>User: Private Tailscale /oauth/start link + direct Google link
+
+    User->>OAuth: GET /oauth/start (via Tailscale HTTPS)
+    OAuth->>DB: save_oauth_state
+    OAuth-->>User: 302 Redirect to accounts.google.com
+
+    User->>Google: Authenticate & grant 4 Google Health scopes
+    Google-->>OAuth: GET /oauth/callback?code=...&state=...
+    OAuth->>DB: consume_oauth_state (single-use anti-CSRF check)
+    OAuth->>Google: POST /token (exchange code for access + refresh token)
+    Google-->>OAuth: access_token + refresh_token + expires_in
+    OAuth->>DB: save_oauth_tokens (Fernet-encrypted refresh_token)
+    OAuth-->>User: Escaped HTML confirmation + security headers
+```
+
+### 3.5 Scheduled Background Jobs (`JobQueue`)
+
+```mermaid
+sequenceDiagram
+    participant JQ as Telegram JobQueue
+    participant Jobs as app.telegram.jobs
+    participant DB as SQLite
+    participant Coach as Coach Agent
+    actor User
+
+    loop Every 5 minutes
+        JQ->>Jobs: cleanup_stale_media_job
+        Jobs->>DB: expire_and_collect_stale_media (clears message_history_json)
+        Jobs->>Jobs: _cleanup_media_files (deletes files inside media_cache_dir)
+    end
+
+    loop Every 6 hours
+        JQ->>Jobs: check_oauth_expiry_job
+        Jobs->>DB: get_oauth_tokens
+        opt Token age >= 6 days & alert not sent
+            Jobs->>DB: build_authorization_url + mark_oauth_expiry_alert_sent
+            Jobs-->>User: Preventive 1-tap OAuth renewal reminder
+        end
+    end
+
+    loop Weekly at configured day/time
+        JQ->>Jobs: weekly_summary_job
+        Jobs->>Coach: generate_weekly_summary_text (7-day range)
+        Coach-->>Jobs: Summary text
+        Jobs-->>User: Weekly Coach Summary message
+    end
+```
+
+---
+
+## 4. Data Model & Privacy Lifecycle
+
+### 4.1 SQLite Schema (`WAL` Mode)
+
+```mermaid
+erDiagram
+    oauth_tokens {
+        INTEGER id PK "Singleton row (id = 1)"
+        TEXT access_token "Fernet-encrypted when key set"
+        TEXT refresh_token "Fernet-encrypted when key set"
+        TEXT expires_at "UTC ISO timestamp"
+        TEXT refresh_issued_at "Tracks 7-day Testing expiry"
+        TEXT scope "Granted OAuth scopes"
+        INTEGER expiry_alert_sent "0 or 1"
+        TEXT updated_at "UTC ISO timestamp"
+    }
+
+    oauth_states {
+        TEXT state PK "Single-use anti-CSRF token"
+        TEXT expires_at "15-minute TTL"
+    }
+
+    meal_drafts {
+        INTEGER id PK
+        INTEGER telegram_user_id
+        INTEGER chat_id
+        INTEGER preview_message_id
+        TEXT status "active | saved | cancelled | expired"
+        TEXT granularity_mode "auto | split | grouped"
+        TEXT draft_json "Serialized MealAnalysisResult"
+        TEXT message_history_json "Cleared upon expiry"
+        TEXT media_paths_json "JSON list of cached paths"
+        TEXT created_at
+        TEXT updated_at
+        TEXT expires_at
+    }
+
+    logged_entries {
+        INTEGER id PK
+        INTEGER draft_id FK "Nullable ref to meal_drafts"
+        INTEGER telegram_user_id
+        TEXT data_type "nutrition-log | hydration-log"
+        TEXT resource_names_json "Google Health resource IDs"
+        TEXT summary_text
+        INTEGER undone "0 or 1"
+        TEXT created_at
+    }
+
+    user_profile {
+        INTEGER telegram_user_id PK
+        TEXT goal
+        TEXT dietary_preferences
+        TEXT restrictions
+        TEXT notes
+        TEXT preferred_language "Overrides BOT_LANGUAGE"
+        TEXT updated_at
+    }
+
+    coach_messages {
+        INTEGER telegram_user_id PK
+        TEXT messages_json "Sanitized ModelMessage window"
+        TEXT updated_at
+    }
+
+    meal_drafts ||--o{ logged_entries : "creates"
+```
+
+### 4.2 Privacy & Retention Lifecycle
+
+- **Ephemeral Photos (`media_cache_dir`):** Incoming photos are resized to JPEG (`<= 1280px`) and stored temporarily under `MEDIA_CACHE_DIR`. They are deleted immediately when a draft is saved or cancelled, or within 5 minutes of draft expiration (`DRAFT_TTL_MINUTES`, default 30 min) by `cleanup_stale_media_job`.
+- **Expired Draft History (`message_history_json`):** When `expire_and_collect_stale_media()` marks a draft as `expired`, it clears `message_history_json` to `NULL` so base64-encoded image payloads are not retained in SQLite.
+- **Stripped Voice Audio (`coach_messages`):** Before persisting Coach conversation history, `sanitize_history_for_storage()` replaces binary `BinaryContent` audio parts with a lightweight text placeholder, keeping `coach_messages` compact and free of raw audio blobs.
+- **Encrypted OAuth Tokens:** When `TOKEN_ENCRYPTION_KEY` is configured, `oauth_tokens.access_token` and `oauth_tokens.refresh_token` are encrypted using `cryptography.fernet.Fernet` and stored with a `fernet:` prefix.
+
+---
+
+## 5. Module Map & Design Patterns
+
+| Module | Responsibility |
+| --- | --- |
+| `app/main.py` | Application bootstrap: initializes `Database`, `GoogleHealthClient`, FastAPI OAuth server, Telegram `Application`, and runs both concurrently. |
+| `app/config.py` | Pydantic `BaseSettings` validation, `SecretStr` wrapping for secrets, timezone validation, and `@lru_cache` singleton `get_settings()`. |
+| `app/db.py` | Async SQLite repository (`Database`), WAL mode, Fernet encryption/decryption, draft lifecycle, and token/profile persistence. |
+| `app/oauth_server.py` | Local FastAPI server (`/healthz`, `/oauth/start`, `/oauth/callback`) with anti-CSRF state, HTML escaping, and security headers. |
+| `app/ai/factory.py` | Provider-agnostic model resolution (`build_model`) and `FallbackModel` assembly. |
+| `app/ai/router.py` | `IntentRoute` classifier for free-form text and voice messages. |
+| `app/ai/analyzer.py` | Multimodal meal analysis (`analyze_new_meal`, `refine_meal`) and Pillow EXIF/resize optimization. |
+| `app/ai/coach.py` | Conversational Health Coach (`run_coach_chat`, `generate_weekly_summary_text`), history trimming, and audio sanitization. |
+| `app/ai/prompts.py` | Dynamic prompt builders (`build_analyzer_system_prompt`, `build_coach_system_prompt`) with language injection. |
+| `app/google_health/client.py` | Async `httpx2` client with automatic OAuth token refresh, 401 retry, `:batchDelete`, `reconcile`, and `dailyRollup`. |
+| `app/google_health/queries.py` | Parallel `asyncio.gather` aggregation across nutrition, hydration, steps, active energy, sleep, and exercise. |
+| `app/telegram/` | `handlers.py` (commands & media intake), `callbacks.py` (save, toggle, cancel, undo + rollback), `formatters.py` (HTML preview), and `jobs.py` (scheduled tasks). |
+
+### Design Patterns Applied
+
+1. **Factory (`app/ai/factory.py`, `app/oauth_server.py`):** `build_model()` constructs either a single model string or a `FallbackModel` chain from `.env` configuration; `create_oauth_app()` builds an isolated FastAPI instance with injected `Settings` and `Database`. *Why:* decouples agent/server construction from configuration parsing and simplifies test mocking.
+2. **Dependency Injection (`CoachDeps`, `application.bot_data`):** `CoachDeps` is passed via Pydantic AI `RunContext[CoachDeps]` to every Coach tool, while Telegram handlers retrieve `settings`, `db`, and `gh_client` from `context.bot_data`. *Why:* avoids module-level global state and enables clean unit testing with fake clients and temporary SQLite databases.
+3. **Repository (`Database` in `app/db.py`):** Centralizes all SQL queries, `PRAGMA journal_mode=WAL`, foreign keys, and Fernet encryption/decryption behind typed async methods and dataclasses. *Why:* keeps SQL and encryption details out of Telegram and AI layers.
+4. **Strategy / Fallback (`FallbackModel` & `IntentRoute`):** `FallbackModel` transparently retries secondary LLM models on quota/rate-limit errors; `classify_intent()` routes ambiguous messages to the appropriate downstream strategy (`meal_or_water_log`, `profile_update`, or `coach_question`). *Why:* maximizes Free Tier reliability and keeps each AI agent focused on a single responsibility.
+5. **Draft State Machine (`meal_drafts`):** Drafts transition strictly through `active` → `saved` | `cancelled` | `expired`, with `granularity_mode` (`auto` | `split` | `grouped`) controlling how multi-item meals are written to Google Health. *Why:* ensures user confirmation before any external write and supports iterative refinement without duplicating entries.
+
+---
+
+## 6. Security Architecture & Trust Boundaries
+
+- **Telegram Allowlist Boundary:** Every handler and callback verifies `effective_user.id == settings.allowed_telegram_user_id` before processing or reading state.
+- **Network Boundary (Loopback + Tailscale):** `docker-compose.yml` publishes port `8080` strictly to `127.0.0.1:8080`. External OAuth callbacks reach the container only through **Tailscale Serve** (private tailnet HTTPS) or an authenticated SSH tunnel.
+- **Secret Handling (`SecretStr` & Log Redaction):** Sensitive credentials (`telegram_bot_token`, `gemini_api_key`, `google_client_secret`, `token_encryption_key`) use Pydantic `SecretStr` to prevent accidental serialization in logs or tracebacks. `httpx` and `httpcore` loggers are set to `WARNING` so Telegram Bot API URLs containing the bot token are never logged.
+- **XSS Escaping & HTTP Security Headers:** `/oauth/callback` escapes query parameters (such as `error`) with `html.escape()` and returns `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
+- **Path-Traversal Guard:** `_cleanup_media_files()` resolves every path and refuses to delete any file outside `settings.media_cache_dir`.
+- **Sanitized Error Reporting:** User-facing Telegram error messages omit raw HTTP bodies, stack traces, and token details; full diagnostics remain in container logs only.
+
+---
+
+## 7. Architecture Decision Records (ADRs)
+
+### ADR-01: Telegram Long Polling vs. Webhooks
+- **Decision:** Use `python-telegram-bot` outbound *long polling*.
+- **Rationale:** Webhooks require a publicly reachable HTTPS endpoint and inbound firewall rules. Long polling requires zero open ports and works behind NAT and private VPS firewalls.
+- **Trade-off:** Slightly higher idle network keepalive traffic, negligible for a single-user bot.
+
+### ADR-02: Tailscale Serve / Loopback OAuth vs. Public Reverse Proxy
+- **Decision:** Bind FastAPI OAuth to `127.0.0.1:8080` and expose it privately via Tailscale Serve (or SSH tunnel).
+- **Rationale:** Google OAuth 2.0 requires an HTTPS redirect URI for non-localhost callbacks. Tailscale Serve provides automatic valid TLS certificates restricted to the user's private tailnet, avoiding public exposure of the OAuth callback endpoint.
+- **Trade-off:** The user's device must have Tailscale active during `/auth` (or use `/authcode` as a manual fallback).
+
+### ADR-03: SQLite (`WAL` Mode) + Fernet Encryption vs. External Database
+- **Decision:** Use embedded SQLite with `aiosqlite`, `PRAGMA journal_mode=WAL`, and optional Fernet encryption for OAuth tokens.
+- **Rationale:** A single-user assistant needs zero separate database containers, zero DB credential management, and trivial backups (a single `./data` volume). WAL mode prevents lock contention between background jobs and interactive handlers.
+- **Trade-off:** Not intended for horizontal multi-instance scaling.
+
+### ADR-04: Pydantic AI + `FallbackModel` vs. Single-Provider Direct SDK
+- **Decision:** Orchestrate all LLM calls through Pydantic AI with `FallbackModel`.
+- **Rationale:** Provides type-safe structured outputs (`MealAnalysisResult`, `IntentRoute`), clean async tool injection (`CoachDeps`), and automatic model fallback when Free Tier quotas return HTTP `429`.
+- **Trade-off:** Minor abstraction overhead compared to calling a single vendor SDK directly.
+
+### ADR-05: Deterministic Zero-AI Commands & English UI with Universal AI Language
+- **Decision:** Route `/today`, `/water`, `/profile`, and `/language` deterministically without AI; standardize UI/code in EN-US while injecting `BOT_LANGUAGE` / `preferred_language` into AI prompts.
+- **Rationale:** Eliminates unnecessary LLM latency and quota usage for structured queries and simple logging, while letting users interact with the AI in their preferred language.
+- **Trade-off:** Static bot UI strings remain in English even when AI responses are configured to another language.
