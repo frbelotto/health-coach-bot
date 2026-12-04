@@ -11,8 +11,8 @@ This document describes the functional, data, security, and deployment architect
 | **Single-User Private Assistant** | Every Telegram update and callback is gated by `ALLOWED_TELEGRAM_USER_ID`; all other users are ignored. | Eliminates multi-tenant complexity and prevents unauthorized access to personal health data. |
 | **Zero Exposed Public Ports** | Telegram uses outbound *long polling*; FastAPI OAuth binds to `127.0.0.1:8080` and is reached privately via **Tailscale Serve** or SSH tunnel. | Removes the need for public DNS, TLS certificate management, or firewall ingress rules on the VPS. |
 | **Provider-Agnostic AI** | Built on **Pydantic AI** using `<provider>:<model>` identifiers and `FallbackModel`. | Allows switching LLM providers or models via `.env` without changing application logic. |
-| **Quota-Saving Deterministic Paths** | `/today`, `/water`, `/profile`, and `/language` bypass LLMs completely; photos are EXIF-normalized and resized to `1280px` JPEG. | Preserves Free Tier LLM quotas and keeps common operations instantaneous. |
-| **English UI + Universal AI Language** | Bot commands, inline buttons, and system messages use consistent EN-US, while AI prompts inject the user's configured language (`BOT_LANGUAGE` or `user_profile.preferred_language`). | Keeps the codebase and UI uniform for open-source contributors while supporting any spoken language for meal logging and coaching. |
+| **Quota-Saving Deterministic Paths** | `/today`, `/profile`, and `/language` bypass full Coach orchestration; `/profile` caches translated output in memory, and photos are EXIF-normalized and resized to `1280px` JPEG. | Preserves Free Tier LLM quotas and keeps common operations instantaneous. |
+| **English UI + Universal AI Language** | Bot commands, inline buttons, and system messages use consistent EN-US, while AI prompts inject the user's configured language (`BOT_LANGUAGE` or `user_profile.preferred_language`) and `/profile` adapts its content on demand. | Keeps the codebase and UI uniform for open-source contributors while supporting any spoken language for meal logging, coaching, and profile viewing. |
 
 ---
 
@@ -148,18 +148,13 @@ sequenceDiagram
         TG->>GH: get_daily_summary (today in USER_TIMEZONE)
         GH-->>TG: DailyHealthSummary
         TG-->>User: Formatted daily nutrition, water, steps, sleep
-    else /water 500
-        User->>TG: /water 500
-        TG->>GH: create_hydration_log (500 ml)
-        TG->>DB: Insert logged_entries
-        TG-->>User: Water logged + [Undo] button
     else /profile
-        User->>TG: /profile [updates]
+        User->>TG: /profile [clear]
         TG->>DB: get_user_profile / upsert_user_profile
-        TG-->>User: Current or updated profile summary
+        TG-->>User: Localized profile summary (cached)
     else /language pt-BR
         User->>TG: /language pt-BR
-        TG->>DB: upsert_user_profile (preferred_language="pt-BR")
+        TG->>DB: translate_profile_fields (if non-empty) + upsert_user_profile
         TG-->>User: Active AI language confirmation
     end
 ```
@@ -363,6 +358,6 @@ erDiagram
 - **Trade-off:** Minor abstraction overhead compared to calling a single vendor SDK directly.
 
 ### ADR-05: Deterministic Zero-AI Commands & English UI with Universal AI Language
-- **Decision:** Route `/today`, `/water`, `/profile`, and `/language` deterministically without AI; standardize UI/code in EN-US while injecting `BOT_LANGUAGE` / `preferred_language` into AI prompts.
-- **Rationale:** Eliminates unnecessary LLM latency and quota usage for structured queries and simple logging, while letting users interact with the AI in their preferred language.
-- **Trade-off:** Static bot UI strings remain in English even when AI responses are configured to another language.
+- **Decision:** Route `/today`, `/profile`, and `/language` deterministically without full Coach orchestration; standardize commands and static UI in EN-US while injecting `BOT_LANGUAGE` / `preferred_language` into AI prompts, localizing `/profile` output on demand (with in-memory caching), and translating stored profile fields on `/language` updates.
+- **Rationale:** Eliminates unnecessary LLM latency and quota usage for structured queries, while letting users log meals, chat with the Coach, and read `/profile` in their preferred language without maintaining hardcoded translation files.
+- **Trade-off:** Static operational messages and commands remain in English, and the first `/profile` view after switching to a non-English language makes one lightweight translation call.
