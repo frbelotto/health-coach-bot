@@ -25,7 +25,6 @@ from app.telegram.handlers import (
     cmd_start,
     cmd_summary,
     cmd_today,
-    cmd_water,
     handle_photo,
     handle_text,
     handle_voice_or_audio,
@@ -58,7 +57,6 @@ def build_telegram_application(
     app.add_handler(CommandHandler("auth", cmd_auth))
     app.add_handler(CommandHandler("authcode", cmd_authcode))
     app.add_handler(CommandHandler("today", cmd_today))
-    app.add_handler(CommandHandler("water", cmd_water))
     app.add_handler(CommandHandler("summary", cmd_summary))
     app.add_handler(CommandHandler("profile", cmd_profile))
     app.add_handler(CommandHandler("language", cmd_language))

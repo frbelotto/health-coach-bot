@@ -15,18 +15,19 @@ from app.ai.analyzer import analyze_new_meal, optimize_image_bytes, refine_meal
 from app.ai.coach import (
     CoachDeps,
     generate_weekly_summary_text,
+    localize_profile_message,
     resolve_user_language,
     run_coach_chat,
+    translate_profile_fields,
 )
 from app.ai.models import IntentKind, MealAnalysisResult
 from app.ai.router import classify_intent
 from app.config import Settings
 from app.db import Database
 from app.google_health.client import GoogleHealthAPIError, GoogleHealthAuthError, GoogleHealthClient
-from app.google_health.models import build_hydration_log_payload
 from app.google_health.queries import get_daily_summary
 from app.oauth_server import build_authorization_url, exchange_code_for_tokens
-from app.telegram.callbacks import build_draft_keyboard, build_undo_keyboard
+from app.telegram.callbacks import build_draft_keyboard
 from app.telegram.formatters import format_daily_summary, format_meal_preview, format_profile
 
 logger = logging.getLogger(__name__)
@@ -79,7 +80,6 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• 💬 Ask anything about your health, sleep, workouts, or nutrition.\n\n"
         "<b>Useful commands:</b>\n"
         "/today — Instant summary for today (no AI quota used)\n"
-        "/water 500 — Quick-log water intake (ml)\n"
         "/summary — Weekly Coach analysis\n"
         "/profile — View or clear your optional profile\n"
         "/language — View or change the AI response language\n"
@@ -153,51 +153,6 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_html(format_daily_summary(summary))
 
 
-async def cmd_water(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /water by logging hydration directly to Google Health."""
-    settings: Settings = context.bot_data["settings"]
-    if not _is_authorized(update, settings) or not update.message or not update.effective_user:
-        return
-
-    ml = 300.0
-    if context.args:
-        try:
-            ml = float(context.args[0].replace(",", "."))
-        except ValueError:
-            await update.message.reply_text("Usage: /water <milliliters> (e.g., /water 500)")
-            return
-
-    if ml <= 0 or ml > 5000:
-        await update.message.reply_text("Please enter a volume between 1 and 5000 ml.")
-        return
-
-    db: Database = context.bot_data["db"]
-    gh_client: GoogleHealthClient = context.bot_data["gh_client"]
-    now_local = datetime.now(settings.tz)
-    try:
-        payload = build_hydration_log_payload(milliliters=ml, consumed_at=now_local, tz=settings.tz)
-        name = await gh_client.create_hydration_log(payload)
-        rec = await db.create_logged_entry(
-            draft_id=None,
-            telegram_user_id=update.effective_user.id,
-            data_type="hydration-log",
-            resource_names=[name],
-            summary_text=f"Water ({ml:.0f} ml)",
-        )
-    except GoogleHealthAuthError as exc:
-        await update.message.reply_text(f"🔐 {exc}")
-        return
-    except GoogleHealthAPIError:
-        logger.exception("Error logging hydration via /water")
-        await update.message.reply_text("⚠️ Could not log hydration to Google Health right now.")
-        return
-
-    await update.message.reply_html(
-        f"💧 <b>Hydration saved:</b> {ml:.0f} ml",
-        reply_markup=build_undo_keyboard([rec.id]),
-    )
-
-
 async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /summary by generating an on-demand weekly Coach summary."""
     settings: Settings = context.bot_data["settings"]
@@ -224,6 +179,8 @@ async def cmd_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     db: Database = context.bot_data["db"]
     user_id = update.effective_user.id
+    active_lang = await resolve_user_language(settings, db, user_id)
+
     if context.args and context.args[0].lower() in ("clear", "reset"):
         await db.upsert_user_profile(
             user_id,
@@ -232,11 +189,61 @@ async def cmd_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             restrictions="",
             notes="",
         )
-        await update.message.reply_text("🧹 Profile cleared.")
+        cleared_msg = await localize_profile_message(settings, "🧹 Profile cleared.", active_lang)
+        await update.message.reply_text(cleared_msg)
         return
 
     profile = await db.get_user_profile(user_id)
-    await update.message.reply_html(format_profile(profile))
+    base_html = format_profile(profile, active_language=active_lang)
+    localized_html = await localize_profile_message(settings, base_html, active_lang)
+    try:
+        await update.message.reply_html(localized_html)
+    except Exception:
+        logger.warning("Falling back to base English profile HTML after Telegram reply failure")
+        await update.message.reply_html(base_html)
+
+
+async def _translate_stored_profile_if_present(
+    settings: Settings,
+    db: Database,
+    user_id: int,
+    *,
+    target_language: str,
+    preferred_language_value: str,
+) -> None:
+    """Translate non-empty stored profile fields when the user switches AI language."""
+    existing = await db.get_user_profile(user_id)
+    if existing and any(
+        field.strip()
+        for field in (
+            existing.goal,
+            existing.dietary_preferences,
+            existing.restrictions,
+            existing.notes,
+        )
+    ):
+        try:
+            translated = await translate_profile_fields(
+                settings,
+                goal=existing.goal,
+                dietary_preferences=existing.dietary_preferences,
+                restrictions=existing.restrictions,
+                notes=existing.notes,
+                target_language=target_language,
+            )
+            await db.upsert_user_profile(
+                user_id,
+                goal=translated.goal,
+                dietary_preferences=translated.dietary_preferences,
+                restrictions=translated.restrictions,
+                notes=translated.notes,
+                preferred_language=preferred_language_value,
+            )
+            return
+        except Exception as exc:
+            logger.warning("Failed to translate stored profile to %s: %s", target_language, exc)
+
+    await db.upsert_user_profile(user_id, preferred_language=preferred_language_value)
 
 
 async def cmd_language(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -260,7 +267,13 @@ async def cmd_language(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     raw_arg = " ".join(context.args).strip()
     if raw_arg.lower() in ("reset", "default"):
-        await db.upsert_user_profile(user_id, preferred_language="")
+        await _translate_stored_profile_if_present(
+            settings,
+            db,
+            user_id,
+            target_language=settings.bot_language,
+            preferred_language_value="",
+        )
         await update.message.reply_html(
             f"🌐 AI language reset to default: <code>{html.escape(settings.bot_language)}</code>."
         )
@@ -270,7 +283,13 @@ async def cmd_language(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.message.reply_text("⚠️ Please provide a language name or tag between 1 and 64 characters.")
         return
 
-    await db.upsert_user_profile(user_id, preferred_language=raw_arg)
+    await _translate_stored_profile_if_present(
+        settings,
+        db,
+        user_id,
+        target_language=raw_arg,
+        preferred_language_value=raw_arg,
+    )
     await update.message.reply_html(
         f"✅ AI language updated to <code>{html.escape(raw_arg)}</code>."
     )
