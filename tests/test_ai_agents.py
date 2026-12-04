@@ -18,19 +18,22 @@ from app.db import Database
 from app.google_health.client import GoogleHealthClient
 
 
-def test_build_model_uses_fallback_when_configured() -> None:
+def test_build_model_uses_fallback_when_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
     settings = Settings(
-        llm_model="google-gla:gemini-4-hydrogen",
-        llm_fallback_models="google-gla:gemini-3.8-flash,google-gla:gemini-3.5-flash-lite",
+        gemini_api_key="test-key",
+        llm_model="google:gemini-4-hydrogen",
+        llm_fallback_models="google-gla:gemini-3.8-flash,google:gemini-3.5-flash-lite",
     )
     model = build_model(settings)
     assert isinstance(model, FallbackModel)
 
     single_settings = Settings(
+        gemini_api_key="test-key",
         llm_model="google-gla:gemini-4-hydrogen",
         llm_fallback_models="",
     )
-    assert build_model(single_settings) == "google-gla:gemini-4-hydrogen"
+    assert build_model(single_settings) == "google:gemini-4-hydrogen"
 
 
 @pytest.mark.asyncio
