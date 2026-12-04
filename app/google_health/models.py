@@ -29,7 +29,7 @@ class NutrientEnum(StrEnum):
 
 
 def format_utc_offset(dt: datetime) -> str:
-    """Formata offset UTC no formato protobuf Duration esperado pela API (ex.: '-10800s')."""
+    """Format UTC offset as a protobuf Duration string expected by the API (e.g., '-10800s')."""
     offset = dt.utcoffset()
     seconds = int(offset.total_seconds()) if offset else 0
     return f"{seconds}s"
@@ -40,7 +40,7 @@ def build_session_interval(
     tz: ZoneInfo,
     duration_minutes: int = 20,
 ) -> dict[str, str]:
-    """Constrói SessionTimeInterval com startTime, endTime e offsets UTC."""
+    """Build SessionTimeInterval with startTime, endTime, and UTC offsets."""
     local_start = consumed_at.astimezone(tz) if consumed_at.tzinfo else consumed_at.replace(tzinfo=tz)
     local_end = local_start + timedelta(minutes=max(duration_minutes, 1))
     return {
@@ -78,7 +78,7 @@ def build_nutrition_log_payload(
     sodium_mg: float = 0.0,
     saturated_fat_grams: float = 0.0,
 ) -> dict[str, Any]:
-    """Monta o payload oficial de NutritionLog (anonymous food) para POST /nutrition-log/dataPoints."""
+    """Build the official NutritionLog (anonymous food) payload for POST /nutrition-log/dataPoints."""
     nutrients: list[dict[str, Any]] = []
     if protein_grams > 0:
         nutrients.append({"nutrient": NutrientEnum.PROTEIN.value, "quantity": {"grams": round(protein_grams, 2)}})
@@ -91,7 +91,7 @@ def build_nutrition_log_payload(
             {"nutrient": NutrientEnum.SATURATED_FAT.value, "quantity": {"grams": round(saturated_fat_grams, 2)}}
         )
     if sodium_mg > 0:
-        # API v4 exige sempre gramas no array nutrients[]
+        # API v4 always requires grams in the nutrients[] array
         nutrients.append(
             {"nutrient": NutrientEnum.SODIUM.value, "quantity": {"grams": round(sodium_mg / 1000.0, 4)}}
         )
@@ -116,7 +116,7 @@ def build_hydration_log_payload(
     consumed_at: datetime,
     tz: ZoneInfo,
 ) -> dict[str, Any]:
-    """Monta o payload oficial de HydrationLog para POST /hydration-log/dataPoints."""
+    """Build the official HydrationLog payload for POST /hydration-log/dataPoints."""
     return {
         "hydrationLog": {
             "interval": build_session_interval(consumed_at, tz, duration_minutes=1),

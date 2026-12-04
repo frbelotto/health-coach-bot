@@ -1,1 +1,1 @@
-"""Integração com a Google Health API v4 (https://health.googleapis.com/v4)."""
+"""Google Health API v4 integration (https://health.googleapis.com/v4)."""

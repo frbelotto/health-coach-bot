@@ -18,13 +18,14 @@ from app.google_health.client import GoogleHealthClient
 from app.oauth_server import create_oauth_app
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.handlers import (
-    cmd_agua,
     cmd_auth,
     cmd_authcode,
-    cmd_hoje,
-    cmd_perfil,
-    cmd_resumo,
+    cmd_language,
+    cmd_profile,
     cmd_start,
+    cmd_summary,
+    cmd_today,
+    cmd_water,
     handle_photo,
     handle_text,
     handle_voice_or_audio,
@@ -35,9 +36,10 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-# Evita registrar URLs da Telegram Bot API contendo TELEGRAM_BOT_TOKEN nos logs
+# Prevent Telegram Bot API URLs containing TELEGRAM_BOT_TOKEN from appearing in logs
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("httpx2").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
@@ -46,7 +48,8 @@ def build_telegram_application(
     db: Database,
     gh_client: GoogleHealthClient,
 ) -> Application:
-    app = Application.builder().token(settings.telegram_bot_token).build()
+    """Build and configure the python-telegram-bot Application with handlers and jobs."""
+    app = Application.builder().token(settings.telegram_bot_token.get_secret_value()).build()
     app.bot_data["settings"] = settings
     app.bot_data["db"] = db
     app.bot_data["gh_client"] = gh_client
@@ -54,10 +57,11 @@ def build_telegram_application(
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("auth", cmd_auth))
     app.add_handler(CommandHandler("authcode", cmd_authcode))
-    app.add_handler(CommandHandler("hoje", cmd_hoje))
-    app.add_handler(CommandHandler("agua", cmd_agua))
-    app.add_handler(CommandHandler("resumo", cmd_resumo))
-    app.add_handler(CommandHandler("perfil", cmd_perfil))
+    app.add_handler(CommandHandler("today", cmd_today))
+    app.add_handler(CommandHandler("water", cmd_water))
+    app.add_handler(CommandHandler("summary", cmd_summary))
+    app.add_handler(CommandHandler("profile", cmd_profile))
+    app.add_handler(CommandHandler("language", cmd_language))
 
     app.add_handler(CallbackQueryHandler(handle_callback_query))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
@@ -69,11 +73,18 @@ def build_telegram_application(
 
 
 async def run() -> None:
+    """Validate startup configuration and run the Telegram bot alongside the OAuth server."""
     settings = get_settings()
-    if not settings.telegram_bot_token:
-        raise RuntimeError("TELEGRAM_BOT_TOKEN não configurado no .env.")
+    if not settings.telegram_bot_token.get_secret_value():
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured in .env.")
+    if settings.allowed_telegram_user_id <= 0:
+        raise RuntimeError("ALLOWED_TELEGRAM_USER_ID must be set to a positive Telegram user ID.")
 
-    db = Database(settings.database_path, settings.token_encryption_key)
+    encryption_key = settings.token_encryption_key.get_secret_value()
+    if not encryption_key:
+        logger.warning("TOKEN_ENCRYPTION_KEY is not set; OAuth refresh tokens will be stored unencrypted in SQLite.")
+
+    db = Database(settings.database_path, encryption_key)
     await db.init()
 
     gh_client = GoogleHealthClient(settings, db)
@@ -85,10 +96,15 @@ async def run() -> None:
         host=settings.oauth_host,
         port=settings.oauth_port,
         log_level="info",
+        access_log=False,
     )
     oauth_server = uvicorn.Server(uvicorn_config)
 
-    logger.info("Iniciando Mini Health Coach (OAuth em %s:%s + Telegram Long Polling)...", settings.oauth_host, settings.oauth_port)
+    logger.info(
+        "Starting Mini Health Coach (OAuth on %s:%s + Telegram Long Polling)...",
+        settings.oauth_host,
+        settings.oauth_port,
+    )
 
     async with tg_app:
         await tg_app.start()
@@ -98,7 +114,7 @@ async def run() -> None:
         try:
             await oauth_server.serve()
         finally:
-            logger.info("Encerrando Mini Health Coach...")
+            logger.info("Shutting down Mini Health Coach...")
             await tg_app.updater.stop()
             await tg_app.stop()
             await gh_client.close()
