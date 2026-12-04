@@ -20,7 +20,7 @@ async def test_oauth_state_anti_csrf(tmp_path: Path) -> None:
     await db.save_oauth_state("state-abc", ttl_minutes=10)
     assert await db.consume_oauth_state("state-wrong") is False
     assert await db.consume_oauth_state("state-abc") is True
-    # Uso único
+    # Single-use state
     assert await db.consume_oauth_state("state-abc") is False
 
 
@@ -35,7 +35,7 @@ async def test_oauth_expiry_alert_fires_on_day_6_once(tmp_path: Path) -> None:
         scope="scope1",
     )
 
-    # Retrocede refresh_issued_at para 6 dias atrás
+    # Backdate refresh_issued_at to 6 days ago
     six_days_ago = (datetime.now(UTC) - timedelta(days=6, hours=1)).isoformat()
     async with db._connect() as conn:  # noqa: SLF001
         await conn.execute("UPDATE oauth_tokens SET refresh_issued_at = ?", (six_days_ago,))
@@ -56,6 +56,6 @@ async def test_oauth_expiry_alert_fires_on_day_6_once(tmp_path: Path) -> None:
     await check_oauth_expiry_job(ctx)
     assert bot_mock.send_message.await_count == 1
 
-    # Segunda execução não deve reenviar o mesmo alerta no mesmo ciclo
+    # Second run must not resend the same alert in the same cycle
     await check_oauth_expiry_job(ctx)
     assert bot_mock.send_message.await_count == 1

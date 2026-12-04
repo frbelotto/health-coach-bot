@@ -100,7 +100,7 @@ async def _safe_daily_rollup(
     try:
         return await client.daily_rollup(data_type, start_local=start_local, end_local=end_local)
     except GoogleHealthAPIError as exc:
-        logger.warning("Erro ao consultar dailyRollUp (%s): %s", data_type, exc)
+        logger.warning("Failed to query dailyRollUp (%s): %s", data_type, exc)
         return []
 
 
@@ -112,7 +112,7 @@ async def _safe_reconcile(
     try:
         return await client.reconcile(data_type, filter_expr=filter_expr, page_size=25)
     except GoogleHealthAPIError as exc:
-        logger.warning("Erro ao consultar reconcile (%s): %s", data_type, exc)
+        logger.warning("Failed to query reconcile (%s): %s", data_type, exc)
         return []
 
 
@@ -123,7 +123,7 @@ async def get_health_range_summary(
     end_date: date,
     tz: ZoneInfo,
 ) -> WeeklyHealthSummary:
-    """Consolida nutrição, hidratação, passos, calorias ativas, sono e exercícios no período [start_date, end_date]."""
+    """Aggregate nutrition, hydration, steps, active calories, sleep, and exercise over [start_date, end_date]."""
     start_local = datetime.combine(start_date, time.min, tzinfo=tz)
     end_exclusive_date = end_date + timedelta(days=1)
     end_local = datetime.combine(end_exclusive_date, time.min, tzinfo=tz)

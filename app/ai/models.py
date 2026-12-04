@@ -17,67 +17,67 @@ class IntentKind(StrEnum):
 class IntentRoute(BaseModel):
     intent: IntentKind = Field(
         description=(
-            "log_entry se o usuário estiver relatando algo que comeu/bebeu agora ou antes; "
-            "profile_update se estiver definindo objetivo, preferência alimentar ou restrição pessoal; "
-            "coach_chat para perguntas, análises, dúvidas de saúde, treino, sono ou conversa geral."
+            "log_entry if the user is reporting something they ate or drank now or earlier; "
+            "profile_update if the user is setting a personal goal, dietary preference, or restriction; "
+            "coach_chat for questions, analyses, health/workout/sleep inquiries, or general conversation."
         )
     )
-    reason: str = Field(default="", description="Breve justificativa da classificação.")
+    reason: str = Field(default="", description="Brief justification for the classification.")
 
 
 class MealItem(BaseModel):
-    name: str = Field(description="Nome claro do alimento em português (ex.: 'Arroz branco cozido (150g)').")
-    portion_description: str = Field(description="Porção estimada (ex.: '1 colher de servir / ~150g').")
-    calories_kcal: float = Field(ge=0, description="Calorias estimadas em kcal.")
-    protein_grams: float = Field(ge=0, default=0.0, description="Proteínas em gramas.")
-    carbs_grams: float = Field(ge=0, default=0.0, description="Carboidratos totais em gramas.")
-    fat_grams: float = Field(ge=0, default=0.0, description="Gorduras totais em gramas.")
-    saturated_fat_grams: float = Field(ge=0, default=0.0, description="Gordura saturada em gramas.")
-    fiber_grams: float = Field(ge=0, default=0.0, description="Fibras alimentares em gramas.")
-    sugar_grams: float = Field(ge=0, default=0.0, description="Açúcares em gramas.")
-    sodium_mg: float = Field(ge=0, default=0.0, description="Sódio em miligramas.")
+    name: str = Field(description="Clear food item name (e.g., 'Cooked white rice (150g)').")
+    portion_description: str = Field(description="Estimated portion (e.g., '1 serving spoon / ~150g').")
+    calories_kcal: float = Field(ge=0, description="Estimated calories in kcal.")
+    protein_grams: float = Field(ge=0, default=0.0, description="Protein in grams.")
+    carbs_grams: float = Field(ge=0, default=0.0, description="Total carbohydrates in grams.")
+    fat_grams: float = Field(ge=0, default=0.0, description="Total fat in grams.")
+    saturated_fat_grams: float = Field(ge=0, default=0.0, description="Saturated fat in grams.")
+    fiber_grams: float = Field(ge=0, default=0.0, description="Dietary fiber in grams.")
+    sugar_grams: float = Field(ge=0, default=0.0, description="Sugars in grams.")
+    sodium_mg: float = Field(ge=0, default=0.0, description="Sodium in milligrams.")
 
 
 class HydrationItem(BaseModel):
-    beverage_name: str = Field(description="Bebida consumida (ex.: 'Água', 'Café preto', 'Suco de laranja').")
-    milliliters: float = Field(gt=0, description="Volume estimado em mililitros.")
+    beverage_name: str = Field(description="Consumed beverage (e.g., 'Water', 'Black coffee', 'Orange juice').")
+    milliliters: float = Field(gt=0, description="Estimated volume in milliliters.")
 
 
 class MealAnalysisResult(BaseModel):
-    """Resultado estruturado da análise de foto/áudio/texto de refeição ou hidratação."""
+    """Structured result from analyzing a meal or hydration photo, audio, or text."""
 
     summary_title: str = Field(
-        description="Título curto da refeição (ex.: 'Prato feito com frango grelhado' ou 'Água 500 ml')."
+        description="Short meal title (e.g., 'Grilled chicken plate' or 'Water 500 ml')."
     )
     meal_type: MealType = Field(
         default=MealType.SNACK,
-        description="Categoria da refeição: BREAKFAST, LUNCH, DINNER ou SNACK.",
+        description="Meal category: BREAKFAST, LUNCH, DINNER, or SNACK.",
     )
     consumed_at_iso: str = Field(
         description=(
-            "Data e hora local da refeição em ISO 8601 com offset do usuário "
-            "(ex.: '2026-12-03T12:30:00-03:00'). Se não informado, usar o horário atual fornecido."
+            "Local date and time of the meal in ISO 8601 with user offset "
+            "(e.g., '2026-12-03T12:30:00-03:00'). If not specified, use the provided current time."
         )
     )
     recommended_granularity: str = Field(
         default="separated",
         pattern="^(separated|grouped)$",
         description=(
-            "'separated' quando há múltiplos itens distintos em um prato composto; "
-            "'grouped' para lanche único, fruta ou prato homogêneo."
+            "'separated' when there are multiple distinct items in a composite dish; "
+            "'grouped' for a single snack, fruit, or homogeneous dish."
         ),
     )
     items: list[MealItem] = Field(
         default_factory=list,
-        description="Lista de alimentos sólidos/calóricos identificados.",
+        description="List of identified solid/caloric food items.",
     )
     hydration: list[HydrationItem] = Field(
         default_factory=list,
-        description="Líquidos para registrar em hydration-log (ex.: água, chá sem açúcar).",
+        description="Liquids to log in hydration-log (e.g., water, unsweetened tea).",
     )
     confidence_note: str = Field(
         default="",
-        description="Observação curta sobre premissas ou itens difíceis de estimar.",
+        description="Short note about assumptions or hard-to-estimate items.",
     )
 
     @property

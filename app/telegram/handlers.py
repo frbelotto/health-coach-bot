@@ -2,15 +2,22 @@ from __future__ import annotations
 
 import html
 import logging
+import os
 import uuid
 from datetime import datetime
+from pathlib import Path
 
 from telegram import Update
 from telegram.constants import ChatAction
 from telegram.ext import ContextTypes
 
 from app.ai.analyzer import analyze_new_meal, optimize_image_bytes, refine_meal
-from app.ai.coach import CoachDeps, generate_weekly_summary_text, run_coach_chat
+from app.ai.coach import (
+    CoachDeps,
+    generate_weekly_summary_text,
+    resolve_user_language,
+    run_coach_chat,
+)
 from app.ai.models import IntentKind, MealAnalysisResult
 from app.ai.router import classify_intent
 from app.config import Settings
@@ -43,32 +50,45 @@ def _get_deps(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> CoachDeps:
     )
 
 
+def _restrict_path_permissions(path: Path, mode: int) -> None:
+    """Restrict filesystem permissions on POSIX hosts; ignore errors on unsupported filesystems."""
+    if os.name != "posix":
+        return
+    try:
+        os.chmod(path, mode)
+    except OSError as exc:
+        logger.warning("Could not apply permissions %o to %s: %s", mode, path, exc)
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /start by showing connection status, usage tips, and available commands."""
     settings: Settings = context.bot_data["settings"]
     if not _is_authorized(update, settings) or not update.message:
         return
 
     db: Database = context.bot_data["db"]
     tokens = await db.get_oauth_tokens()
-    status = "✅ Conectado ao Google Health" if tokens else "⚠️ Ainda não conectado (use /auth)"
+    status = "✅ Connected to Google Health" if tokens else "⚠️ Not connected yet (use /auth)"
 
     await update.message.reply_html(
-        "👋 <b>Mini Health Coach ativo!</b>\n\n"
+        "👋 <b>Mini Health Coach is active!</b>\n\n"
         f"Status: {status}\n\n"
-        "<b>Como usar:</b>\n"
-        "• 📸 Envie a <b>foto de uma refeição</b> (com ou sem legenda) para estimar calorias e macros.\n"
-        "• 🎙️ Ou mande <b>texto/áudio</b> dizendo o que comeu ou bebeu.\n"
-        "• 💬 Pergunte qualquer coisa sobre sua saúde, sono, treinos ou alimentação.\n\n"
-        "<b>Comandos úteis:</b>\n"
-        "/hoje — Resumo instantâneo de hoje (sem gastar cota de IA)\n"
-        "/agua 500 — Registrar água rapidamente (ml)\n"
-        "/resumo — Análise semanal do Coach\n"
-        "/perfil — Ver ou limpar seu perfil opcional\n"
-        "/auth — Conectar ou renovar acesso ao Google Health"
+        "<b>How to use:</b>\n"
+        "• 📸 Send a <b>meal photo</b> (with or without caption) to estimate calories and macros.\n"
+        "• 🎙️ Or send <b>text/voice</b> describing what you ate or drank.\n"
+        "• 💬 Ask anything about your health, sleep, workouts, or nutrition.\n\n"
+        "<b>Useful commands:</b>\n"
+        "/today — Instant summary for today (no AI quota used)\n"
+        "/water 500 — Quick-log water intake (ml)\n"
+        "/summary — Weekly Coach analysis\n"
+        "/profile — View or clear your optional profile\n"
+        "/language — View or change the AI response language\n"
+        "/auth — Connect or renew Google Health access"
     )
 
 
 async def cmd_auth(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /auth by sending Tailscale and direct Google OAuth links."""
     settings: Settings = context.bot_data["settings"]
     if not _is_authorized(update, settings) or not update.message:
         return
@@ -79,37 +99,40 @@ async def cmd_auth(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     google_url = await build_authorization_url(settings, db)
 
     await update.message.reply_html(
-        "🔐 <b>Conectar / Renovar Google Health</b>\n\n"
-        f"1️⃣ Se estiver usando Tailscale Serve, toque aqui:\n<a href=\"{html.escape(local_start)}\">Autorizar via Tailscale</a>\n\n"
-        f"2️⃣ Ou abra direto o link do Google:\n<a href=\"{html.escape(google_url)}\">Autorizar no Google</a>\n\n"
-        "<i>Se o navegador não conseguir abrir o callback local após autorizar, "
-        "copie o parâmetro <code>code=...</code> da URL e envie aqui com:</i>\n"
-        "<code>/authcode SEU_CODIGO</code>",
+        "🔐 <b>Connect / Renew Google Health</b>\n\n"
+        f"1️⃣ If you are using Tailscale Serve, tap here:\n<a href=\"{html.escape(local_start)}\">Authorize via Tailscale</a>\n\n"
+        f"2️⃣ Or open the Google link directly:\n<a href=\"{html.escape(google_url)}\">Authorize with Google</a>\n\n"
+        "<i>If your browser cannot reach the local callback after authorizing, "
+        "copy the <code>code=...</code> parameter from the URL and send it here with:</i>\n"
+        "<code>/authcode YOUR_CODE</code>",
         disable_web_page_preview=True,
     )
 
 
 async def cmd_authcode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /authcode by exchanging a manually pasted OAuth authorization code for tokens."""
     settings: Settings = context.bot_data["settings"]
     if not _is_authorized(update, settings) or not update.message:
         return
 
     if not context.args:
-        await update.message.reply_text("Uso: /authcode <codigo_oauth>")
+        await update.message.reply_text("Usage: /authcode <oauth_code>")
         return
 
     code = " ".join(context.args).strip()
     db: Database = context.bot_data["db"]
     try:
         await exchange_code_for_tokens(code=code, settings=settings, db=db)
-    except Exception as exc:
-        await update.message.reply_text(f"❌ Falha ao trocar código OAuth: {exc}")
+    except Exception:
+        logger.exception("Failed to exchange OAuth code via /authcode")
+        await update.message.reply_text("❌ Failed to exchange OAuth authorization code. Check /auth and try again.")
         return
 
-    await update.message.reply_text("✅ Google Health conectado com sucesso!")
+    await update.message.reply_text("✅ Google Health connected successfully!")
 
 
-async def cmd_hoje(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /today by returning a deterministic daily summary without AI calls."""
     settings: Settings = context.bot_data["settings"]
     if not _is_authorized(update, settings) or not update.message:
         return
@@ -122,14 +145,16 @@ async def cmd_hoje(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except GoogleHealthAuthError as exc:
         await update.message.reply_text(f"🔐 {exc}")
         return
-    except GoogleHealthAPIError as exc:
-        await update.message.reply_text(f"⚠️ Erro ao consultar Google Health: {exc.message}")
+    except GoogleHealthAPIError:
+        logger.exception("Error querying Google Health for /today")
+        await update.message.reply_text("⚠️ Could not fetch today's Google Health data right now.")
         return
 
     await update.message.reply_html(format_daily_summary(summary))
 
 
-async def cmd_agua(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_water(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /water by logging hydration directly to Google Health."""
     settings: Settings = context.bot_data["settings"]
     if not _is_authorized(update, settings) or not update.message or not update.effective_user:
         return
@@ -139,11 +164,11 @@ async def cmd_agua(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         try:
             ml = float(context.args[0].replace(",", "."))
         except ValueError:
-            await update.message.reply_text("Uso: /agua <mililitros> (ex.: /agua 500)")
+            await update.message.reply_text("Usage: /water <milliliters> (e.g., /water 500)")
             return
 
     if ml <= 0 or ml > 5000:
-        await update.message.reply_text("Informe um volume entre 1 e 5000 ml.")
+        await update.message.reply_text("Please enter a volume between 1 and 5000 ml.")
         return
 
     db: Database = context.bot_data["db"]
@@ -157,22 +182,24 @@ async def cmd_agua(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             telegram_user_id=update.effective_user.id,
             data_type="hydration-log",
             resource_names=[name],
-            summary_text=f"Água ({ml:.0f} ml)",
+            summary_text=f"Water ({ml:.0f} ml)",
         )
     except GoogleHealthAuthError as exc:
         await update.message.reply_text(f"🔐 {exc}")
         return
-    except GoogleHealthAPIError as exc:
-        await update.message.reply_text(f"⚠️ Erro ao registrar hidratação: {exc.message}")
+    except GoogleHealthAPIError:
+        logger.exception("Error logging hydration via /water")
+        await update.message.reply_text("⚠️ Could not log hydration to Google Health right now.")
         return
 
     await update.message.reply_html(
-        f"💧 <b>Hidratação salva:</b> {ml:.0f} ml",
+        f"💧 <b>Hydration saved:</b> {ml:.0f} ml",
         reply_markup=build_undo_keyboard([rec.id]),
     )
 
 
-async def cmd_resumo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /summary by generating an on-demand weekly Coach summary."""
     settings: Settings = context.bot_data["settings"]
     if not _is_authorized(update, settings) or not update.message or not update.effective_user:
         return
@@ -181,22 +208,23 @@ async def cmd_resumo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     deps = _get_deps(context, update.effective_user.id)
     try:
         text = await generate_weekly_summary_text(deps)
-    except Exception as exc:
-        logger.exception("Erro ao gerar resumo semanal")
-        await update.message.reply_text(f"⚠️ Não consegui gerar o resumo agora: {exc}")
+    except Exception:
+        logger.exception("Error generating weekly summary")
+        await update.message.reply_text("⚠️ Could not generate the weekly summary right now.")
         return
 
     await update.message.reply_text(text)
 
 
-async def cmd_perfil(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /profile to display or clear the user's optional Coach profile."""
     settings: Settings = context.bot_data["settings"]
     if not _is_authorized(update, settings) or not update.message or not update.effective_user:
         return
 
     db: Database = context.bot_data["db"]
     user_id = update.effective_user.id
-    if context.args and context.args[0].lower() in ("limpar", "reset", "clear"):
+    if context.args and context.args[0].lower() in ("clear", "reset"):
         await db.upsert_user_profile(
             user_id,
             goal="",
@@ -204,11 +232,48 @@ async def cmd_perfil(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             restrictions="",
             notes="",
         )
-        await update.message.reply_text("🧹 Perfil limpo.")
+        await update.message.reply_text("🧹 Profile cleared.")
         return
 
     profile = await db.get_user_profile(user_id)
     await update.message.reply_html(format_profile(profile))
+
+
+async def cmd_language(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /language to view, set, or reset the preferred AI response language."""
+    settings: Settings = context.bot_data["settings"]
+    if not _is_authorized(update, settings) or not update.message or not update.effective_user:
+        return
+
+    db: Database = context.bot_data["db"]
+    user_id = update.effective_user.id
+
+    if not context.args:
+        active_lang = await resolve_user_language(settings, db, user_id)
+        await update.message.reply_html(
+            f"🌐 <b>Active AI language:</b> <code>{html.escape(active_lang)}</code>\n\n"
+            "Usage:\n"
+            "• <code>/language &lt;language&gt;</code> (e.g., <code>/language en-US</code> or <code>/language Portuguese (Brazil)</code>)\n"
+            "• <code>/language reset</code> — revert to default (<code>BOT_LANGUAGE</code>)"
+        )
+        return
+
+    raw_arg = " ".join(context.args).strip()
+    if raw_arg.lower() in ("reset", "default"):
+        await db.upsert_user_profile(user_id, preferred_language="")
+        await update.message.reply_html(
+            f"🌐 AI language reset to default: <code>{html.escape(settings.bot_language)}</code>."
+        )
+        return
+
+    if not (1 <= len(raw_arg) <= 64):
+        await update.message.reply_text("⚠️ Please provide a language name or tag between 1 and 64 characters.")
+        return
+
+    await db.upsert_user_profile(user_id, preferred_language=raw_arg)
+    await update.message.reply_html(
+        f"✅ AI language updated to <code>{html.escape(raw_arg)}</code>."
+    )
 
 
 async def _send_new_draft_preview(
@@ -247,13 +312,14 @@ async def _refine_existing_draft(
     refinement_text: str | None = None,
     audio_bytes: bytes | None = None,
 ) -> None:
-    assert update.message and update.effective_chat
+    assert update.message and update.effective_chat and update.effective_user
     draft = await db.get_meal_draft(draft_id)
     if not draft:
         return
 
     current = MealAnalysisResult.model_validate_json(draft.draft_json)
     now_local = datetime.now(settings.tz)
+    language = await resolve_user_language(settings, db, update.effective_user.id)
     updated, updated_history_json = await refine_meal(
         settings,
         now_local=now_local,
@@ -261,6 +327,7 @@ async def _refine_existing_draft(
         current_draft=current,
         refinement_text=refinement_text,
         audio_bytes=audio_bytes,
+        language=language,
     )
     await db.update_meal_draft(
         draft.id,
@@ -285,7 +352,7 @@ async def _refine_existing_draft(
                 parse_mode="HTML",
                 reply_markup=keyboard,
             )
-            await update.message.reply_text("✏️ Prévia atualizada acima.")
+            await update.message.reply_text("✏️ Preview updated above.")
             return
         except Exception:
             pass
@@ -295,8 +362,9 @@ async def _refine_existing_draft(
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle meal photos by optimizing the image, caching it securely, and creating a draft."""
     settings: Settings = context.bot_data["settings"]
-    if not _is_authorized(update, settings) or not update.message or not update.message.photo:
+    if not _is_authorized(update, settings) or not update.message or not update.message.photo or not update.effective_user:
         return
 
     db: Database = context.bot_data["db"]
@@ -308,20 +376,24 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     optimized = optimize_image_bytes(raw_bytes)
 
     settings.media_cache_dir.mkdir(parents=True, exist_ok=True)
+    _restrict_path_permissions(settings.media_cache_dir, 0o700)
     temp_path = settings.media_cache_dir / f"{uuid.uuid4().hex}.jpg"
     temp_path.write_bytes(optimized)
+    _restrict_path_permissions(temp_path, 0o600)
 
     try:
+        language = await resolve_user_language(settings, db, update.effective_user.id)
         analysis, history_json = await analyze_new_meal(
             settings,
             now_local=datetime.now(settings.tz),
             caption_or_text=update.message.caption,
             image_bytes=optimized,
+            language=language,
         )
-    except Exception as exc:
+    except Exception:
         temp_path.unlink(missing_ok=True)
-        logger.exception("Erro ao analisar foto da refeição")
-        await update.message.reply_text(f"⚠️ Não consegui analisar a foto agora: {exc}")
+        logger.exception("Error analyzing meal photo")
+        await update.message.reply_text("⚠️ Could not analyze the meal photo right now. Please try again.")
         return
 
     await _send_new_draft_preview(
@@ -335,6 +407,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle voice/audio messages by refining an active draft, logging a meal, or chatting with the Coach."""
     settings: Settings = context.bot_data["settings"]
     if not _is_authorized(update, settings) or not update.message or not update.effective_user:
         return
@@ -361,19 +434,21 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
                 draft_id=active_draft.id,
                 audio_bytes=audio_bytes,
             )
-        except Exception as exc:
-            logger.exception("Erro ao refinar rascunho via áudio")
-            await update.message.reply_text(f"⚠️ Erro ao ajustar rascunho: {exc}")
+        except Exception:
+            logger.exception("Error refining draft via audio")
+            await update.message.reply_text("⚠️ Could not update the meal draft right now.")
         return
 
     try:
         route = await classify_intent(settings, audio_bytes=audio_bytes, audio_media_type=media_type)
         if route.intent == IntentKind.LOG_ENTRY:
+            language = await resolve_user_language(settings, db, update.effective_user.id)
             analysis, history_json = await analyze_new_meal(
                 settings,
                 now_local=datetime.now(settings.tz),
                 audio_bytes=audio_bytes,
                 audio_media_type=media_type,
+                language=language,
             )
             await _send_new_draft_preview(
                 update=update,
@@ -388,12 +463,13 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
         deps = _get_deps(context, update.effective_user.id)
         reply = await run_coach_chat(deps, audio_bytes=audio_bytes, audio_media_type=media_type)
         await update.message.reply_text(reply)
-    except Exception as exc:
-        logger.exception("Erro ao processar áudio")
-        await update.message.reply_text(f"⚠️ Não consegui processar o áudio agora: {exc}")
+    except Exception:
+        logger.exception("Error processing voice/audio message")
+        await update.message.reply_text("⚠️ Could not process the audio message right now.")
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle free-form text messages by refining an active draft, logging a meal, or chatting with the Coach."""
     settings: Settings = context.bot_data["settings"]
     if (
         not _is_authorized(update, settings)
@@ -421,18 +497,20 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 draft_id=active_draft.id,
                 refinement_text=text,
             )
-        except Exception as exc:
-            logger.exception("Erro ao refinar rascunho via texto")
-            await update.message.reply_text(f"⚠️ Erro ao ajustar rascunho: {exc}")
+        except Exception:
+            logger.exception("Error refining draft via text")
+            await update.message.reply_text("⚠️ Could not update the meal draft right now.")
         return
 
     try:
         route = await classify_intent(settings, text=text)
         if route.intent == IntentKind.LOG_ENTRY:
+            language = await resolve_user_language(settings, db, update.effective_user.id)
             analysis, history_json = await analyze_new_meal(
                 settings,
                 now_local=datetime.now(settings.tz),
                 caption_or_text=text,
+                language=language,
             )
             await _send_new_draft_preview(
                 update=update,
@@ -447,6 +525,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         deps = _get_deps(context, update.effective_user.id)
         reply = await run_coach_chat(deps, text=text)
         await update.message.reply_text(reply)
-    except Exception as exc:
-        logger.exception("Erro ao processar texto")
-        await update.message.reply_text(f"⚠️ Ocorreu um erro ao responder: {exc}")
+    except Exception:
+        logger.exception("Error processing text message")
+        await update.message.reply_text("⚠️ An error occurred while generating a response. Please try again.")

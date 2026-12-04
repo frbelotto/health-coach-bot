@@ -43,7 +43,7 @@ async def test_fernet_encryption_roundtrip_and_draft_cleanup(tmp_path: Path) -> 
     assert active is not None
     assert active.id == draft.id
 
-    # Simula expiração forçando updated/expires no passado
+    # Simulate expiration by pushing expires_at into the past
     async with db._connect() as conn:  # noqa: SLF001
         past = (datetime.now(UTC) - timedelta(minutes=40)).isoformat()
         await conn.execute("UPDATE meal_drafts SET expires_at = ? WHERE id = ?", (past, draft.id))
@@ -61,12 +61,15 @@ async def test_user_profile_upsert(tmp_path: Path) -> None:
 
     profile = await db.upsert_user_profile(
         101,
-        goal="Ganhar massa",
-        restrictions="Sem lactose",
+        goal="Build muscle",
+        restrictions="Lactose-free",
+        preferred_language="pt-BR",
     )
-    assert profile.goal == "Ganhar massa"
-    assert profile.restrictions == "Sem lactose"
+    assert profile.goal == "Build muscle"
+    assert profile.restrictions == "Lactose-free"
+    assert profile.preferred_language == "pt-BR"
 
-    updated = await db.upsert_user_profile(101, notes="Treina às 7h")
-    assert updated.goal == "Ganhar massa"
-    assert updated.notes == "Treina às 7h"
+    updated = await db.upsert_user_profile(101, notes="Trains at 7am")
+    assert updated.goal == "Build muscle"
+    assert updated.notes == "Trains at 7am"
+    assert updated.preferred_language == "pt-BR"

@@ -25,7 +25,7 @@ async def classify_intent(
     audio_media_type: str = "audio/ogg",
     agent: Agent[None, IntentRoute] | None = None,
 ) -> IntentRoute:
-    """Classifica texto ou áudio solto entre registro, atualização de perfil ou conversa com Coach."""
+    """Classify free-form text or audio into meal logging, profile update, or coach chat."""
     router_agent = agent or create_router_agent(settings)
     parts: list[str | BinaryContent] = []
     if text:
@@ -33,7 +33,7 @@ async def classify_intent(
     if audio_bytes:
         parts.append(BinaryContent(data=audio_bytes, media_type=audio_media_type))
     if not parts:
-        parts.append("Olá")
+        parts.append("Hello")
 
     result = await router_agent.run(parts)
     return result.output
