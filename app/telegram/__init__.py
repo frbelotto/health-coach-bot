@@ -1,1 +1,1 @@
-"""Camada de interface do usuário via Telegram Bot."""
+"""Telegram Bot user interface layer."""

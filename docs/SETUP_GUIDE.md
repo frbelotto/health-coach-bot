@@ -1,54 +1,56 @@
-# Guia Completo de Setup — Mini Health Coach
+# Complete Setup Guide — Mini Health Coach
 
-Este guia segue a ordem mais prática do zero até o bot funcionando na **Oracle Cloud Always Free VPS**, preparando primeiro a VPS, a rede privada Tailscale e o arquivo `.env` para você ir colando cada chave assim que gerar.
+This guide walks through setting up **Mini Health Coach** from scratch on a VPS (such as an **Oracle Cloud Always Free VPS**), preparing the host, the private **Tailscale** network, and the `.env` configuration file step by step.
 
 ---
 
-## 1. Oracle Cloud VPS + Docker + Tailscale (Zero Portas Públicas)
+## 1. VPS + Docker + Tailscale (Zero Public Ports)
 
-1. Conecte-se por SSH na sua VPS Oracle (Ubuntu 22.04/24.04 ARM64 Ampere ou AMD64) e instale **Docker** e **Tailscale**:
+1. Connect to your Ubuntu 22.04/24.04 VPS (ARM64 Ampere or AMD64) via SSH and install **Docker** and **Tailscale**:
    ```bash
    curl -fsSL https://get.docker.com | sh
    sudo usermod -aG docker $USER
    curl -fsSL https://tailscale.com/install.sh | sh
    sudo tailscale up
    ```
-   *(Saia e entre novamente no SSH — ou rode `newgrp docker` — para aplicar o grupo `docker` sem precisar de `sudo`.)*
+   *(Log out and log back in via SSH — or run `newgrp docker` — so the `docker` group takes effect without `sudo`.)*
 
-2. Ao rodar `sudo tailscale up`, abra o link exibido no navegador:
-   - Clique em **Sign in with Google** (recomendado: use sua mesma conta `@gmail.com`) ou **Sign in with GitHub**.
-   - Clique em **Connect** para autorizar a VPS na sua *tailnet*.
+2. When running `sudo tailscale up`, open the authentication link displayed in the terminal:
+   - Click **Sign in with Google** (recommended: use the same `@gmail.com` account you will connect to Google Health) or **Sign in with GitHub**.
+   - Click **Connect** to authorize the VPS in your *tailnet*.
 
-3. Exponha a porta local `8080` **somente para a sua rede privada Tailscale** com HTTPS automático:
+3. Expose local port `8080` **only to your private Tailscale network** with automatic HTTPS:
    ```bash
    sudo tailscale serve --bg http://127.0.0.1:8080
    ```
-   - **Primeira vez no Tailscale?** Se o comando exibir um link pedindo para ativar HTTPS, abra o link (`https://login.tailscale.com/admin/dns`), clique em **Enable HTTPS** e rode o comando novamente.
+   - **First time using Tailscale Serve?** If the command prints a link asking you to enable HTTPS, open `https://login.tailscale.com/admin/dns`, click **Enable HTTPS**, and re-run the command above.
 
-4. Verifique e anote a URL privada gerada pelo Tailscale:
+4. Verify and record your private Tailscale URL:
    ```bash
    tailscale serve status
    ```
-   Você verá algo no formato: `https://<nome-da-vps>.<seu-tailnet>.ts.net`.
+   You will see a URL in the format: `https://<vps-name>.<your-tailnet>.ts.net`.
 
 ---
 
-## 2. Clonar o repositório na VPS e criar o `.env`
+## 2. Clone the Repository and Configure `.env`
 
-Como o repositório `frbelotto/health-coach-bot` é **privado**, gere uma **Deploy Key SSH** somente leitura na VPS:
-
-1. Na VPS, gere a chave SSH:
+1. Clone the public repository over HTTPS and copy `.env.example`:
    ```bash
-   ssh-keygen -t ed25519 -C "oracle-vps-health-coach" -f ~/.ssh/id_ed25519_health_coach -N ""
+   git clone https://github.com/frbelotto/health-coach-bot.git
+   cd health-coach-bot
+   cp .env.example .env
    ```
-   Depois exiba **somente** a chave pública:
+
+   <details>
+   <summary>Optional: Using a read-only SSH Deploy Key (for private forks)</summary>
+
+   If you maintain a private fork, generate a dedicated read-only SSH Deploy Key on the VPS:
    ```bash
+   ssh-keygen -t ed25519 -C "vps-health-coach" -f ~/.ssh/id_ed25519_health_coach -N ""
    cat ~/.ssh/id_ed25519_health_coach.pub
    ```
-2. No GitHub, abra `frbelotto/health-coach-bot` → **Settings → Deploy keys → Add deploy key**:
-   - **Title:** `Oracle VPS`
-   - **Key:** cole **apenas a linha única** que começa com `ssh-ed25519 AAAAC3Nza...` e termina com `oracle-vps-health-coach` (não copie o desenho nem o `SHA256:...`). Deixe *Allow write access* desmarcado.
-3. Configure o SSH na VPS e clone o projeto:
+   In GitHub, open your fork's **Settings → Deploy keys → Add deploy key**, paste the single-line public key (`ssh-ed25519 ...`), and leave **Allow write access** unchecked. Then configure `~/.ssh/config`:
    ```bash
    cat << 'EOF' >> ~/.ssh/config
    Host github-health-coach
@@ -59,110 +61,123 @@ Como o repositório `frbelotto/health-coach-bot` é **privado**, gere uma **Depl
    EOF
    chmod 600 ~/.ssh/config
 
-   git clone git@github-health-coach:frbelotto/health-coach-bot.git
+   git clone git@github-health-coach:<your-user>/health-coach-bot.git
    cd health-coach-bot
    cp .env.example .env
    ```
-4. *(Opcional recomendado)* Gere uma chave Fernet para criptografar o `refresh_token` salvo no SQLite (usando apenas Python padrão):
+   </details>
+
+2. Generate a **Fernet encryption key** (`TOKEN_ENCRYPTION_KEY`) to encrypt stored OAuth refresh tokens at rest in SQLite:
    ```bash
    python3 -c "import os, base64; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
    ```
-5. Abra o `.env` (`nano .env`) e já preencha a URL do Tailscale obtida no Passo 1 e a chave Fernet:
+   *(If `TOKEN_ENCRYPTION_KEY` is left empty, tokens are stored unencrypted; setting a Fernet key is strongly recommended for production deployments. Keep a backup of this key — losing it requires re-authenticating via `/auth`.)*
+
+3. Open `.env` (`nano .env`) and set the Tailscale URL from Step 1, your encryption key, and your default AI language (`BOT_LANGUAGE`):
    ```env
-   PUBLIC_BASE_URL=https://<nome-da-vps>.<seu-tailnet>.ts.net
-   GOOGLE_REDIRECT_URI=https://<nome-da-vps>.<seu-tailnet>.ts.net/oauth/callback
-   TOKEN_ENCRYPTION_KEY=<cole-aqui-se-gerou>
+   PUBLIC_BASE_URL=https://<vps-name>.<your-tailnet>.ts.net
+   GOOGLE_REDIRECT_URI=https://<vps-name>.<your-tailnet>.ts.net/oauth/callback
+   TOKEN_ENCRYPTION_KEY=<paste-generated-fernet-key>
+   BOT_LANGUAGE=en-US
    ```
+   - `BOT_LANGUAGE` sets the default language for AI meal analysis and coaching responses (e.g., `en-US`, `pt-BR`, `es-ES`). Bot commands, buttons, and system messages remain in English, and you can override the AI language at any time in Telegram with `/language <code>`.
 
 ---
 
-## 3. Bot do Telegram (`@BotFather` + `@userinfobot`)
+## 3. Telegram Bot (`@BotFather` + `@userinfobot`)
 
-1. No Telegram, abra **@BotFather**, envie `/newbot`, escolha nome e username (ex.: `MeuHealthCoachBot`) e copie o token gerado.
-2. Abra **@userinfobot** e envie `/start` para descobrir seu ID numérico do Telegram.
-3. Cole ambos no `.env`:
+1. On Telegram, open **@BotFather**, send `/newbot`, choose a display name and username (e.g., `MyHealthCoachBot`), and copy the generated bot token.
+2. Open **@userinfobot** and send `/start` to obtain your numeric Telegram user ID.
+3. Add both to `.env`:
    ```env
-   TELEGRAM_BOT_TOKEN=<token-do-botfather>
-   ALLOWED_TELEGRAM_USER_ID=<seu-id-numerico>
+   TELEGRAM_BOT_TOKEN=<botfather-token>
+   ALLOWED_TELEGRAM_USER_ID=<your-numeric-id>
    ```
+   Only `ALLOWED_TELEGRAM_USER_ID` is permitted to interact with the bot; all other Telegram users are silently ignored.
 
 ---
 
-## 4. Chave da Gemini API (Google AI Studio — Free Tier)
+## 4. Gemini API Key (Google AI Studio — Free Tier)
 
-1. Acesse [aistudio.google.com](https://aistudio.google.com/) com sua conta Google.
-2. Vá em **Get API key → Create API key** (não precisa cadastrar cartão de crédito no Free Tier).
-3. Cole a chave no `.env`:
+1. Sign in at [aistudio.google.com](https://aistudio.google.com/) with your Google account.
+2. Go to **Get API key → Create API key** (no credit card is required for the Free Tier).
+3. Add the key to `.env`:
    ```env
-   GEMINI_API_KEY=<sua-chave-ai-studio>
+   GEMINI_API_KEY=<your-ai-studio-key>
    ```
-4. Os fallbacks padrão (`LLM_MODEL=google:gemini-4-hydrogen` e `LLM_FALLBACK_MODELS=google:gemini-3.8-flash,google:gemini-3.5-flash-lite`) alternam automaticamente se algum modelo atingir o limite diário gratuito (`429`).
+4. The default model configuration (`LLM_MODEL=google:gemini-4-hydrogen` and `LLM_FALLBACK_MODELS=google:gemini-3.8-flash,google:gemini-3.5-flash-lite`) automatically falls back to secondary models if a model hits daily quota or `429` rate limits.
 
 ---
 
 ## 5. Google Cloud OAuth 2.0 (Google Health API v4)
 
-Referência oficial: https://developers.google.com/health/setup
+Official reference: https://developers.google.com/health/setup
 
-> **Atalho oficial:** na página https://developers.google.com/health/setup existe o botão guiado **Enable the API and get an OAuth 2.0 Client ID** (ao perguntar *"Where are you calling from?"*, selecione **Web Server** e depois ajuste a Redirect URI). Se preferir fazer manualmente no Console, siga os links diretos abaixo:
+> **Quick shortcut:** The official setup page includes a guided **Enable the API and get an OAuth 2.0 Client ID** button (when asked *"Where are you calling from?"*, select **Web Server** and then adjust the Redirect URI). If you prefer configuring it manually in the Google Cloud Console, follow the steps below:
 
-1. **Criar/selecionar projeto e ativar a API:**
-   - Acesse diretamente: https://console.developers.google.com/apis/library/health.googleapis.com
-   - Selecione (ou crie) seu projeto no topo e clique em **Ativar / Enable**.
-2. **Configurar o Google Auth Platform e criar o Client OAuth:**
-   - Acesse: https://console.developers.google.com/apis/credentials
-   - Clique em **+ Create Credentials → OAuth client ID**.
-   - Se aparecer *"Google Auth Platform not configured yet"*, clique em **Get Started**:
-     - **App Information:** dê um nome (ex.: `Mini Health Coach`) e selecione seu e-mail de suporte.
-     - **Audience:** selecione **External** → *Next*.
-     - **Contact Information:** informe seu e-mail → *Next*.
-     - Aceite os termos → **Create**.
-   - Clique em **Create OAuth client**:
+1. **Create or select a project and enable the API:**
+   - Open: https://console.developers.google.com/apis/library/health.googleapis.com
+   - Select (or create) your project at the top and click **Enable**.
+
+2. **Configure Google Auth Platform and create the OAuth Client:**
+   - Open: https://console.developers.google.com/apis/credentials
+   - Click **+ Create Credentials → OAuth client ID**.
+   - If prompted with *"Google Auth Platform not configured yet"*, click **Get Started**:
+     - **App Information:** enter an app name (e.g., `Mini Health Coach`) and select your support email.
+     - **Audience:** select **External** → **Next**.
+     - **Contact Information:** enter your email → **Next**.
+     - Accept the terms → **Create**.
+   - Click **Create OAuth client**:
      - **Application type:** `Web application`
-     - **Authorized redirect URIs:** adicione `https://<nome-da-vps>.<seu-tailnet>.ts.net/oauth/callback` *(e opcionalmente `http://127.0.0.1:8080/oauth/callback`)*
-     - Clique em **Create** e **copie imediatamente** o `Client ID` e o `Client Secret` para o `.env` *(o Google não exibe o Secret novamente depois de fechar a janela)*:
+     - **Authorized redirect URIs:** add `https://<vps-name>.<your-tailnet>.ts.net/oauth/callback` *(and optionally `http://127.0.0.1:8080/oauth/callback` for local SSH-tunnel testing)*
+     - Click **Create** and **immediately copy** the `Client ID` and `Client Secret` into `.env` *(Google does not show the secret again after closing the dialog)*:
        ```env
-       GOOGLE_CLIENT_ID=<seu-client-id>.apps.googleusercontent.com
-       GOOGLE_CLIENT_SECRET=<seu-client-secret>
+       GOOGLE_CLIENT_ID=<your-client-id>.apps.googleusercontent.com
+       GOOGLE_CLIENT_SECRET=<your-client-secret>
        ```
-3. **Adicionar você como Test user (obrigatório em modo Testing):**
-   - Acesse diretamente: https://console.developers.google.com/auth/audience
-   - Confirme *Publishing status = Testing* e *User type = External*.
-   - Em **Test users**, clique em **+ Add users**, informe seu `@gmail.com` e clique em **Save**.
-4. **Adicionar os 4 escopos da Google Health API:**
-   - Acesse diretamente: https://console.developers.google.com/auth/scopes
-   - Clique em **Add or remove scopes**, filtre na coluna **API** por `Google Health API` e marque:
+
+3. **Add yourself as a Test User (required while in Testing mode):**
+   - Open: https://console.developers.google.com/auth/audience
+   - Confirm **Publishing status = Testing** and **User type = External**.
+   - Under **Test users**, click **+ Add users**, enter your `@gmail.com` address, and click **Save**.
+
+4. **Add the 4 Google Health API scopes:**
+   - Open: https://console.developers.google.com/auth/scopes
+   - Click **Add or remove scopes**, filter the **API** column by `Google Health API`, and select:
      - `https://www.googleapis.com/auth/googlehealth.nutrition.writeonly`
      - `https://www.googleapis.com/auth/googlehealth.nutrition.readonly`
      - `https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly`
      - `https://www.googleapis.com/auth/googlehealth.sleep.readonly`
-   - Clique em **Update** e depois em **Save**.
+   - Click **Update** and then **Save**.
 
 ---
 
-## 6. Subir o Bot e Fazer o Primeiro Login no iPhone
+## 6. Start the Bot and Complete First Login
 
-1. Na VPS, dentro da pasta `health-coach-bot`, suba o container:
+1. On the VPS, inside the `health-coach-bot` directory, build and start the container:
    ```bash
    docker compose up -d --build
    docker compose logs -f
    ```
-2. Confirme que o servidor local responde:
+
+2. Confirm the local OAuth/health server responds:
    ```bash
    curl http://127.0.0.1:8080/healthz
    ```
-   Deve retornar `{"status":"ok"}`.
-3. No **iPhone**:
-   - Instale o app **Tailscale** na App Store e entre com a **mesma conta** usada no Passo 1.
-   - Abra o seu bot no Telegram e envie `/start` e depois `/auth`.
-   - Toque em **Autorizar via Tailscale** → faça login na sua conta Google → pronto!
-4. A cada 6 dias o bot envia um lembrete preventivo com o link de renovação em 1 toque (por conta da expiração de 7 dias do modo *Testing* no Google Cloud).
+   Expected output: `{"status":"ok"}`.
+
+3. On your **phone** (e.g., iPhone or Android):
+   - Install the **Tailscale** app and sign in with the **same Tailscale account** used in Step 1.
+   - Open your bot in Telegram, send `/start`, and then send `/auth`.
+   - Tap **Authorize via Tailscale**, sign in with your Google account, and grant permissions.
+
+4. While your Google Cloud app remains in *Testing* mode, the bot proactively sends a 1-tap renewal reminder on the **6th day** before the 7-day OAuth refresh token expires.
 
 ---
 
-## 7. Como atualizar o bot no futuro
+## 7. Updating the Bot
 
-Sempre que houver alterações no repositório:
+Whenever you pull new updates from the repository:
 ```bash
 cd ~/health-coach-bot
 git pull
@@ -171,16 +186,15 @@ docker compose up -d --build
 
 ---
 
-## 8. Opcional: Migrar o OAuth para "In Production" (evitar renovação a cada 7 dias)
+## 8. Optional: Migrating OAuth to "In Production" (Avoid 7-Day Expiration)
 
-Enquanto o projeto no Google Cloud permanece em **Testing**, o `refresh_token` expira automaticamente em **7 dias** (referência oficial: https://developers.google.com/health/setup).
+While a Google Cloud OAuth app is in **Testing** mode, its `refresh_token` automatically expires after **7 days** (official reference: https://developers.google.com/health/setup).
 
-Depois de validar que tudo está funcionando bem, você pode eliminar essa expiração semanal **sem precisar fazer auditoria/verificação paga**, pois apps não verificados continuam funcionando com o limite gratuito de até **100 usuários**:
+Once you have verified that everything works, you can eliminate the 7-day expiration **without paid verification/audit**, because unverified apps in *In Production* mode continue working for up to **100 users** for free:
 
-1. Acesse a página **Audience** do seu projeto no Google Cloud: https://console.developers.google.com/auth/audience
-2. Em **Publishing status**, clique em **Publish App** e confirme a mudança de **Testing** para **In Production** *(não é necessário submeter o app para verificação, pois ele é apenas para uso pessoal)*.
-3. No Telegram, envie `/auth` **uma última vez** e conclua o login:
-   - Como o app não passou por verificação pública, o Google exibirá a tela *"O Google não verificou este app"*.
-   - Toque em **Avançado (Advanced) → Acessar \<nome do seu app\> (não seguro)** e conceda as permissões normalmente.
-4. A partir daí, o novo `refresh_token` emitido em modo **In Production** **não expira em 7 dias** — ele permanece válido de forma contínua enquanto o bot estiver em uso (expira apenas após ~6 meses de inatividade ou se você revogar o acesso manualmente na sua Conta Google).
-
+1. Open the **Audience** page of your Google Cloud project: https://console.developers.google.com/auth/audience
+2. Under **Publishing status**, click **Publish App** and confirm moving from **Testing** to **In Production** *(you do not need to submit the app for verification since it is strictly for personal use)*.
+3. In Telegram, send `/auth` **one last time** and complete the login:
+   - Because the app is unverified, Google will display *"Google hasn't verified this app"*.
+   - Tap **Advanced → Go to \<your-app-name\> (unsafe)** and grant the requested permissions.
+4. From this point on, the new `refresh_token` issued in **In Production** mode **does not expire every 7 days** — it remains valid continuously as long as the bot is in use (it only expires after ~6 months of inactivity or if you manually revoke access in your Google Account).

@@ -3,7 +3,6 @@ from __future__ import annotations
 import html
 import logging
 from datetime import UTC, datetime, time, timedelta
-from pathlib import Path
 
 from telegram.ext import ContextTypes
 
@@ -12,23 +11,22 @@ from app.config import Settings
 from app.db import Database
 from app.google_health.client import GoogleHealthClient
 from app.oauth_server import build_authorization_url
+from app.telegram.callbacks import _cleanup_media_files
 
 logger = logging.getLogger(__name__)
 
 
 async def cleanup_stale_media_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Remove mídias temporárias de rascunhos expirados ou finalizados."""
+    """Remove temporary media files from expired or finalized drafts."""
+    settings: Settings = context.bot_data["settings"]
     db: Database = context.bot_data["db"]
     stale_paths = await db.expire_and_collect_stale_media()
-    for raw in stale_paths:
-        try:
-            Path(raw).unlink(missing_ok=True)
-        except OSError as exc:
-            logger.warning("Erro ao remover mídia expirada %s: %s", raw, exc)
+    if stale_paths:
+        _cleanup_media_files(stale_paths, settings.media_cache_dir)
 
 
 async def check_oauth_expiry_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Alerta proativamente no 6º dia antes da expiração de 7 dias do token OAuth em modo Testing."""
+    """Proactively alert on day 6 before the 7-day OAuth Testing token expires."""
     settings: Settings = context.bot_data["settings"]
     db: Database = context.bot_data["db"]
 
@@ -47,11 +45,11 @@ async def check_oauth_expiry_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         await context.bot.send_message(
             chat_id=settings.allowed_telegram_user_id,
             text=(
-                "⏰ <b>Renovação preventiva do Google Health</b>\n\n"
-                "Seu login OAuth em modo <i>Testing</i> completa 6 dias hoje e expira amanhã.\n"
-                "Toque em um dos links abaixo para renovar em 1 clique:\n\n"
-                f"• <a href=\"{html.escape(tailscale_link)}\">Renovar via Tailscale</a>\n"
-                f"• <a href=\"{html.escape(google_url)}\">Renovar direto no Google</a>"
+                "⏰ <b>Proactive Google Health Renewal</b>\n\n"
+                "Your OAuth login in <i>Testing</i> mode turns 6 days old today and expires tomorrow.\n"
+                "Tap one of the links below to renew in 1 click:\n\n"
+                f"• <a href=\"{html.escape(tailscale_link)}\">Renew via Tailscale</a>\n"
+                f"• <a href=\"{html.escape(google_url)}\">Renew directly with Google</a>"
             ),
             parse_mode="HTML",
             disable_web_page_preview=True,
@@ -60,7 +58,7 @@ async def check_oauth_expiry_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Envia o resumo semanal automático no dia e horário configurados no .env."""
+    """Send the automatic weekly summary on the day and time configured in .env."""
     settings: Settings = context.bot_data["settings"]
     db: Database = context.bot_data["db"]
     gh_client: GoogleHealthClient = context.bot_data["gh_client"]
@@ -76,31 +74,31 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     )
     try:
         summary_text = await generate_weekly_summary_text(deps)
-    except Exception as exc:
-        logger.exception("Erro no job de resumo semanal")
+    except Exception:
+        logger.exception("Error in weekly summary job")
         await context.bot.send_message(
             chat_id=settings.allowed_telegram_user_id,
-            text=f"⚠️ Não foi possível gerar o resumo semanal automático: {exc}",
+            text="⚠️ Could not generate the automatic weekly summary right now.",
         )
         return
 
     await context.bot.send_message(
         chat_id=settings.allowed_telegram_user_id,
-        text=f"📊 Resumo Semanal do Coach\n\n{summary_text}",
+        text=f"📊 Weekly Coach Summary\n\n{summary_text}",
     )
 
 
 def register_jobs(application, settings: Settings) -> None:
-    """Agenda limpeza de mídia, checagem diária de expiração OAuth e resumo semanal."""
+    """Schedule media cleanup, daily OAuth expiry check, and weekly summary jobs."""
     job_queue = application.job_queue
     if not job_queue:
-        logger.warning("JobQueue indisponível; instale python-telegram-bot[job-queue].")
+        logger.warning("JobQueue unavailable; install python-telegram-bot[job-queue].")
         return
 
     job_queue.run_repeating(cleanup_stale_media_job, interval=300, first=60)
     job_queue.run_repeating(check_oauth_expiry_job, interval=6 * 3600, first=30)
 
-    # python-telegram-bot usa 0=domingo..6=sábado; nosso .env usa padrão Python 0=segunda..6=domingo
+    # python-telegram-bot uses 0=Sunday..6=Saturday; .env uses Python convention 0=Monday..6=Sunday
     ptb_day = (settings.weekly_summary_day_of_week + 1) % 7
     target_time = time(
         hour=settings.weekly_summary_hour,

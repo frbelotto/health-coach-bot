@@ -22,38 +22,69 @@ logger = logging.getLogger(__name__)
 
 
 def build_draft_keyboard(draft_id: int, granularity_mode: str, has_multiple_items: bool) -> InlineKeyboardMarkup:
+    """Build the inline keyboard for confirming, toggling granularity, or cancelling a meal draft."""
     buttons: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton("✅ Salvar no Google Health", callback_data=f"save:{draft_id}")]
+        [InlineKeyboardButton("✅ Save to Google Health", callback_data=f"save:{draft_id}")]
     ]
     second_row: list[InlineKeyboardButton] = []
     if has_multiple_items:
         toggle_label = (
-            "📦 Agrupar em 1 registro"
+            "📦 Group into 1 entry"
             if granularity_mode == "separated"
-            else "🧩 Separar itens"
+            else "🧩 Split items"
         )
         second_row.append(InlineKeyboardButton(toggle_label, callback_data=f"toggle:{draft_id}"))
-    second_row.append(InlineKeyboardButton("❌ Cancelar", callback_data=f"cancel:{draft_id}"))
+    second_row.append(InlineKeyboardButton("❌ Cancel", callback_data=f"cancel:{draft_id}"))
     buttons.append(second_row)
     return InlineKeyboardMarkup(buttons)
 
 
 def build_undo_keyboard(entry_ids: list[int]) -> InlineKeyboardMarkup:
+    """Build the inline Undo keyboard for recently logged entries."""
     joined = ",".join(str(eid) for eid in entry_ids)
     return InlineKeyboardMarkup(
-        [[InlineKeyboardButton("↩️ Desfazer envio", callback_data=f"undo:{joined}")]]
+        [[InlineKeyboardButton("↩️ Undo", callback_data=f"undo:{joined}")]]
     )
 
 
-def _cleanup_media_files(paths: list[str]) -> None:
+def _cleanup_media_files(paths: list[str], media_cache_dir: Path) -> None:
+    """Delete temporary media files only if they resolve inside media_cache_dir."""
+    resolved_cache_dir = media_cache_dir.resolve()
     for raw in paths:
         try:
-            Path(raw).unlink(missing_ok=True)
+            candidate = Path(raw).resolve()
+            if not candidate.is_relative_to(resolved_cache_dir):
+                logger.warning("Skipping media cleanup outside media_cache_dir: %s", raw)
+                continue
+            candidate.unlink(missing_ok=True)
         except OSError as exc:
-            logger.warning("Não foi possível remover mídia temporária %s: %s", raw, exc)
+            logger.warning("Failed to remove temporary media %s: %s", raw, exc)
+
+
+async def _rollback_created_entries(
+    gh_client: GoogleHealthClient,
+    nutrition_names: list[str],
+    hydration_names: list[str],
+) -> bool:
+    """Best-effort rollback of already-created Google Health entries after a partial save failure."""
+    rollback_ok = True
+    if nutrition_names:
+        try:
+            await gh_client.batch_delete("nutrition-log", nutrition_names)
+        except Exception:
+            logger.exception("Failed to roll back nutrition-log entries during partial save failure")
+            rollback_ok = False
+    if hydration_names:
+        try:
+            await gh_client.batch_delete("hydration-log", hydration_names)
+        except Exception:
+            logger.exception("Failed to roll back hydration-log entries during partial save failure")
+            rollback_ok = False
+    return rollback_ok
 
 
 async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle inline button callbacks for meal drafts (toggle, cancel, save) and undo."""
     query = update.callback_query
     if not query or not query.data:
         return
@@ -63,18 +94,22 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     gh_client: GoogleHealthClient = context.bot_data["gh_client"]
 
     user = update.effective_user
-    if not user or user.id != settings.allowed_telegram_user_id:
-        await query.answer("Acesso não autorizado.", show_alert=True)
+    if not user or settings.allowed_telegram_user_id <= 0 or user.id != settings.allowed_telegram_user_id:
+        await query.answer("Unauthorized access.", show_alert=True)
         return
 
     await query.answer()
     action, _, target = query.data.partition(":")
 
     if action == "toggle":
-        draft_id = int(target)
+        try:
+            draft_id = int(target)
+        except ValueError:
+            await query.edit_message_text("⚠️ Invalid draft identifier.")
+            return
         draft = await db.get_meal_draft(draft_id)
-        if not draft or draft.status != "active":
-            await query.edit_message_text("⏳ Este rascunho já foi finalizado ou expirou.")
+        if not draft or draft.telegram_user_id != user.id or draft.status != "active":
+            await query.edit_message_text("⏳ This draft has already been finalized or expired.")
             return
 
         new_mode = "grouped" if draft.granularity_mode == "separated" else "separated"
@@ -86,26 +121,34 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     if action == "cancel":
-        draft_id = int(target)
-        draft = await db.get_meal_draft(draft_id)
-        if not draft or draft.status != "active":
-            await query.edit_message_text("⏳ Este rascunho já foi finalizado ou expirou.")
+        try:
+            draft_id = int(target)
+        except ValueError:
+            await query.edit_message_text("⚠️ Invalid draft identifier.")
             return
-        _cleanup_media_files(draft.media_paths)
+        draft = await db.get_meal_draft(draft_id)
+        if not draft or draft.telegram_user_id != user.id or draft.status != "active":
+            await query.edit_message_text("⏳ This draft has already been finalized or expired.")
+            return
+        _cleanup_media_files(draft.media_paths, settings.media_cache_dir)
         await db.update_meal_draft(
             draft_id,
             status="cancelled",
             message_history_json="",
             media_paths=[],
         )
-        await query.edit_message_text("❌ Registro cancelado e mídia temporária removida.")
+        await query.edit_message_text("❌ Entry cancelled and temporary media removed.")
         return
 
     if action == "save":
-        draft_id = int(target)
+        try:
+            draft_id = int(target)
+        except ValueError:
+            await query.edit_message_text("⚠️ Invalid draft identifier.")
+            return
         draft = await db.get_meal_draft(draft_id)
-        if not draft or draft.status != "active":
-            await query.edit_message_text("⏳ Este rascunho já foi finalizado ou expirou.")
+        if not draft or draft.telegram_user_id != user.id or draft.status != "active":
+            await query.edit_message_text("⏳ This draft has already been finalized or expired.")
             return
 
         analysis = MealAnalysisResult.model_validate_json(draft.draft_json)
@@ -157,12 +200,24 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 )
                 hydration_names.append(await gh_client.create_hydration_log(h_payload))
 
-        except GoogleHealthAuthError as exc:
-            await query.message.reply_text(f"🔐 {exc}\nUse /auth para conectar sua conta.")
-            return
-        except GoogleHealthAPIError as exc:
-            logger.exception("Erro ao salvar no Google Health")
-            await query.message.reply_text(f"⚠️ Erro ao enviar para o Google Health: {exc.message}")
+        except (GoogleHealthAuthError, GoogleHealthAPIError) as exc:
+            logger.exception("Failed to save meal draft %s to Google Health", draft_id)
+            rollback_msg = ""
+            if nutrition_names or hydration_names:
+                rollback_ok = await _rollback_created_entries(gh_client, nutrition_names, hydration_names)
+                if rollback_ok:
+                    rollback_msg = " Any partially saved items were automatically rolled back."
+                else:
+                    rollback_msg = " Automatic rollback of partially saved items could not be completed."
+
+            if isinstance(exc, GoogleHealthAuthError):
+                await query.message.reply_text(
+                    f"🔐 {exc}\nUse /auth to connect your account.{rollback_msg}"
+                )
+            else:
+                await query.message.reply_text(
+                    f"⚠️ Failed to save to Google Health. Please try again later.{rollback_msg}"
+                )
             return
 
         entry_ids: list[int] = []
@@ -181,11 +236,11 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 telegram_user_id=user.id,
                 data_type="hydration-log",
                 resource_names=hydration_names,
-                summary_text=f"Hidratação ({analysis.total_hydration_ml:.0f} ml)",
+                summary_text=f"Hydration ({analysis.total_hydration_ml:.0f} ml)",
             )
             entry_ids.append(rec.id)
 
-        _cleanup_media_files(draft.media_paths)
+        _cleanup_media_files(draft.media_paths, settings.media_cache_dir)
         await db.update_meal_draft(
             draft.id,
             status="saved",
@@ -194,13 +249,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         )
 
         msg = (
-            f"✅ <b>Salvo no Google Health!</b>\n"
+            f"✅ <b>Saved to Google Health!</b>\n"
             f"🍽️ {html.escape(analysis.summary_title)}"
         )
         if analysis.items:
-            msg += f" — {analysis.total_calories_kcal:.0f} kcal ({len(nutrition_names)} registro(s))"
+            msg += f" — {analysis.total_calories_kcal:.0f} kcal ({len(nutrition_names)} entry/entries)"
         if hydration_names:
-            msg += f"\n💧 Hidratação: {analysis.total_hydration_ml:.0f} ml"
+            msg += f"\n💧 Hydration: {analysis.total_hydration_ml:.0f} ml"
 
         reply_markup = build_undo_keyboard(entry_ids) if entry_ids else None
         await query.edit_message_text(text=msg, parse_mode="HTML", reply_markup=reply_markup)
@@ -209,7 +264,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     if action == "undo":
         entry_ids = [int(x) for x in target.split(",") if x.isdigit()]
         if not entry_ids:
-            await query.edit_message_text("⚠️ Nenhum registro encontrado para desfazer.")
+            await query.edit_message_text("⚠️ No entries found to undo.")
             return
 
         try:
@@ -222,8 +277,9 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         except GoogleHealthAuthError as exc:
             await query.message.reply_text(f"🔐 {exc}")
             return
-        except GoogleHealthAPIError as exc:
-            await query.message.reply_text(f"⚠️ Erro ao desfazer no Google Health: {exc.message}")
+        except GoogleHealthAPIError:
+            logger.exception("Failed to undo entries %s in Google Health", entry_ids)
+            await query.message.reply_text("⚠️ Failed to undo entry in Google Health. Please try again later.")
             return
 
-        await query.edit_message_text("↩️ Registro removido do Google Health com sucesso.")
+        await query.edit_message_text("↩️ Entry successfully removed from Google Health.")

@@ -1,0 +1,32 @@
+# Secrets & local runtime data
+.env
+.env.*
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+media_cache/
+logs/
+*.log
+
+# Version control & CI
+.git/
+.github/
+
+# Python virtualenvs & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# IDE & editor files
+.vscode/
+.idea/
+
+# Non-runtime project directories
+tests/
+docs/

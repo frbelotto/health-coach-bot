@@ -4,12 +4,12 @@ from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Configurações centralizadas da aplicação carregadas via .env."""
+    """Centralized application settings loaded via .env."""
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -18,46 +18,56 @@ class Settings(BaseSettings):
     )
 
     # Telegram
-    telegram_bot_token: str = Field(default="", description="Token do bot gerado no @BotFather")
+    telegram_bot_token: SecretStr = Field(
+        default=SecretStr(""),
+        description="Bot token generated via @BotFather",
+    )
     allowed_telegram_user_id: int = Field(
         default=0,
-        description="ID numérico do único usuário autorizado no Telegram",
+        description="Numeric Telegram ID of the single authorized user",
     )
 
-    # IA (Pydantic AI)
-    gemini_api_key: str = Field(default="", description="Chave da API do Google AI Studio")
+    # AI (Pydantic AI)
+    gemini_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="Google AI Studio API key",
+    )
     llm_model: str = Field(
         default="google:gemini-4-hydrogen",
-        description="Modelo principal no formato <provider>:<model>",
+        description="Primary model in <provider>:<model> format",
     )
     llm_fallback_models: str = Field(
         default="google:gemini-3.8-flash,google:gemini-3.5-flash-lite",
-        description="Lista separada por vírgula de modelos de fallback para erro 429/quota",
+        description="Comma-separated list of fallback models for 429/quota errors",
     )
     llm_coach_model: str = Field(
         default="",
-        description="Modelo opcional específico para o Coach (se vazio, reutiliza llm_model)",
+        description="Optional Coach-specific model (reuses llm_model when empty)",
+    )
+    bot_language: str = Field(
+        default="en-US",
+        description="Default language for AI responses and nutritional analysis (any language name or BCP-47 tag)",
     )
 
     # Google Cloud OAuth 2.0 (Google Health API v4)
     google_client_id: str = Field(default="")
-    google_client_secret: str = Field(default="")
+    google_client_secret: SecretStr = Field(default=SecretStr(""))
     google_redirect_uri: str = Field(default="http://127.0.0.1:8080/oauth/callback")
 
-    # Segurança & Persistência
-    token_encryption_key: str = Field(
-        default="",
-        description="Chave Fernet opcional para criptografar refresh_token no SQLite",
+    # Security & Persistence
+    token_encryption_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="Optional Fernet key to encrypt refresh_token at rest in SQLite",
     )
     database_path: Path = Field(default=Path("data/health_coach.db"))
     media_cache_dir: Path = Field(default=Path("data/media_cache"))
 
-    # Servidor OAuth Local
+    # Local OAuth Server
     oauth_host: str = Field(default="127.0.0.1")
     oauth_port: int = Field(default=8080)
     public_base_url: str = Field(default="http://127.0.0.1:8080")
 
-    # Fuso horário & Agendamentos
+    # Timezone & Scheduling
     user_timezone: str = Field(default="America/Sao_Paulo")
     weekly_summary_day_of_week: int = Field(default=6, ge=0, le=6)
     weekly_summary_hour: int = Field(default=20, ge=0, le=23)

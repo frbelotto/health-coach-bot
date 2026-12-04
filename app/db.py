@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -30,6 +31,16 @@ def _parse_iso(value: str | None) -> datetime | None:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=UTC)
     return dt.astimezone(UTC)
+
+
+def _restrict_path_permissions(path: Path, mode: int) -> None:
+    """Restrict filesystem permissions on POSIX hosts; no-op elsewhere."""
+    if os.name != "posix" or not path.exists():
+        return
+    try:
+        os.chmod(path, mode)
+    except OSError as exc:
+        logger.warning("Could not set permissions %o on %s: %s", mode, path, exc)
 
 
 @dataclass(slots=True)
@@ -77,11 +88,12 @@ class UserProfileRecord:
     dietary_preferences: str
     restrictions: str
     notes: str
+    preferred_language: str
     updated_at: datetime
 
 
 class Database:
-    """Camada de persistência assíncrona em SQLite."""
+    """Asynchronous SQLite persistence layer."""
 
     def __init__(self, db_path: Path, encryption_key: str = "") -> None:
         self.db_path = db_path
@@ -101,22 +113,29 @@ class Database:
         if value.startswith("fernet:"):
             if not self._fernet:
                 raise RuntimeError(
-                    "Token criptografado encontrado no SQLite, mas TOKEN_ENCRYPTION_KEY não está configurada."
+                    "Encrypted token found in SQLite, but TOKEN_ENCRYPTION_KEY is not configured."
                 )
             raw = value.removeprefix("fernet:").encode("utf-8")
             try:
                 return self._fernet.decrypt(raw).decode("utf-8")
             except InvalidToken as exc:
-                raise RuntimeError("Falha ao descriptografar token com TOKEN_ENCRYPTION_KEY.") from exc
+                raise RuntimeError("Failed to decrypt token with TOKEN_ENCRYPTION_KEY.") from exc
         return value
+
+    def _restrict_db_files(self) -> None:
+        _restrict_path_permissions(self.db_path.parent, 0o700)
+        for suffix in ("", "-wal", "-shm"):
+            _restrict_path_permissions(Path(f"{self.db_path}{suffix}"), 0o600)
 
     @asynccontextmanager
     async def _connect(self) -> AsyncIterator[aiosqlite.Connection]:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        _restrict_path_permissions(self.db_path.parent, 0o700)
         async with aiosqlite.connect(self.db_path) as conn:
             conn.row_factory = aiosqlite.Row
             await conn.execute("PRAGMA journal_mode=WAL;")
             await conn.execute("PRAGMA foreign_keys=ON;")
+            self._restrict_db_files()
             yield conn
 
     async def init(self) -> None:
@@ -175,6 +194,7 @@ class Database:
                     dietary_preferences TEXT NOT NULL DEFAULT '',
                     restrictions TEXT NOT NULL DEFAULT '',
                     notes TEXT NOT NULL DEFAULT '',
+                    preferred_language TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL
                 );
 
@@ -186,6 +206,7 @@ class Database:
                 """
             )
             await conn.commit()
+        self._restrict_db_files()
 
     # ------------------------------------------------------------------
     # OAuth states & tokens
@@ -299,7 +320,7 @@ class Database:
         now = _utc_now()
         expires_at = now + timedelta(minutes=ttl_minutes)
         async with self._connect() as conn:
-            # Expira rascunhos anteriores ainda ativos deste usuário
+            # Expire any previous active drafts for this user
             await conn.execute(
                 """
                 UPDATE meal_drafts
@@ -419,14 +440,17 @@ class Database:
             await conn.commit()
 
     async def expire_and_collect_stale_media(self) -> list[str]:
-        """Marca rascunhos vencidos como 'expired' e retorna paths de mídia para exclusão."""
+        """Mark expired drafts as 'expired', scrub message history, and return media paths for deletion."""
         now = _iso(_utc_now())
         async with self._connect() as conn:
             cur = await conn.execute(
                 """
                 SELECT id, media_paths_json FROM meal_drafts
                 WHERE (status = 'active' AND expires_at <= ?)
-                   OR (status IN ('saved', 'cancelled', 'expired') AND media_paths_json != '[]')
+                   OR (
+                       status IN ('saved', 'cancelled', 'expired')
+                       AND (media_paths_json != '[]' OR COALESCE(message_history_json, '') != '')
+                   )
                 """,
                 (now,),
             )
@@ -444,6 +468,7 @@ class Database:
                     UPDATE meal_drafts
                     SET status = CASE WHEN status = 'active' THEN 'expired' ELSE status END,
                         media_paths_json = '[]',
+                        message_history_json = '',
                         updated_at = ?
                     WHERE id IN ({placeholders})
                     """,
@@ -528,6 +553,7 @@ class Database:
                 dietary_preferences=str(row["dietary_preferences"]),
                 restrictions=str(row["restrictions"]),
                 notes=str(row["notes"]),
+                preferred_language=str(row["preferred_language"]),
                 updated_at=_parse_iso(str(row["updated_at"])) or _utc_now(),
             )
 
@@ -539,6 +565,7 @@ class Database:
         dietary_preferences: str | None = None,
         restrictions: str | None = None,
         notes: str | None = None,
+        preferred_language: str | None = None,
     ) -> UserProfileRecord:
         existing = await self.get_user_profile(telegram_user_id)
         now = _iso(_utc_now())
@@ -554,21 +581,28 @@ class Database:
             else (existing.restrictions if existing else "")
         )
         new_notes = notes if notes is not None else (existing.notes if existing else "")
+        new_lang = (
+            preferred_language
+            if preferred_language is not None
+            else (existing.preferred_language if existing else "")
+        )
 
         async with self._connect() as conn:
             await conn.execute(
                 """
                 INSERT INTO user_profile (
-                    telegram_user_id, goal, dietary_preferences, restrictions, notes, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    telegram_user_id, goal, dietary_preferences, restrictions, notes,
+                    preferred_language, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(telegram_user_id) DO UPDATE SET
                     goal = excluded.goal,
                     dietary_preferences = excluded.dietary_preferences,
                     restrictions = excluded.restrictions,
                     notes = excluded.notes,
+                    preferred_language = excluded.preferred_language,
                     updated_at = excluded.updated_at
                 """,
-                (telegram_user_id, new_goal, new_prefs, new_restr, new_notes, now),
+                (telegram_user_id, new_goal, new_prefs, new_restr, new_notes, new_lang, now),
             )
             await conn.commit()
         profile = await self.get_user_profile(telegram_user_id)

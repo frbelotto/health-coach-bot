@@ -1,1 +1,1 @@
-"""Suíte de testes automatizados do Mini Health Coach."""
+"""Automated test suite for Mini Health Coach."""

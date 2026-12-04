@@ -18,11 +18,11 @@ GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 
 
 class GoogleHealthAuthError(RuntimeError):
-    """Erro de autenticação OAuth (token ausente, expirado ou revogado)."""
+    """OAuth authentication error (missing, expired, or revoked token)."""
 
 
 class GoogleHealthAPIError(RuntimeError):
-    """Erro HTTP retornado pela Google Health API v4."""
+    """HTTP error returned by Google Health API v4."""
 
     def __init__(self, status_code: int, message: str) -> None:
         super().__init__(f"Google Health API HTTP {status_code}: {message}")
@@ -30,8 +30,19 @@ class GoogleHealthAPIError(RuntimeError):
         self.message = message
 
 
+def _extract_oauth_error_code(resp: httpx2.Response) -> str:
+    """Extract only the safe OAuth error code from a token endpoint error response."""
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict) and payload.get("error"):
+            return str(payload["error"])
+    except Exception:
+        pass
+    return "unknown_error"
+
+
 class GoogleHealthClient:
-    """Cliente HTTP assíncrono para Google Health API v4 com refresh OAuth sob demanda."""
+    """Async HTTP client for Google Health API v4 with on-demand OAuth refresh."""
 
     def __init__(
         self,
@@ -51,7 +62,7 @@ class GoogleHealthClient:
 
     async def _refresh_access_token(self, current: OAuthTokenRecord) -> str:
         async with self._refresh_lock:
-            # Releia do banco caso outra coroutine já tenha renovado
+            # Re-read from DB in case another coroutine already refreshed it
             latest = await self.db.get_oauth_tokens()
             if latest and latest.expires_at > datetime.now(UTC) + timedelta(seconds=30):
                 return latest.access_token
@@ -60,21 +71,26 @@ class GoogleHealthClient:
                 GOOGLE_TOKEN_URL,
                 data={
                     "client_id": self.settings.google_client_id,
-                    "client_secret": self.settings.google_client_secret,
+                    "client_secret": self.settings.google_client_secret.get_secret_value(),
                     "refresh_token": current.refresh_token,
                     "grant_type": "refresh_token",
                 },
             )
             if resp.status_code >= 400:
-                logger.warning("Falha ao renovar access_token (%s): %s", resp.status_code, resp.text)
+                error_code = _extract_oauth_error_code(resp)
+                logger.warning(
+                    "Failed to refresh OAuth access token (status=%s, error=%s)",
+                    resp.status_code,
+                    error_code,
+                )
                 raise GoogleHealthAuthError(
-                    "Sessão OAuth expirada ou revogada. Use /auth no Telegram para reconectar."
+                    "OAuth session expired or revoked. Use /auth in Telegram to reconnect."
                 )
 
             data = resp.json()
             new_access = data.get("access_token")
             if not new_access:
-                raise GoogleHealthAuthError("Resposta de refresh OAuth sem access_token.")
+                raise GoogleHealthAuthError("OAuth refresh response did not include access_token.")
 
             new_refresh = data.get("refresh_token") or current.refresh_token
             expires_in = int(data.get("expires_in", 3600))
@@ -93,7 +109,7 @@ class GoogleHealthClient:
         tokens = await self.db.get_oauth_tokens()
         if not tokens:
             raise GoogleHealthAuthError(
-                "Conta Google Health ainda não conectada. Use /auth no Telegram para autorizar."
+                "Google Health account is not connected yet. Use /auth in Telegram to authorize."
             )
         if force_refresh or tokens.expires_at <= datetime.now(UTC) + timedelta(seconds=30):
             return await self._refresh_access_token(tokens)
@@ -138,10 +154,10 @@ class GoogleHealthClient:
                 return {}
             return dict(resp.json())
 
-        raise GoogleHealthAPIError(500, "Número máximo de tentativas excedido.")
+        raise GoogleHealthAPIError(500, "Maximum retry attempts exceeded.")
 
     # ------------------------------------------------------------------
-    # Escrita e Deleção
+    # Write and Delete
     # ------------------------------------------------------------------
     async def create_nutrition_log(self, payload: dict[str, Any]) -> str:
         data = await self._request(
@@ -151,7 +167,7 @@ class GoogleHealthClient:
         )
         name = data.get("response", {}).get("name") or data.get("name")
         if not name:
-            raise GoogleHealthAPIError(500, f"Resposta inesperada ao criar nutrition-log: {data}")
+            raise GoogleHealthAPIError(500, f"Unexpected response creating nutrition-log: {data}")
         return str(name)
 
     async def create_hydration_log(self, payload: dict[str, Any]) -> str:
@@ -162,7 +178,7 @@ class GoogleHealthClient:
         )
         name = data.get("response", {}).get("name") or data.get("name")
         if not name:
-            raise GoogleHealthAPIError(500, f"Resposta inesperada ao criar hydration-log: {data}")
+            raise GoogleHealthAPIError(500, f"Unexpected response creating hydration-log: {data}")
         return str(name)
 
     async def batch_delete(self, data_type: str, names: list[str]) -> dict[str, Any]:
@@ -175,7 +191,7 @@ class GoogleHealthClient:
         )
 
     # ------------------------------------------------------------------
-    # Leitura
+    # Read
     # ------------------------------------------------------------------
     async def reconcile(
         self,
