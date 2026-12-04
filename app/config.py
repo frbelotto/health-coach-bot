@@ -27,11 +27,11 @@ class Settings(BaseSettings):
     # IA (Pydantic AI)
     gemini_api_key: str = Field(default="", description="Chave da API do Google AI Studio")
     llm_model: str = Field(
-        default="google-gla:gemini-4-hydrogen",
+        default="google:gemini-4-hydrogen",
         description="Modelo principal no formato <provider>:<model>",
     )
     llm_fallback_models: str = Field(
-        default="google-gla:gemini-3.8-flash,google-gla:gemini-3.5-flash-lite",
+        default="google:gemini-3.8-flash,google:gemini-3.5-flash-lite",
         description="Lista separada por vírgula de modelos de fallback para erro 429/quota",
     )
     llm_coach_model: str = Field(
