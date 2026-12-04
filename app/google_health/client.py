@@ -5,7 +5,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-import httpx
+import httpx2
 
 from app.config import Settings
 from app.db import Database, OAuthTokenRecord
@@ -37,11 +37,11 @@ class GoogleHealthClient:
         self,
         settings: Settings,
         db: Database,
-        http_client: httpx.AsyncClient | None = None,
+        http_client: httpx2.AsyncClient | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
-        self._http = http_client or httpx.AsyncClient(timeout=25.0)
+        self._http = http_client or httpx2.AsyncClient(timeout=25.0)
         self._owns_http = http_client is None
         self._refresh_lock = asyncio.Lock()
 

@@ -4,7 +4,7 @@ import logging
 import secrets
 from urllib.parse import urlencode
 
-import httpx
+import httpx2
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, RedirectResponse
 
@@ -47,7 +47,7 @@ async def exchange_code_for_tokens(
     code: str,
     settings: Settings,
     db: Database,
-    http_client: httpx.AsyncClient | None = None,
+    http_client: httpx2.AsyncClient | None = None,
 ) -> None:
     """Troca authorization_code por access_token + refresh_token e salva no SQLite."""
     payload = {
@@ -59,7 +59,7 @@ async def exchange_code_for_tokens(
     }
 
     owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=20.0)
+    client = http_client or httpx2.AsyncClient(timeout=20.0)
     try:
         resp = await client.post(GOOGLE_TOKEN_URL, data=payload)
         if resp.status_code >= 400:
