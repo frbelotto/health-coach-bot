@@ -7,7 +7,7 @@ from PIL import Image, ImageOps
 from pydantic_ai import Agent, BinaryContent
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 
-from app.ai.factory import build_model
+from app.ai.factory import ModelRole, build_model
 from app.ai.models import MealAnalysisResult
 from app.ai.prompts import build_analyzer_system_prompt
 from app.config import Settings
@@ -35,7 +35,7 @@ def create_analyzer_agent(
     """Create the Pydantic AI agent responsible for meal and hydration analysis."""
     active_language = language.strip() or "en-US"
     return Agent(
-        model=build_model(settings),
+        model=build_model(settings, role=ModelRole.DEFAULT),
         output_type=MealAnalysisResult,
         system_prompt=build_analyzer_system_prompt(active_language),
         retries=2,

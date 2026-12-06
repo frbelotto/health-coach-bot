@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+FORBIDDEN_LEGACY_ENV_KEYS: frozenset[str] = frozenset({"BOT_LANGUAGE", "USER_TIMEZONE"})
 
 
 class Settings(BaseSettings):
@@ -13,7 +16,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
-        extra="forbid",
+        extra="ignore",
+        hide_input_in_errors=True,
     )
 
     # Telegram
@@ -26,22 +30,27 @@ class Settings(BaseSettings):
         description="Numeric Telegram ID of the single authorized user",
     )
 
-    # AI (Pydantic AI)
-    gemini_api_key: SecretStr = Field(
-        default=SecretStr(""),
-        description="Google AI Studio API key",
-    )
+    # AI (Pydantic AI — provider-agnostic & tiered)
     llm_model: str = Field(
-        default="google:gemini-4-hydrogen",
-        description="Primary model in <provider>:<model> format",
+        default="google:gemini-3.8-flash",
+        description="Default primary model in <provider>:<model> format",
     )
-    llm_fallback_models: str = Field(
-        default="google:gemini-3.8-flash,google:gemini-3.5-flash-lite",
-        description="Comma-separated list of fallback models for 429/quota errors",
+    llm_fast_model: str = Field(
+        default="",
+        description="Optional fast-tier model for routing, daily formatting, and onboarding parsing (reuses llm_model when empty)",
     )
     llm_coach_model: str = Field(
         default="",
         description="Optional Coach-specific model (reuses llm_model when empty)",
+    )
+    llm_fallback_models: str = Field(
+        default="google:gemini-3.8-flash,google:gemini-3.5-flash-lite,google:gemini-4-hydrogen",
+        description="Comma-separated list of fallback models for 429/quota errors",
+    )
+    provider_env: dict[str, SecretStr] = Field(
+        default_factory=dict,
+        repr=False,
+        description="Extra provider environment variables loaded from .env without python-dotenv",
     )
 
     # Google Cloud OAuth 2.0 (Google Health API v4)
@@ -71,6 +80,74 @@ class Settings(BaseSettings):
 
     draft_ttl_minutes: int = Field(default=30, ge=5, le=180)
     coach_history_limit: int = Field(default=14, ge=2, le=40)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_and_capture_provider_env(cls, data: Any) -> Any:
+        """Reject legacy locale env keys and capture extra provider variables into SecretStr map."""
+        if not isinstance(data, dict):
+            return data
+
+        for raw_key in data:
+            if isinstance(raw_key, str):
+                normalized_key = raw_key.strip().upper()
+                if normalized_key in FORBIDDEN_LEGACY_ENV_KEYS:
+                    raise ValueError(
+                        f"Legacy setting '{normalized_key}' is no longer supported; "
+                        "language and timezone are configured during Telegram onboarding."
+                    )
+
+        known_lower: set[str] = set()
+        for field_name, field_info in cls.model_fields.items():
+            known_lower.add(field_name.lower())
+            if isinstance(field_info.alias, str):
+                known_lower.add(field_info.alias.lower())
+            if isinstance(field_info.validation_alias, str):
+                known_lower.add(field_info.validation_alias.lower())
+
+        cleaned = dict(data)
+        captured: dict[str, SecretStr] = {}
+
+        for raw_key, raw_val in list(cleaned.items()):
+            if not isinstance(raw_key, str) or raw_key.strip().lower() in known_lower:
+                continue
+            cleaned.pop(raw_key, None)
+            if raw_val is None:
+                continue
+            val_str = raw_val.get_secret_value() if isinstance(raw_val, SecretStr) else str(raw_val)
+            if not val_str.strip():
+                continue
+            env_key = raw_key.strip().upper()
+            if not env_key:
+                continue
+            captured[env_key] = (
+                raw_val if isinstance(raw_val, SecretStr) else SecretStr(val_str.strip())
+            )
+
+        explicit_key = next(
+            (k for k in cleaned if isinstance(k, str) and k.strip().lower() == "provider_env"),
+            None,
+        )
+        if explicit_key is not None:
+            explicit_raw = cleaned.pop(explicit_key)
+            if isinstance(explicit_raw, dict):
+                for p_key, p_val in explicit_raw.items():
+                    if not isinstance(p_key, str) or p_val is None:
+                        continue
+                    val_str = p_val.get_secret_value() if isinstance(p_val, SecretStr) else str(p_val)
+                    if not val_str.strip():
+                        continue
+                    env_key = p_key.strip().upper()
+                    if not env_key:
+                        continue
+                    captured[env_key] = (
+                        p_val if isinstance(p_val, SecretStr) else SecretStr(val_str.strip())
+                    )
+
+        if captured or explicit_key is not None:
+            cleaned["provider_env"] = captured
+
+        return cleaned
 
     @property
     def fallback_model_list(self) -> list[str]:

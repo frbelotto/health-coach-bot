@@ -5,7 +5,7 @@ import json
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 
-from app.ai.factory import build_model
+from app.ai.factory import ModelRole, build_model
 from app.config import Settings
 
 ONBOARDING_PARSER_SYSTEM_PROMPT = """
@@ -95,7 +95,7 @@ class TranslatedCatalogs(BaseModel):
 def create_onboarding_parser_agent(settings: Settings) -> Agent[None, OnboardingParseResult]:
     """Create the Pydantic AI agent that parses natural-language onboarding input."""
     return Agent(
-        model=build_model(settings),
+        model=build_model(settings, role=ModelRole.FAST),
         output_type=OnboardingParseResult,
         system_prompt=ONBOARDING_PARSER_SYSTEM_PROMPT,
         retries=2,
@@ -128,7 +128,7 @@ async def parse_onboarding_input(
 def create_catalog_translator_agent(settings: Settings) -> Agent[None, TranslatedCatalogs]:
     """Create the Pydantic AI agent that translates all UI catalogs in a single call."""
     return Agent(
-        model=build_model(settings),
+        model=build_model(settings, role=ModelRole.DEFAULT),
         output_type=TranslatedCatalogs,
         system_prompt=CATALOG_TRANSLATOR_SYSTEM_PROMPT,
         retries=2,

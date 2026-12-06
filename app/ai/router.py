@@ -2,15 +2,16 @@ from __future__ import annotations
 
 from pydantic_ai import Agent, BinaryContent
 
-from app.ai.factory import build_model
+from app.ai.factory import ModelRole, build_model
 from app.ai.models import IntentRoute
 from app.ai.prompts import ROUTER_SYSTEM_PROMPT
 from app.config import Settings
 
 
 def create_router_agent(settings: Settings) -> Agent[None, IntentRoute]:
+    """Create the Pydantic AI agent that classifies user messages into intents."""
     return Agent(
-        model=build_model(settings),
+        model=build_model(settings, role=ModelRole.FAST),
         output_type=IntentRoute,
         system_prompt=ROUTER_SYSTEM_PROMPT,
         retries=2,

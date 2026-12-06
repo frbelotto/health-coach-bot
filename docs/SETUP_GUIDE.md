@@ -96,15 +96,92 @@ This guide walks through setting up **Mini Health Coach** from scratch on a VPS 
 
 ---
 
-## 4. Gemini API Key (Google AI Studio — Free Tier)
+## 4. AI Provider & Model Tiers (Provider-Agnostic)
+
+Mini Health Coach routes AI tasks across **three logical model tiers** (`ModelRole`) to balance speed, reasoning quality, and Free Tier quota usage:
+
+- **`LLM_MODEL` (`DEFAULT` tier):** Meal analysis/refinement (`analyze_new_meal`, `refine_meal`) and one-time onboarding catalog translation.
+- **`LLM_FAST_MODEL` (`FAST` tier, optional):** High-frequency lightweight tasks (intent routing, `/today` summary formatting, and onboarding language/timezone parsing). Inherits `LLM_MODEL` if left empty.
+- **`LLM_COACH_MODEL` (`COACH` tier, optional):** Health Coach Q&A and `/summary` tool-calling agent. Inherits `LLM_MODEL` if left empty.
+- **`LLM_FALLBACK_MODELS`:** Ordered comma-separated list of fallback models tried automatically on `429` rate limits, quota exhaustion, or transient provider API errors.
+
+> **Multimodal & Capability Warning:**
+> Make sure the models you assign support the capabilities required by your workflows:
+> - **Structured Output** (`FAST` & `DEFAULT` tiers) — required for intent routing, meal parsing, and onboarding translation.
+> - **Tool Calling** (`COACH` tier) — required for Google Health data queries and profile tools.
+> - **Vision (`image/jpeg`)** (`DEFAULT` tier) — required if you send meal photos.
+> - **Native Audio (`audio/ogg`)** (`FAST`, `DEFAULT`, & `COACH` tiers) — required if you send Telegram voice/audio notes.
+>
+> Text-only models and providers (such as many **Groq** or local **Ollama** models) cannot process meal photos or `.ogg` voice notes directly. At startup, the bot also validates that all configured `<provider>:<model>` IDs have installed SDKs and credentials before polling Telegram; runtime capability errors are caught safely per message without corrupting drafts.
+
+### Default Example: Google Gemini (Google AI Studio — Free Tier)
 
 1. Sign in at [aistudio.google.com](https://aistudio.google.com/) with your Google account.
 2. Go to **Get API key → Create API key** (no credit card is required for the Free Tier).
-3. Add the key to `.env`:
+3. Add the key and the default 3-tier Gemini configuration to `.env`:
    ```env
    GEMINI_API_KEY=<your-ai-studio-key>
+   LLM_MODEL=google:gemini-3.8-flash
+   LLM_FAST_MODEL=google:gemini-3.5-flash-lite
+   LLM_COACH_MODEL=google:gemini-4-hydrogen
+   LLM_FALLBACK_MODELS=google:gemini-3.8-flash,google:gemini-3.5-flash-lite,google:gemini-4-hydrogen
    ```
-4. The default model configuration (`LLM_MODEL=google:gemini-4-hydrogen` and `LLM_FALLBACK_MODELS=google:gemini-3.8-flash,google:gemini-3.5-flash-lite`) automatically falls back to secondary models if a model hits daily quota or `429` rate limits.
+   *(You can use `GEMINI_API_KEY` or `GOOGLE_API_KEY`, not both; `.env.example` defaults to `GEMINI_API_KEY`.)*
+
+### Alternative Supported Providers
+
+Because `Settings` captures extra provider variables from `.env` automatically (without `python-dotenv`), simply set the standard environment variable for your chosen provider and update `LLM_*` using `<provider>:<model>` syntax:
+
+- **OpenAI:**
+  ```env
+  OPENAI_API_KEY=<your-openai-key>
+  LLM_MODEL=openai:gpt-4o
+  LLM_FAST_MODEL=openai:gpt-4o-mini
+  LLM_COACH_MODEL=openai:gpt-4o
+  LLM_FALLBACK_MODELS=
+  ```
+- **Anthropic:**
+  ```env
+  ANTHROPIC_API_KEY=<your-anthropic-key>
+  LLM_MODEL=anthropic:claude-sonnet-4-5
+  LLM_FAST_MODEL=anthropic:claude-haiku-4-5
+  LLM_COACH_MODEL=anthropic:claude-sonnet-4-5
+  LLM_FALLBACK_MODELS=
+  ```
+- **OpenRouter:** *(uses `openrouter:<upstream-provider>/<model>`)*
+  ```env
+  OPENROUTER_API_KEY=<your-openrouter-key>
+  LLM_MODEL=openrouter:google/gemini-2.5-flash
+  LLM_FAST_MODEL=openrouter:google/gemini-2.5-flash-lite
+  LLM_COACH_MODEL=openrouter:anthropic/claude-sonnet-4.5
+  LLM_FALLBACK_MODELS=
+  ```
+- **Groq:**
+  ```env
+  GROQ_API_KEY=<your-groq-key>
+  LLM_MODEL=groq:llama-3.3-70b-versatile
+  LLM_FAST_MODEL=groq:llama-3.1-8b-instant
+  LLM_COACH_MODEL=groq:llama-3.3-70b-versatile
+  LLM_FALLBACK_MODELS=
+  ```
+- **Mistral:**
+  ```env
+  MISTRAL_API_KEY=<your-mistral-key>
+  LLM_MODEL=mistral:mistral-large-latest
+  LLM_FAST_MODEL=mistral:mistral-small-latest
+  LLM_COACH_MODEL=mistral:mistral-large-latest
+  LLM_FALLBACK_MODELS=
+  ```
+- **Ollama & OpenAI-Compatible Endpoints (vLLM, LiteLLM, LM Studio, DeepSeek):**
+  ```env
+  # Ollama (local or Tailnet server)
+  OLLAMA_BASE_URL=http://127.0.0.1:11434/v1
+  LLM_MODEL=ollama:qwen2.5:14b
+  LLM_FAST_MODEL=
+  LLM_COACH_MODEL=
+  LLM_FALLBACK_MODELS=
+  ```
+  For custom OpenAI-compatible gateways or DeepSeek, set `OPENAI_BASE_URL` (with `OPENAI_API_KEY` if required) using `openai:<model>`, or `DEEPSEEK_API_KEY` using `deepseek:<model>`.
 
 ---
 

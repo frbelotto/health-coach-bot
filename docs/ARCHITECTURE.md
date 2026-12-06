@@ -25,7 +25,7 @@ flowchart LR
     Tailnet["Tailscale Serve (Private HTTPS)"]
     GAuth["Google OAuth 2.0"]
     GHealth["Google Health API v4"]
-    LLM["LLM Provider (Gemini / Fallback)"]
+    LLM["LLM Provider (Provider-Agnostic / Fallback)"]
 
     subgraph Host["VPS / Docker Container"]
         Main["app.main (Asyncio Runner)"]
@@ -144,7 +144,7 @@ sequenceDiagram
     actor User
     participant TG as Telegram Handlers
     participant GH as Google Health Queries
-    participant AI as Gemini Formatter
+    participant AI as AI Formatter
     participant DB as SQLite
 
     alt /today
@@ -317,11 +317,11 @@ erDiagram
 | Module | Responsibility |
 | --- | --- |
 | `app/i18n/` | `service.py` (`I18nService`, atomic persistence, `.format()` validation), `translator.py` (`OnboardingParseResult`, `TranslatedCatalogs`), and English base `templates/*.json`. |
-| `app/main.py` | Application bootstrap: loads `I18nService`, initializes `Database`, `GoogleHealthClient`, FastAPI OAuth server, Telegram `Application` (with group `-1` gate), and startup locale regeneration task. |
-| `app/config.py` | Pydantic `BaseSettings` validation (`extra="forbid"`), `SecretStr` wrapping for secrets, i18n directory paths, and `@lru_cache` singleton `get_settings()`. |
+| `app/main.py` | Application bootstrap: validates core Telegram config and configured AI models (`validate_configured_models`), loads `I18nService`, initializes `Database`, `GoogleHealthClient`, FastAPI OAuth server, Telegram `Application` (with group `-1` gate), and startup locale regeneration task. |
+| `app/config.py` | Pydantic `BaseSettings` validation (`extra="ignore"`, `hide_input_in_errors=True`), legacy env key rejection (`BOT_LANGUAGE`, `USER_TIMEZONE`), `SecretStr` wrapping (`provider_env` with `repr=False`), 3-tier model fields (`llm_fast_model`, `llm_model`, `llm_coach_model`, `llm_fallback_models`), i18n directory paths, and `@lru_cache` singleton `get_settings()`. |
 | `app/db.py` | Async SQLite repository (`Database`), WAL mode, Fernet encryption/decryption, draft lifecycle, and token/profile persistence. |
 | `app/oauth_server.py` | Local FastAPI server (`/healthz`, `/oauth/start`, `/oauth/callback`) with anti-CSRF state, HTML escaping, and security headers. |
-| `app/ai/factory.py` | Provider-agnostic model resolution (`build_model`) and `FallbackModel` assembly. |
+| `app/ai/factory.py` | `ModelRole` (`FAST`, `DEFAULT`, `COACH`) tier routing, `ensure_provider_env()`, `build_model()`, `validate_configured_models()`, and ordered deduplicated `FallbackModel` assembly. |
 | `app/ai/router.py` | `IntentRoute` classifier for free-form text and voice messages. |
 | `app/ai/analyzer.py` | Multimodal meal analysis (`analyze_new_meal`, `refine_meal`) and Pillow EXIF/resize optimization. |
 | `app/ai/coach.py` | Conversational Health Coach (`run_coach_chat`, `generate_weekly_summary_text`), history trimming, and audio sanitization. |
@@ -332,10 +332,10 @@ erDiagram
 
 ### Design Patterns Applied
 
-1. **Factory (`app/ai/factory.py`, `app/oauth_server.py`):** `build_model()` constructs either a single model string or a `FallbackModel` chain from `.env` configuration; `create_oauth_app()` builds an isolated FastAPI instance with injected `Settings` and `Database`. *Why:* decouples agent/server construction from configuration parsing and simplifies test mocking.
+1. **Factory (`app/ai/factory.py`, `app/oauth_server.py`):** `build_model(settings, role=...)` resolves the primary `<provider>:<model>` for `ModelRole.FAST`, `ModelRole.DEFAULT`, or `ModelRole.COACH` (inheriting `llm_model` when tier-specific overrides are empty) and constructs either a single model string or an ordered deduplicated `FallbackModel` chain; `validate_configured_models()` performs startup fail-fast checks via `infer_model()` before Telegram polling begins; `create_oauth_app()` builds an isolated FastAPI instance with injected `Settings` and `Database`. *Why:* decouples agent/server construction from configuration parsing, catches missing keys or SDKs at boot, and simplifies test mocking.
 2. **Dependency Injection (`CoachDeps`, `application.bot_data`):** `CoachDeps` is passed via Pydantic AI `RunContext[CoachDeps]` to every Coach tool, while Telegram handlers retrieve `settings`, `db`, and `gh_client` from `context.bot_data`. *Why:* avoids module-level global state and enables clean unit testing with fake clients and temporary SQLite databases.
 3. **Repository (`Database` in `app/db.py`):** Centralizes all SQL queries, `PRAGMA journal_mode=WAL`, foreign keys, and Fernet encryption/decryption behind typed async methods and dataclasses. *Why:* keeps SQL and encryption details out of Telegram and AI layers.
-4. **Strategy / Fallback (`FallbackModel` & `IntentRoute`):** `FallbackModel` transparently retries secondary LLM models on quota/rate-limit errors; `classify_intent()` routes ambiguous messages to the appropriate downstream strategy (`meal_or_water_log`, `profile_update`, or `coach_question`). *Why:* maximizes Free Tier reliability and keeps each AI agent focused on a single responsibility.
+4. **Strategy / Fallback (`ModelRole`, `FallbackModel`, & `IntentRoute`):** Agents select a `ModelRole` tier (`FAST` for intent routing, `/today` formatting, and onboarding parsing; `DEFAULT` for meal analysis/refinement and catalog translation; `COACH` for tool-calling Q&A and weekly summaries) while `FallbackModel` transparently retries ordered fallback models on quota/rate-limit/API errors; `classify_intent()` routes ambiguous messages to the appropriate downstream strategy (`meal_or_water_log`, `profile_update`, or `coach_question`). *Why:* optimizes Free Tier quota usage across task complexity, preserves reliability, and keeps each AI agent focused on a single responsibility.
 5. **Draft State Machine (`meal_drafts`):** Drafts transition strictly through `active` → `saved` | `cancelled` | `expired`, with `granularity_mode` (`auto` | `split` | `grouped`) controlling how multi-item meals are written to Google Health. *Why:* ensures user confirmation before any external write and supports iterative refinement without duplicating entries.
 
 ---
@@ -344,7 +344,7 @@ erDiagram
 
 - **Telegram Allowlist Boundary:** Every handler and callback verifies `effective_user.id == settings.allowed_telegram_user_id` before processing or reading state.
 - **Network Boundary (Loopback + Tailscale):** `docker-compose.yml` publishes port `8080` strictly to `127.0.0.1:8080`. External OAuth callbacks reach the container only through **Tailscale Serve** (private tailnet HTTPS) or an authenticated SSH tunnel.
-- **Secret Handling (`SecretStr` & Log Redaction):** Sensitive credentials (`telegram_bot_token`, `gemini_api_key`, `google_client_secret`, `token_encryption_key`) use Pydantic `SecretStr` to prevent accidental serialization in logs or tracebacks. `httpx` and `httpcore` loggers are set to `WARNING` so Telegram Bot API URLs containing the bot token are never logged.
+- **Secret Handling (`SecretStr`, `provider_env`, & Log Redaction):** Sensitive core credentials (`telegram_bot_token`, `google_client_secret`, `token_encryption_key`) and dynamically captured `.env` provider variables (`provider_env: dict[str, SecretStr]` with `repr=False`) use Pydantic `SecretStr` to prevent accidental serialization in `repr()`, logs, or tracebacks. `Settings.model_config` enables `hide_input_in_errors=True` so `ValidationError` never echoes raw `.env` secrets in `input_value`. At runtime, `ensure_provider_env()` exports `provider_env` using `os.environ.setdefault()` without overwriting Docker/host environment variables. `httpx` and `httpcore` loggers are set to `WARNING` so Telegram Bot API URLs containing the bot token are never logged.
 - **XSS Escaping & HTTP Security Headers:** `/oauth/callback` escapes query parameters (such as `error`) with `html.escape()` and returns `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
 - **Path-Traversal Guard:** `_cleanup_media_files()` resolves every path and refuses to delete any file outside `settings.media_cache_dir`.
 - **Sanitized Error Reporting:** User-facing Telegram error messages omit raw HTTP bodies, stack traces, and token details; full diagnostics remain in container logs only.
@@ -368,12 +368,17 @@ erDiagram
 - **Rationale:** A single-user assistant needs zero separate database containers, zero DB credential management, and trivial backups (a single `./data` volume). WAL mode prevents lock contention between background jobs and interactive handlers.
 - **Trade-off:** Not intended for horizontal multi-instance scaling.
 
-### ADR-04: Pydantic AI + `FallbackModel` vs. Single-Provider Direct SDK
-- **Decision:** Orchestrate all LLM calls through Pydantic AI with `FallbackModel`.
-- **Rationale:** Provides type-safe structured outputs (`MealAnalysisResult`, `IntentRoute`), clean async tool injection (`CoachDeps`), and automatic model fallback when Free Tier quotas return HTTP `429`.
-- **Trade-off:** Minor abstraction overhead compared to calling a single vendor SDK directly.
+### ADR-04: `pydantic-ai-slim` Multi-Provider Extras & 100% Pydantic Config (Zero `python-dotenv`)
+- **Decision:** Orchestrate all LLM calls through `pydantic-ai-slim[google,openai,anthropic,openrouter,groq,mistral]` with `FallbackModel`, and load all `.env` provider variables purely through Pydantic `Settings` (`extra="ignore"` + `@model_validator(mode="before")` capturing `provider_env`) without `python-dotenv`.
+- **Rationale:** Installing `pydantic-ai-slim` with explicit provider extras bundles lightweight HTTP clients (`google-genai`, `openai`, `anthropic`, `groq`, `mistralai`) while keeping the Docker image slim (avoiding heavy optional dependencies such as OpenTelemetry/Logfire or unused frameworks). The `openai` extra also covers OpenAI-compatible endpoints including `ollama:` and `deepseek:` (`OPENAI_BASE_URL` / `OLLAMA_BASE_URL`), while native `Settings` `.env` parsing avoids extra runtime coupling to `python-dotenv`.
+- **Trade-off:** Minor abstraction overhead compared to calling a single vendor SDK directly, and new provider ecosystems beyond the installed extras require adding the matching `pydantic-ai-slim[...]` extra and rebuilding.
 
 ### ADR-05: Onboarding-Driven Internationalization & Modular LLM-Translated JSON Catalogs
-- **Decision:** Remove `BOT_LANGUAGE`, `USER_TIMEZONE`, `/language`, and runtime UI translation; instead, run a blocking English onboarding gate (handler group `-1`) on first interaction to capture language and `ZoneInfo` timezone in natural language, translate 3 separated structural catalogs (`buttons.json`, `commands.json`, `messages.json`) in a single structured LLM call (skipping LLM for English `en*`), persist `config.json` in `./data/i18n/` while keeping generated locales in `/app/locales/` (regenerated non-blockingly after container rebuilds with retry notifications), and forward `/today` Google Health summaries directly to Gemini in the active language.
+- **Decision:** Remove `BOT_LANGUAGE`, `USER_TIMEZONE`, `/language`, and runtime UI translation; instead, run a blocking English onboarding gate (handler group `-1`) on first interaction to capture language and `ZoneInfo` timezone in natural language, translate 3 separated structural catalogs (`buttons.json`, `commands.json`, `messages.json`) in a single structured LLM call (skipping LLM for English `en*`), persist `config.json` in `./data/i18n/` while keeping generated locales in `/app/locales/` (regenerated non-blockingly after container rebuilds with retry notifications), and forward `/today` Google Health summaries directly to the fast-tier AI model in the active language.
 - **Rationale:** Gives self-hosted users zero-config multilingual onboarding, eliminates hardcoded user-facing strings and Google Health enum translation tables, keeps `/profile` 100% deterministic, and guarantees clean catalog regeneration across upgrades without blocking Docker's `/healthz` check.
 - **Trade-off:** Reconfiguring language or timezone requires deleting `data/i18n/config.json` and restarting, and `/today` consumes a lightweight LLM call instead of rendering a hardcoded English template.
+
+### ADR-06: 3-Tier `ModelRole` Routing & Ordered `FallbackModel` Chain
+- **Decision:** Partition all agents across three logical tiers via `ModelRole(StrEnum)` (`FAST`, `DEFAULT`, `COACH`), inherit `llm_model` whenever `llm_fast_model` or `llm_coach_model` is empty, validate every unique configured model at startup (`validate_configured_models()` using `infer_model()`), and assemble an ordered deduplicated `FallbackModel` chain from `llm_fallback_models` without hidden provider filtering.
+- **Rationale:** Routes high-frequency lightweight tasks (`FAST`: intent router, `/today` formatter, onboarding parser) to fast/cheap models, reserves `DEFAULT` for multimodal meal analysis and catalog translation, and dedicates `COACH` to tool-calling reasoning—conserving Free Tier quotas while failing fast at boot if credentials or provider SDKs are misconfigured.
+- **Trade-off:** Operators mixing providers in `LLM_FALLBACK_MODELS` must ensure fallback models support the required capabilities (structured output, tool calling, vision, or native audio) for the workflows where those agents run.

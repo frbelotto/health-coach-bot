@@ -16,7 +16,7 @@ dependencies = [
     "opentelemetry-api>=1.28.0,<1.46.0",  # Temporary cap until FastAPI supports opentelemetry-api>=1.46
     "pillow>=10.4.0",
     "pydantic>=2.9.0",
-    "pydantic-ai-slim[google]>=2.69.0",
+    "pydantic-ai-slim[google,openai,anthropic,openrouter,groq,mistral]>=2.69.0",
     "pydantic-settings>=2.6.0",
     "python-telegram-bot[job-queue]>=21.6",
     "tzdata>=2024.2",
