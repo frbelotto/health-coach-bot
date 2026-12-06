@@ -199,8 +199,8 @@ def test_prompt_language_injection() -> None:
     assert "update_user_profile_context" in coach_prompt
 
 
-def test_telegram_app_omits_water_and_language_commands(tmp_path: Path) -> None:
-    """Verify /water and /language are removed while core commands and group -1 gate are registered."""
+def test_telegram_app_registers_expected_commands_and_onboarding_gate(tmp_path: Path) -> None:
+    """Verify core commands and the group -1 onboarding gate are registered."""
     from telegram.ext import CommandHandler
 
     from app.google_health.client import GoogleHealthClient
@@ -226,8 +226,6 @@ def test_telegram_app_omits_water_and_language_commands(tmp_path: Path) -> None:
         if isinstance(handler, CommandHandler)
         for cmd in handler.commands
     }
-    assert "water" not in registered_commands
-    assert "language" not in registered_commands
     assert {"start", "auth", "authcode", "today", "summary", "profile"} == registered_commands
     assert -1 in app.handlers
     assert len(app.handlers[-1]) == 2

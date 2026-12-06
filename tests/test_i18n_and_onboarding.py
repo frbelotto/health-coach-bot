@@ -11,7 +11,6 @@ from zoneinfo import ZoneInfo
 
 import httpx2
 import pytest
-from pydantic import ValidationError
 from pydantic_ai.models.test import TestModel
 from telegram.ext import ApplicationHandlerStop
 
@@ -66,14 +65,6 @@ def _make_pt_br_catalogs(i18n: I18nService) -> tuple[dict[str, str], dict[str, s
     commands = {k: f"[pt-BR] {v}" for k, v in i18n._base_commands.items()}  # noqa: SLF001
     messages = {k: f"[pt-BR] {v}" for k, v in i18n._base_messages.items()}  # noqa: SLF001
     return buttons, commands, messages
-
-
-def test_settings_forbids_legacy_env_keys(tmp_path: Path) -> None:
-    """Verify extra='forbid' rejects BOT_LANGUAGE and USER_TIMEZONE in .env files."""
-    legacy_env = tmp_path / ".env"
-    legacy_env.write_text("BOT_LANGUAGE=pt-BR\nUSER_TIMEZONE=America/Sao_Paulo\n", encoding="utf-8")
-    with pytest.raises(ValidationError):
-        Settings(_env_file=legacy_env)
 
 
 @pytest.mark.asyncio
@@ -565,14 +556,14 @@ async def test_accept_language_header_weekly_job_tz_and_sqlite_upgrade(tmp_path:
     db = Database(settings.database_path)
     await db.init()
 
-    # Pre-existing legacy data in SQLite before onboarding
+    # Pre-existing data in SQLite before onboarding
     await db.save_oauth_tokens(
         access_token="acc",
         refresh_token="ref",
         expires_in_seconds=3600,
         scope="scope1",
     )
-    await db.upsert_user_profile(555, goal="Keep fit", preferred_language="pt-BR")
+    await db.upsert_user_profile(555, goal="Keep fit")
 
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()

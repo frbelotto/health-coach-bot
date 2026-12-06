@@ -63,13 +63,10 @@ async def test_user_profile_upsert(tmp_path: Path) -> None:
         101,
         goal="Build muscle",
         restrictions="Lactose-free",
-        preferred_language="pt-BR",
     )
     assert profile.goal == "Build muscle"
     assert profile.restrictions == "Lactose-free"
-    assert profile.preferred_language == "pt-BR"
 
     updated = await db.upsert_user_profile(101, notes="Trains at 7am")
     assert updated.goal == "Build muscle"
     assert updated.notes == "Trains at 7am"
-    assert updated.preferred_language == "pt-BR"

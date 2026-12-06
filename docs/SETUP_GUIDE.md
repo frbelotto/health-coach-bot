@@ -79,7 +79,7 @@ This guide walks through setting up **Mini Health Coach** from scratch on a VPS 
    GOOGLE_REDIRECT_URI=https://<vps-name>.<your-tailnet>.ts.net/oauth/callback
    TOKEN_ENCRYPTION_KEY=<paste-generated-fernet-key>
    ```
-   - Language and timezone are **not** set in `.env` — you will configure them interactively on your first Telegram message. *(If you are upgrading from an older `.env` that still has `BOT_LANGUAGE` or `USER_TIMEZONE`, remove those lines before starting the bot.)*
+   - Language and timezone are **not** set in `.env` — you will configure them interactively on your first Telegram message.
 
 ---
 

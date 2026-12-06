@@ -27,21 +27,13 @@ def ensure_provider_env(settings: Settings) -> None:
             os.environ.setdefault(env_name, value)
 
 
-def _normalize_model_name(name: str) -> str:
-    """Trim whitespace and normalize legacy google-gla: prefixes to google:."""
-    cleaned = name.strip()
-    if cleaned.startswith("google-gla:"):
-        return "google:" + cleaned.removeprefix("google-gla:")
-    return cleaned
-
-
 def _resolve_primary_model(settings: Settings, role: ModelRole) -> str:
     """Resolve the primary model identifier for a given role, falling back to llm_model."""
     if role == ModelRole.FAST and settings.llm_fast_model.strip():
-        return _normalize_model_name(settings.llm_fast_model)
+        return settings.llm_fast_model.strip()
     if role == ModelRole.COACH and settings.llm_coach_model.strip():
-        return _normalize_model_name(settings.llm_coach_model)
-    return _normalize_model_name(settings.llm_model)
+        return settings.llm_coach_model.strip()
+    return settings.llm_model.strip()
 
 
 def build_model(settings: Settings, *, role: ModelRole = ModelRole.DEFAULT) -> Model | str:
@@ -50,11 +42,10 @@ def build_model(settings: Settings, *, role: ModelRole = ModelRole.DEFAULT) -> M
     primary = _resolve_primary_model(settings, role)
     seen: set[str] = {primary}
     fallbacks: list[str] = []
-    for raw_fallback in settings.fallback_model_list:
-        normalized = _normalize_model_name(raw_fallback)
-        if normalized and normalized not in seen:
-            seen.add(normalized)
-            fallbacks.append(normalized)
+    for fallback in settings.fallback_model_list:
+        if fallback not in seen:
+            seen.add(fallback)
+            fallbacks.append(fallback)
     if not fallbacks:
         return primary
     return FallbackModel(primary, *fallbacks)
@@ -63,7 +54,7 @@ def build_model(settings: Settings, *, role: ModelRole = ModelRole.DEFAULT) -> M
 def validate_configured_models(settings: Settings) -> None:
     """Export provider env vars and fail fast if any configured model lacks a valid SDK or credentials."""
     ensure_provider_env(settings)
-    primary_default = _normalize_model_name(settings.llm_model)
+    primary_default = settings.llm_model.strip()
     if not primary_default:
         raise RuntimeError(
             "LLM_MODEL must be set in <provider>:<model> format (e.g., 'google:gemini-3.8-flash')."
@@ -71,9 +62,9 @@ def validate_configured_models(settings: Settings) -> None:
 
     candidates: list[str] = [primary_default]
     for raw in (settings.llm_fast_model, settings.llm_coach_model, *settings.fallback_model_list):
-        normalized = _normalize_model_name(raw)
-        if normalized:
-            candidates.append(normalized)
+        model_id = raw.strip()
+        if model_id:
+            candidates.append(model_id)
 
     seen: set[str] = set()
     unique_models: list[str] = []
