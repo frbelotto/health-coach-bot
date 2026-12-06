@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, Field
 from pydantic_ai import Agent, BinaryContent, RunContext
 from pydantic_ai.messages import (
     ModelMessage,
@@ -16,116 +16,15 @@ from pydantic_ai.messages import (
 )
 
 from app.ai.factory import build_model
-from app.ai.prompts import build_coach_system_prompt
+from app.ai.prompts import build_coach_system_prompt, build_daily_summary_system_prompt
 from app.config import Settings
 from app.db import Database
 from app.google_health.client import GoogleHealthAuthError, GoogleHealthClient
+from app.google_health.models import DailyHealthSummary
 from app.google_health.queries import get_daily_summary, get_health_range_summary
 
 OMITTED_MEDIA_PLACEHOLDER = "[Audio/media attachment omitted from history]"
 logger = logging.getLogger(__name__)
-_PROFILE_TEXT_CACHE: dict[tuple[str, str], str] = {}
-_MAX_PROFILE_CACHE_SIZE = 64
-
-
-class TranslatedProfileFields(BaseModel):
-    """Structured translation of persisted user profile fields."""
-
-    goal: str = Field(default="", description="Translated user fitness or health goal.")
-    dietary_preferences: str = Field(default="", description="Translated dietary preferences.")
-    restrictions: str = Field(default="", description="Translated dietary restrictions.")
-    notes: str = Field(default="", description="Translated personal notes.")
-
-
-def _is_english_language(language: str) -> bool:
-    """Return True when the configured language is English or unset."""
-    normalized = language.strip().lower()
-    return (
-        not normalized
-        or normalized == "en"
-        or normalized.startswith("en-")
-        or normalized.startswith("en_")
-        or normalized.startswith("english")
-    )
-
-
-async def translate_profile_fields(
-    settings: Settings,
-    *,
-    goal: str,
-    dietary_preferences: str,
-    restrictions: str,
-    notes: str,
-    target_language: str,
-    agent: Agent[None, TranslatedProfileFields] | None = None,
-) -> TranslatedProfileFields:
-    """Translate non-empty user profile fields into target_language."""
-    if not any(field.strip() for field in (goal, dietary_preferences, restrictions, notes)):
-        return TranslatedProfileFields()
-
-    translator = agent or Agent(
-        model=build_model(settings),
-        output_type=TranslatedProfileFields,
-        system_prompt=(
-            "You translate short user health profile fields accurately. "
-            "Translate each non-empty field into the requested target language, "
-            "preserving meaning and keeping empty fields as empty strings."
-        ),
-        retries=1,
-    )
-    prompt = (
-        f"Target language: {target_language}\n"
-        f"goal: {goal}\n"
-        f"dietary_preferences: {dietary_preferences}\n"
-        f"restrictions: {restrictions}\n"
-        f"notes: {notes}"
-    )
-    result = await translator.run(prompt)
-    return result.output
-
-
-async def localize_profile_message(
-    settings: Settings,
-    html_text: str,
-    language: str,
-    *,
-    agent: Agent[None, str] | None = None,
-) -> str:
-    """Translate a Telegram HTML profile message into language with in-memory caching and English fallback."""
-    if _is_english_language(language):
-        return html_text
-
-    cache_key = (language.strip().lower(), html_text)
-    cached = _PROFILE_TEXT_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    translator = agent or Agent(
-        model=build_model(settings),
-        output_type=str,
-        system_prompt=(
-            "You translate short Telegram HTML messages accurately. "
-            "Preserve all Telegram HTML tags (<b>, <i>, <code>), emojis, line breaks, "
-            "and literal slash commands such as `/profile clear` verbatim. "
-            "Return only the translated HTML text with no markdown code fences."
-        ),
-        retries=1,
-    )
-    try:
-        result = await translator.run(
-            f"Translate this Telegram HTML message into {language}:\n\n{html_text}"
-        )
-        translated = result.output.strip()
-        if not translated:
-            return html_text
-    except Exception as exc:
-        logger.warning("Could not localize profile message to %s: %s", language, exc)
-        return html_text
-
-    if len(_PROFILE_TEXT_CACHE) >= _MAX_PROFILE_CACHE_SIZE:
-        _PROFILE_TEXT_CACHE.clear()
-    _PROFILE_TEXT_CACHE[cache_key] = translated
-    return translated
 
 
 @dataclass(slots=True)
@@ -134,23 +33,17 @@ class CoachDeps:
     db: Database
     gh_client: GoogleHealthClient
     telegram_user_id: int
-
-
-async def resolve_user_language(settings: Settings, db: Database, telegram_user_id: int) -> str:
-    """Resolve the active AI language from the user profile, falling back to settings.bot_language."""
-    profile = await db.get_user_profile(telegram_user_id)
-    if profile and profile.preferred_language.strip():
-        return profile.preferred_language.strip()
-    return settings.bot_language
+    language: str = "en-US"
+    tz: ZoneInfo = field(default_factory=lambda: ZoneInfo("UTC"))
 
 
 def create_coach_agent(
     settings: Settings,
     *,
-    language: str | None = None,
+    language: str = "en-US",
 ) -> Agent[CoachDeps, str]:
     """Create the Pydantic AI Mini Health Coach agent with Google Health and profile tools."""
-    active_language = language or settings.bot_language
+    active_language = language.strip() or "en-US"
     agent: Agent[CoachDeps, str] = Agent(
         model=build_model(settings, for_coach=True),
         deps_type=CoachDeps,
@@ -162,7 +55,7 @@ def create_coach_agent(
     @agent.tool
     async def fetch_daily_health_data(ctx: RunContext[CoachDeps], date_iso: str = "") -> str:
         """Query real Google Health data for a specific day (YYYY-MM-DD). Uses today if empty."""
-        tz = ctx.deps.settings.tz
+        tz = ctx.deps.tz
         target = date.fromisoformat(date_iso) if date_iso.strip() else datetime.now(tz).date()
         try:
             summary = await get_daily_summary(ctx.deps.gh_client, target_date=target, tz=tz)
@@ -173,7 +66,7 @@ def create_coach_agent(
     @agent.tool
     async def fetch_range_health_data(ctx: RunContext[CoachDeps], days: int = 7) -> str:
         """Query consolidated real Google Health data for the last N days (1 to 30)."""
-        tz = ctx.deps.settings.tz
+        tz = ctx.deps.tz
         clamped = min(max(days, 1), 30)
         end_d = datetime.now(tz).date()
         start_d = end_d - timedelta(days=clamped - 1)
@@ -281,11 +174,7 @@ async def run_coach_chat(
     agent: Agent[CoachDeps, str] | None = None,
 ) -> str:
     """Run a Mini Health Coach interaction while maintaining a short sanitized memory window in SQLite."""
-    if agent is None:
-        language = await resolve_user_language(deps.settings, deps.db, deps.telegram_user_id)
-        coach = create_coach_agent(deps.settings, language=language)
-    else:
-        coach = agent
+    coach = agent or create_coach_agent(deps.settings, language=deps.language)
 
     raw_history = await deps.db.get_coach_messages_json(deps.telegram_user_id)
     history = (
@@ -294,7 +183,7 @@ async def run_coach_chat(
         else None
     )
 
-    now_local = datetime.now(deps.settings.tz)
+    now_local = datetime.now(deps.tz)
     parts: list[str | BinaryContent] = [f"[Time context: {now_local.isoformat()}]"]
     if text:
         parts.append(text)
@@ -314,13 +203,9 @@ async def generate_weekly_summary_text(
     agent: Agent[CoachDeps, str] | None = None,
 ) -> str:
     """Generate a weekly summary consolidating nutrition, hydration, exercise, and sleep."""
-    if agent is None:
-        language = await resolve_user_language(deps.settings, deps.db, deps.telegram_user_id)
-        coach = create_coach_agent(deps.settings, language=language)
-    else:
-        coach = agent
+    coach = agent or create_coach_agent(deps.settings, language=deps.language)
 
-    tz = deps.settings.tz
+    tz = deps.tz
     end_d = datetime.now(tz).date()
     start_d = end_d - timedelta(days=6)
 
@@ -332,3 +217,23 @@ async def generate_weekly_summary_text(
     )
     result = await coach.run(prompt, deps=deps)
     return result.output
+
+
+async def format_daily_summary_with_ai(
+    settings: Settings,
+    summary: DailyHealthSummary,
+    *,
+    language: str = "en-US",
+    agent: Agent[None, str] | None = None,
+) -> str:
+    """Format a DailyHealthSummary into localized plain Telegram text via a lightweight no-tool LLM call."""
+    formatter = agent or Agent(
+        model=build_model(settings),
+        output_type=str,
+        system_prompt=build_daily_summary_system_prompt(language),
+        retries=1,
+    )
+    result = await formatter.run(
+        f"Format this DailyHealthSummary JSON for {summary.day.isoformat()}:\n{summary.model_dump_json()}"
+    )
+    return result.output.strip()

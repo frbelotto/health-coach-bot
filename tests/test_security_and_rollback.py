@@ -12,7 +12,6 @@ from pydantic_ai.messages import ModelRequest, UserPromptPart
 
 from app.ai.coach import (
     OMITTED_MEDIA_PLACEHOLDER,
-    resolve_user_language,
     sanitize_history_for_storage,
 )
 from app.ai.models import HydrationItem, MealAnalysisResult, MealItem
@@ -21,9 +20,9 @@ from app.config import Settings
 from app.db import Database
 from app.google_health.client import GoogleHealthAPIError
 from app.google_health.models import MealType
+from app.i18n.service import I18nService
 from app.oauth_server import create_oauth_app
 from app.telegram.callbacks import _cleanup_media_files, handle_callback_query
-from app.telegram.handlers import cmd_language
 
 
 @pytest.mark.asyncio
@@ -31,7 +30,12 @@ async def test_oauth_callback_escapes_xss_and_sets_security_headers(tmp_path: Pa
     """Verify /oauth/callback escapes error query params and sets strict security headers."""
     db = Database(tmp_path / "test.db")
     await db.init()
-    settings = Settings(database_path=tmp_path / "test.db")
+    settings = Settings(
+        _env_file=None,
+        database_path=tmp_path / "test.db",
+        i18n_config_dir=tmp_path / "i18n",
+        i18n_locales_dir=tmp_path / "locales",
+    )
     app = create_oauth_app(settings, db)
 
     transport = httpx2.ASGITransport(app=app)
@@ -149,10 +153,15 @@ async def test_partial_save_failure_rolls_back_created_entries_and_sanitizes_rep
     )
 
     settings = Settings(
+        _env_file=None,
         allowed_telegram_user_id=777,
         database_path=tmp_path / "test.db",
         media_cache_dir=tmp_path / "cache",
+        i18n_config_dir=tmp_path / "i18n",
+        i18n_locales_dir=tmp_path / "locales",
     )
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    i18n.load()
 
     reply_mock = AsyncMock()
     query_mock = SimpleNamespace(
@@ -166,7 +175,7 @@ async def test_partial_save_failure_rolls_back_created_entries_and_sanitizes_rep
         effective_user=SimpleNamespace(id=777),
     )
     context = SimpleNamespace(
-        bot_data={"settings": settings, "db": db, "gh_client": gh_client},
+        bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n},
     )
 
     await handle_callback_query(update, context)
@@ -181,36 +190,8 @@ async def test_partial_save_failure_rolls_back_created_entries_and_sanitizes_rep
     assert "rolled back" in sent_text.lower()
 
 
-@pytest.mark.asyncio
-async def test_language_resolution_and_prompt_injection(tmp_path: Path) -> None:
-    """Verify BOT_LANGUAGE default, /language override/reset, and prompt language injection."""
-    db = Database(tmp_path / "test.db")
-    await db.init()
-    settings = Settings(
-        allowed_telegram_user_id=555,
-        bot_language="en-US",
-        database_path=tmp_path / "test.db",
-    )
-
-    assert await resolve_user_language(settings, db, 555) == "en-US"
-
-    reply_html_mock = AsyncMock()
-    update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=555),
-        message=SimpleNamespace(reply_html=reply_html_mock, reply_text=AsyncMock()),
-    )
-
-    # Set preferred language via /language pt-BR
-    ctx_set = SimpleNamespace(args=["pt-BR"], bot_data={"settings": settings, "db": db})
-    await cmd_language(update, ctx_set)
-    assert await resolve_user_language(settings, db, 555) == "pt-BR"
-
-    # Reset preferred language via /language reset
-    ctx_reset = SimpleNamespace(args=["reset"], bot_data={"settings": settings, "db": db})
-    await cmd_language(update, ctx_reset)
-    assert await resolve_user_language(settings, db, 555) == "en-US"
-
-    # Verify language injection into analyzer and coach system prompts
+def test_prompt_language_injection() -> None:
+    """Verify explicit language injection into analyzer and coach system prompts."""
     analyzer_prompt = build_analyzer_system_prompt("pt-BR")
     coach_prompt = build_coach_system_prompt("es-ES")
     assert "pt-BR" in analyzer_prompt
@@ -218,112 +199,8 @@ async def test_language_resolution_and_prompt_injection(tmp_path: Path) -> None:
     assert "update_user_profile_context" in coach_prompt
 
 
-@pytest.mark.asyncio
-async def test_localize_profile_message_caches_and_falls_back(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify English shortcut, in-memory caching for non-English, and fallback on AI error."""
-    from types import SimpleNamespace as NS
-
-    from app.ai import coach as coach_mod
-
-    coach_mod._PROFILE_TEXT_CACHE.clear()  # noqa: SLF001
-    settings = Settings(gemini_api_key="test-key")
-    base_html = "👤 <b>Coach Profile</b>\n\n🎯 <b>Goal:</b> Lose fat"
-
-    # English returns verbatim without invoking any agent
-    assert await coach_mod.localize_profile_message(settings, base_html, "en-US") == base_html
-
-    fake_agent = SimpleNamespace(
-        run=AsyncMock(return_value=NS(output="👤 <b>Perfil do Coach</b>\n\n🎯 <b>Objetivo:</b> Perder gordura"))
-    )
-    first = await coach_mod.localize_profile_message(
-        settings,
-        base_html,
-        "pt-BR",
-        agent=fake_agent,  # type: ignore[arg-type]
-    )
-    second = await coach_mod.localize_profile_message(
-        settings,
-        base_html,
-        "pt-BR",
-        agent=fake_agent,  # type: ignore[arg-type]
-    )
-    assert "Perfil do Coach" in first
-    assert first == second
-    assert fake_agent.run.await_count == 1
-
-    # On failure, falls back gracefully to the base English HTML
-    failing_agent = SimpleNamespace(run=AsyncMock(side_effect=RuntimeError("quota exceeded")))
-    fallback = await coach_mod.localize_profile_message(
-        settings,
-        base_html,
-        "es-ES",
-        agent=failing_agent,  # type: ignore[arg-type]
-    )
-    assert fallback == base_html
-
-
-@pytest.mark.asyncio
-async def test_cmd_language_translates_existing_profile_and_skips_when_empty(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Verify /language translates stored profile fields when present and skips AI when empty."""
-    from app.ai.coach import TranslatedProfileFields, translate_profile_fields
-
-    settings = Settings(
-        allowed_telegram_user_id=555,
-        gemini_api_key="test-key",
-        database_path=tmp_path / "test.db",
-    )
-    empty_res = await translate_profile_fields(
-        settings,
-        goal="",
-        dietary_preferences="",
-        restrictions="",
-        notes="",
-        target_language="pt-BR",
-    )
-    assert empty_res == TranslatedProfileFields()
-
-    db = Database(tmp_path / "test.db")
-    await db.init()
-    await db.upsert_user_profile(
-        555,
-        goal="Build muscle",
-        dietary_preferences="High protein",
-        restrictions="Lactose free",
-        notes="Trains at 7am",
-    )
-
-    translate_mock = AsyncMock(
-        return_value=TranslatedProfileFields(
-            goal="Ganhar massa muscular",
-            dietary_preferences="Rica em proteínas",
-            restrictions="Sem lactose",
-            notes="Treina às 7h",
-        )
-    )
-    monkeypatch.setattr("app.telegram.handlers.translate_profile_fields", translate_mock)
-
-    update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=555),
-        message=SimpleNamespace(reply_html=AsyncMock(), reply_text=AsyncMock()),
-    )
-    ctx = SimpleNamespace(args=["pt-BR"], bot_data={"settings": settings, "db": db})
-    await cmd_language(update, ctx)
-
-    translate_mock.assert_awaited_once()
-    updated = await db.get_user_profile(555)
-    assert updated is not None
-    assert updated.preferred_language == "pt-BR"
-    assert updated.goal == "Ganhar massa muscular"
-    assert updated.restrictions == "Sem lactose"
-
-
-def test_telegram_app_omits_water_command(tmp_path: Path) -> None:
-    """Verify /water is removed while core commands remain registered."""
+def test_telegram_app_omits_water_and_language_commands(tmp_path: Path) -> None:
+    """Verify /water and /language are removed while core commands and group -1 gate are registered."""
     from telegram.ext import CommandHandler
 
     from app.google_health.client import GoogleHealthClient
@@ -331,12 +208,17 @@ def test_telegram_app_omits_water_command(tmp_path: Path) -> None:
 
     db = Database(tmp_path / "test.db")
     settings = Settings(
+        _env_file=None,
         telegram_bot_token="123456:fake-token-for-test",
         allowed_telegram_user_id=555,
         database_path=tmp_path / "test.db",
+        i18n_config_dir=tmp_path / "i18n",
+        i18n_locales_dir=tmp_path / "locales",
     )
-    gh_client = GoogleHealthClient(settings, db)
-    app = build_telegram_application(settings, db, gh_client)
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    i18n.load()
+    gh_client = GoogleHealthClient(settings, db, i18n=i18n)
+    app = build_telegram_application(settings, db, gh_client, i18n)
 
     registered_commands = {
         cmd
@@ -345,4 +227,7 @@ def test_telegram_app_omits_water_command(tmp_path: Path) -> None:
         for cmd in handler.commands
     }
     assert "water" not in registered_commands
-    assert {"start", "auth", "authcode", "today", "summary", "profile", "language"} <= registered_commands
+    assert "language" not in registered_commands
+    assert {"start", "auth", "authcode", "today", "summary", "profile"} == registered_commands
+    assert -1 in app.handlers
+    assert len(app.handlers[-1]) == 2

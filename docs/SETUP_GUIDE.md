@@ -73,14 +73,13 @@ This guide walks through setting up **Mini Health Coach** from scratch on a VPS 
    ```
    *(If `TOKEN_ENCRYPTION_KEY` is left empty, tokens are stored unencrypted; setting a Fernet key is strongly recommended for production deployments. Keep a backup of this key — losing it requires re-authenticating via `/auth`.)*
 
-3. Open `.env` (`nano .env`) and set the Tailscale URL from Step 1, your encryption key, and your default AI language (`BOT_LANGUAGE`):
+3. Open `.env` (`nano .env`) and set the Tailscale URL from Step 1 and your encryption key:
    ```env
    PUBLIC_BASE_URL=https://<vps-name>.<your-tailnet>.ts.net
    GOOGLE_REDIRECT_URI=https://<vps-name>.<your-tailnet>.ts.net/oauth/callback
    TOKEN_ENCRYPTION_KEY=<paste-generated-fernet-key>
-   BOT_LANGUAGE=en-US
    ```
-   - `BOT_LANGUAGE` sets the default language for AI meal analysis and coaching responses (e.g., `en-US`, `pt-BR`, `es-ES`). Bot commands, buttons, and system messages remain in English, and you can override the AI language at any time in Telegram with `/language <code>`.
+   - Language and timezone are **not** set in `.env` — you will configure them interactively on your first Telegram message. *(If you are upgrading from an older `.env` that still has `BOT_LANGUAGE` or `USER_TIMEZONE`, remove those lines before starting the bot.)*
 
 ---
 
@@ -168,8 +167,9 @@ Official reference: https://developers.google.com/health/setup
 
 3. On your **phone** (e.g., iPhone or Android):
    - Install the **Tailscale** app and sign in with the **same Tailscale account** used in Step 1.
-   - Open your bot in Telegram, send `/start`, and then send `/auth`.
-   - Tap **Authorize via Tailscale**, sign in with your Google account, and grant permissions.
+   - Open your bot in Telegram and send any first message (e.g., `/start`). The bot will reply in English asking for your preferred language and city/timezone (for example, `"Portuguese (Brazil), São Paulo"`).
+   - Confirm the detected language, IANA timezone, and local time. Once setup finishes, run `/auth`, tap **Authorize via Tailscale**, sign in with your Google account, and grant permissions.
+   - *(Need to reset language or timezone later? Stop the container, delete `./data/i18n/config.json`, and restart — the bot will run onboarding again without losing your SQLite data or OAuth tokens.)*
 
 4. While your Google Cloud app remains in *Testing* mode, the bot proactively sends a 1-tap renewal reminder on the **6th day** before the 7-day OAuth refresh token expires.
 

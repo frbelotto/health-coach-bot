@@ -30,10 +30,10 @@ def optimize_image_bytes(raw_bytes: bytes, max_side: int = 1280, quality: int = 
 def create_analyzer_agent(
     settings: Settings,
     *,
-    language: str | None = None,
+    language: str = "en-US",
 ) -> Agent[None, MealAnalysisResult]:
     """Create the Pydantic AI agent responsible for meal and hydration analysis."""
-    active_language = language or settings.bot_language
+    active_language = language.strip() or "en-US"
     return Agent(
         model=build_model(settings),
         output_type=MealAnalysisResult,
@@ -50,14 +50,15 @@ async def analyze_new_meal(
     image_bytes: bytes | None = None,
     audio_bytes: bytes | None = None,
     audio_media_type: str = "audio/ogg",
-    language: str | None = None,
+    language: str = "en-US",
+    iana_timezone: str = "UTC",
     agent: Agent[None, MealAnalysisResult] | None = None,
 ) -> tuple[MealAnalysisResult, str]:
     """Analyze a new meal (photo/audio/text) and return (result, message_history_json)."""
     analyzer = agent or create_analyzer_agent(settings, language=language)
     context_header = (
         f"User current local time: {now_local.isoformat()} "
-        f"(timezone: {settings.user_timezone})."
+        f"(timezone: {iana_timezone})."
     )
     parts: list[str | BinaryContent] = [context_header]
     if caption_or_text:
@@ -81,7 +82,8 @@ async def refine_meal(
     refinement_text: str | None = None,
     audio_bytes: bytes | None = None,
     audio_media_type: str = "audio/ogg",
-    language: str | None = None,
+    language: str = "en-US",
+    iana_timezone: str = "UTC",
     agent: Agent[None, MealAnalysisResult] | None = None,
 ) -> tuple[MealAnalysisResult, str]:
     """Refine an existing meal draft while preserving conversation history and active media."""
@@ -94,7 +96,7 @@ async def refine_meal(
 
     parts: list[str | BinaryContent] = [
         (
-            f"Current local time: {now_local.isoformat()} ({settings.user_timezone}). "
+            f"Current local time: {now_local.isoformat()} ({iana_timezone}). "
             f"Current draft JSON: {current_draft.model_dump_json()}. "
             "Apply the user's requested adjustment while keeping all other details consistent."
         )

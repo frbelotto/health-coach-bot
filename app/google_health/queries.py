@@ -77,6 +77,8 @@ def _parse_exercise_point(point: dict[str, Any], tz: ZoneInfo) -> ExerciseSummar
     local_start = start_dt.astimezone(tz)
     duration_min = max(int((end_dt - start_dt).total_seconds() // 60), 1)
     ex_type = str(exercise.get("exerciseType") or "EXERCISE").replace("_", " ").title()
+    raw_display = exercise.get("displayName")
+    display_name = str(raw_display).strip() or None if raw_display else None
 
     calories = None
     metrics = exercise.get("metricsSummary") or {}
@@ -86,6 +88,7 @@ def _parse_exercise_point(point: dict[str, Any], tz: ZoneInfo) -> ExerciseSummar
     return ExerciseSummary(
         date_label=local_start.date().isoformat(),
         exercise_type=ex_type,
+        display_name=display_name,
         duration_minutes=duration_min,
         calories_kcal=calories,
     )

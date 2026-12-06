@@ -11,6 +11,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app.config import Settings
 from app.db import Database
+from app.i18n.service import I18nService
 
 logger = logging.getLogger(__name__)
 
@@ -124,8 +125,29 @@ async def exchange_code_for_tokens(
     )
 
 
-def create_oauth_app(settings: Settings, db: Database) -> FastAPI:
+def _render_oauth_html(title: str, body_html: str, *, status_code: int = 200) -> HTMLResponse:
+    """Render a complete HTML response with strict security headers."""
+    safe_title = html.escape(title)
+    return HTMLResponse(
+        content=(
+            "<!DOCTYPE html>"
+            f"<html><head><meta charset='utf-8'><title>{safe_title}</title></head>"
+            "<body style='font-family: -apple-system, sans-serif; padding: 24px;'>"
+            f"{body_html}"
+            "</body></html>"
+        ),
+        status_code=status_code,
+        headers=OAUTH_SECURITY_HEADERS,
+    )
+
+
+def create_oauth_app(
+    settings: Settings,
+    db: Database,
+    i18n: I18nService | None = None,
+) -> FastAPI:
     """Create local FastAPI OAuth app (exposed only via Tailscale Serve or loopback)."""
+    active_i18n = i18n or I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     app = FastAPI(title="Mini Health Coach OAuth", docs_url=None, redoc_url=None)
 
     @app.get("/healthz")
@@ -148,36 +170,62 @@ def create_oauth_app(settings: Settings, db: Database) -> FastAPI:
         state: str | None = Query(default=None),
         error: str | None = Query(default=None),
     ) -> HTMLResponse:
+        page_title = active_i18n.msg("oauth_page.title")
+
         if error:
             escaped_error = html.escape(error)
-            return HTMLResponse(
-                content=(
-                    "<h2>Authorization cancelled or denied</h2>"
-                    f"<p>Error reported by Google: <code>{escaped_error}</code></p>"
-                    "<p>Return to Telegram and run <code>/auth</code> to try again.</p>"
+            return _render_oauth_html(
+                page_title,
+                (
+                    f"<h2>{active_i18n.msg('oauth_page.error_denied_heading')}</h2>"
+                    f"<p>{active_i18n.msg('oauth_page.error_denied_detail', error=escaped_error)}</p>"
+                    f"<p>{active_i18n.msg('oauth_page.error_denied_hint')}</p>"
                 ),
                 status_code=400,
-                headers=OAUTH_SECURITY_HEADERS,
             )
 
         if not code or not state:
-            raise HTTPException(status_code=400, detail="Missing code/state query parameters.")
+            return _render_oauth_html(
+                page_title,
+                (
+                    f"<h2>{active_i18n.msg('oauth_page.error_missing_params_heading')}</h2>"
+                    f"<p>{active_i18n.msg('oauth_page.error_missing_params_body')}</p>"
+                ),
+                status_code=400,
+            )
 
         valid_state = await db.consume_oauth_state(state)
         if not valid_state:
-            raise HTTPException(status_code=400, detail="Invalid or expired OAuth state.")
+            return _render_oauth_html(
+                page_title,
+                (
+                    f"<h2>{active_i18n.msg('oauth_page.error_invalid_state_heading')}</h2>"
+                    f"<p>{active_i18n.msg('oauth_page.error_invalid_state_body')}</p>"
+                ),
+                status_code=400,
+            )
 
-        await exchange_code_for_tokens(code=code, settings=settings, db=db)
+        try:
+            await exchange_code_for_tokens(code=code, settings=settings, db=db)
+        except Exception as exc:
+            logger.warning("OAuth callback token exchange failed: %s", exc)
+            return _render_oauth_html(
+                page_title,
+                (
+                    f"<h2>{active_i18n.msg('oauth_page.error_exchange_failed_heading')}</h2>"
+                    f"<p>{active_i18n.msg('oauth_page.error_exchange_failed_body')}</p>"
+                ),
+                status_code=400,
+            )
 
-        return HTMLResponse(
-            content=(
-                "<html><body style='font-family: -apple-system, sans-serif; padding: 24px;'>"
-                "<h2>✅ Google Health connected!</h2>"
-                "<p>Your tokens have been securely stored on your server.</p>"
-                "<p>You can now close this tab and return to Telegram.</p>"
-                "</body></html>"
+        return _render_oauth_html(
+            page_title,
+            (
+                f"<h2>{active_i18n.msg('oauth_page.success_heading')}</h2>"
+                f"<p>{active_i18n.msg('oauth_page.success_body_stored')}</p>"
+                f"<p>{active_i18n.msg('oauth_page.success_body_close')}</p>"
             ),
-            headers=OAUTH_SECURITY_HEADERS,
+            status_code=200,
         )
 
     return app
