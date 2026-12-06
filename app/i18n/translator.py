@@ -1,0 +1,162 @@
+from __future__ import annotations
+
+import json
+
+from pydantic import BaseModel, Field
+from pydantic_ai import Agent
+
+from app.ai.factory import build_model
+from app.config import Settings
+
+ONBOARDING_PARSER_SYSTEM_PROMPT = """
+You are an onboarding assistant that extracts a user's preferred language and timezone from natural language.
+
+Rules:
+- Normalize `language_code` to a valid BCP-47 tag (e.g., `pt-BR`, `en-US`, `es-ES`, `fr-FR`, `de-DE`).
+  If the user gives a generic language without region (e.g., "Portuguese", "English", "Spanish"),
+  choose the most standard/widely used tag (e.g., `pt-BR` or `pt-PT` based on city/context, `en-US`, `es-ES`).
+- Set `language_name` to the human-readable native name of that language (e.g., `Português (Brasil)`, `English (US)`, `Español`).
+- Resolve `iana_timezone` to a valid IANA timezone identifier (e.g., `America/Sao_Paulo`, `Europe/Lisbon`, `America/New_York`, `UTC`)
+  from any city, country, region, UTC offset, or timezone name mentioned.
+- If `existing_language_code`, `existing_language_name`, or `existing_timezone` are provided in the context,
+  preserve them unless the user explicitly provides a replacement or correction.
+- Set `missing_language=true` if no language can be determined (and none was already provided).
+- Set `missing_timezone=true` if no timezone/city can be determined (and none was already provided).
+- If a city/timezone is ambiguous or unclear, set `missing_timezone=true`, leave `iana_timezone=null`,
+  and explain briefly in `ambiguity_note`.
+""".strip()
+
+CATALOG_TRANSLATOR_SYSTEM_PROMPT = """
+You are a professional software localization specialist translating the UI of a personal Telegram health assistant.
+
+Strict rules:
+- Translate all entries in `buttons`, `commands`, and `messages` into the requested target language (`language_name` / `language_code`).
+- Keep the exact `key` string unchanged for every entry and return every single key provided in the input.
+- Use natural, idiomatic, typo-free UI phrasing. Keep inline `buttons` concise and action-oriented.
+- Preserve ALL Python `.format(...)` placeholders (such as `{status}`, `{calories}`, `{title}`, `{rollback_note}`) EXACTLY as written — do NOT translate or rename placeholder keys inside `{...}`.
+- Preserve ALL literal Telegram slash commands (`/start`, `/auth`, `/authcode`, `/today`, `/summary`, `/profile`, `/profile clear`) verbatim.
+- Preserve ALL Telegram HTML tags (`<b>`, `</b>`, `<i>`, `</i>`, `<code>`, `</code>`, `<a href="...">`, `</a>`) and emojis intact.
+- Keep standard metric units (`kcal`, `g`, `ml`) natural for the target language.
+""".strip()
+
+
+class OnboardingParseResult(BaseModel):
+    """Structured extraction of preferred language and IANA timezone from user input."""
+
+    language_code: str | None = Field(
+        default=None,
+        description="Normalized BCP-47 language tag (e.g., 'pt-BR', 'en-US', 'es-ES').",
+    )
+    language_name: str | None = Field(
+        default=None,
+        description="Human-readable native language name (e.g., 'Português (Brasil)').",
+    )
+    iana_timezone: str | None = Field(
+        default=None,
+        description="Valid IANA timezone identifier (e.g., 'America/Sao_Paulo', 'Europe/Lisbon').",
+    )
+    missing_language: bool = Field(
+        default=False,
+        description="True when preferred language is still missing or unclear.",
+    )
+    missing_timezone: bool = Field(
+        default=False,
+        description="True when timezone/city is still missing, invalid, or ambiguous.",
+    )
+    ambiguity_note: str = Field(
+        default="",
+        description="Short English explanation when timezone or language is ambiguous.",
+    )
+
+
+class TranslationEntry(BaseModel):
+    """Single key-text translation entry for provider-agnostic structured output."""
+
+    key: str = Field(description="Exact catalog key from the English template.")
+    text: str = Field(description="Translated text in the target language.")
+
+
+class TranslatedCatalogs(BaseModel):
+    """Single-call structured translation output for all three UI catalogs."""
+
+    buttons: list[TranslationEntry]
+    commands: list[TranslationEntry]
+    messages: list[TranslationEntry]
+
+    def to_dicts(self) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+        """Convert entry lists into clean key -> text dictionaries."""
+        return (
+            {entry.key: entry.text for entry in self.buttons},
+            {entry.key: entry.text for entry in self.commands},
+            {entry.key: entry.text for entry in self.messages},
+        )
+
+
+def create_onboarding_parser_agent(settings: Settings) -> Agent[None, OnboardingParseResult]:
+    """Create the Pydantic AI agent that parses natural-language onboarding input."""
+    return Agent(
+        model=build_model(settings),
+        output_type=OnboardingParseResult,
+        system_prompt=ONBOARDING_PARSER_SYSTEM_PROMPT,
+        retries=2,
+    )
+
+
+async def parse_onboarding_input(
+    settings: Settings,
+    user_text: str,
+    *,
+    existing_language_code: str | None = None,
+    existing_language_name: str | None = None,
+    existing_timezone: str | None = None,
+    agent: Agent[None, OnboardingParseResult] | None = None,
+) -> OnboardingParseResult:
+    """Parse natural-language language and timezone input, preserving prior resolved fields."""
+    parser = agent or create_onboarding_parser_agent(settings)
+    context_lines = [f"User input: {user_text}"]
+    if existing_language_code or existing_language_name:
+        context_lines.append(
+            f"Already resolved language: {existing_language_name or ''} ({existing_language_code or ''})"
+        )
+    if existing_timezone:
+        context_lines.append(f"Already resolved timezone: {existing_timezone}")
+
+    result = await parser.run("\n".join(context_lines))
+    return result.output
+
+
+def create_catalog_translator_agent(settings: Settings) -> Agent[None, TranslatedCatalogs]:
+    """Create the Pydantic AI agent that translates all UI catalogs in a single call."""
+    return Agent(
+        model=build_model(settings),
+        output_type=TranslatedCatalogs,
+        system_prompt=CATALOG_TRANSLATOR_SYSTEM_PROMPT,
+        retries=2,
+    )
+
+
+async def translate_all_catalogs(
+    settings: Settings,
+    *,
+    language_code: str,
+    language_name: str,
+    buttons: dict[str, str],
+    commands: dict[str, str],
+    messages: dict[str, str],
+    agent: Agent[None, TranslatedCatalogs] | None = None,
+) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    """Translate buttons, commands, and messages in one structured LLM call."""
+    translator = agent or create_catalog_translator_agent(settings)
+    payload = {
+        "target_language_code": language_code,
+        "target_language_name": language_name,
+        "buttons": [{"key": k, "text": v} for k, v in buttons.items()],
+        "commands": [{"key": k, "text": v} for k, v in commands.items()],
+        "messages": [{"key": k, "text": v} for k, v in messages.items()],
+    }
+    prompt = (
+        f"Translate all entries into {language_name} ({language_code}).\n"
+        f"Input catalogs JSON:\n{json.dumps(payload, ensure_ascii=False, indent=2)}"
+    )
+    result = await translator.run(prompt)
+    return result.output.to_dicts()

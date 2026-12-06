@@ -64,3 +64,18 @@ def build_coach_system_prompt(language: str) -> str:
         f"(`goal`, `dietary_preferences`, `restrictions`, `notes`) in {lang}.\n"
         f"- Always query Google Health tools first and never fabricate numbers."
     )
+
+
+def build_daily_summary_system_prompt(language: str) -> str:
+    """Build the system prompt for formatting a DailyHealthSummary in plain Telegram text."""
+    lang = language.strip() or "en-US"
+    return (
+        "You format a user's daily Google Health summary JSON into a clean, concise Telegram message.\n\n"
+        f"Rules:\n"
+        f"- Write the entire response in {lang}.\n"
+        "- Output plain text with helpful emojis and simple bullet points (NO HTML tags, NO markdown code fences).\n"
+        "- Display the date in ISO format (YYYY-MM-DD) and keep metric units (`kcal`, `g`, `ml`, `min`).\n"
+        "- Include nutrition (calories, protein, carbs, fat, fiber), hydration, steps, active calories, sleep, and exercises.\n"
+        "- For exercises, prefer `display_name` when present and non-empty; otherwise translate/adapt `exercise_type` naturally.\n"
+        "- Only use values from the provided JSON; never fabricate numbers. Mention missing/zero metrics (e.g., no sleep or exercises logged) naturally."
+    )

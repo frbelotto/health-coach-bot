@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 
 import uvicorn
@@ -15,12 +16,12 @@ from telegram.ext import (
 from app.config import Settings, get_settings
 from app.db import Database
 from app.google_health.client import GoogleHealthClient
+from app.i18n.service import I18nService
 from app.oauth_server import create_oauth_app
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.handlers import (
     cmd_auth,
     cmd_authcode,
-    cmd_language,
     cmd_profile,
     cmd_start,
     cmd_summary,
@@ -30,6 +31,11 @@ from app.telegram.handlers import (
     handle_voice_or_audio,
 )
 from app.telegram.jobs import register_jobs
+from app.telegram.onboarding import (
+    handle_onboarding_callback,
+    handle_onboarding_message,
+    run_startup_locale_regeneration,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -46,12 +52,18 @@ def build_telegram_application(
     settings: Settings,
     db: Database,
     gh_client: GoogleHealthClient,
+    i18n: I18nService,
 ) -> Application:
-    """Build and configure the python-telegram-bot Application with handlers and jobs."""
+    """Build and configure the python-telegram-bot Application with onboarding gate, handlers, and jobs."""
     app = Application.builder().token(settings.telegram_bot_token.get_secret_value()).build()
     app.bot_data["settings"] = settings
     app.bot_data["db"] = db
     app.bot_data["gh_client"] = gh_client
+    app.bot_data["i18n"] = i18n
+
+    # Group -1: blocking initial onboarding and post-rebuild locale regeneration gate
+    app.add_handler(MessageHandler(filters.ALL, handle_onboarding_message), group=-1)
+    app.add_handler(CallbackQueryHandler(handle_onboarding_callback), group=-1)
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("auth", cmd_auth))
@@ -59,14 +71,13 @@ def build_telegram_application(
     app.add_handler(CommandHandler("today", cmd_today))
     app.add_handler(CommandHandler("summary", cmd_summary))
     app.add_handler(CommandHandler("profile", cmd_profile))
-    app.add_handler(CommandHandler("language", cmd_language))
 
     app.add_handler(CallbackQueryHandler(handle_callback_query))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice_or_audio))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
-    register_jobs(app, settings)
+    register_jobs(app, settings, i18n)
     return app
 
 
@@ -82,12 +93,15 @@ async def run() -> None:
     if not encryption_key:
         logger.warning("TOKEN_ENCRYPTION_KEY is not set; OAuth refresh tokens will be stored unencrypted in SQLite.")
 
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    i18n.load()
+
     db = Database(settings.database_path, encryption_key)
     await db.init()
 
-    gh_client = GoogleHealthClient(settings, db)
-    oauth_app = create_oauth_app(settings, db)
-    tg_app = build_telegram_application(settings, db, gh_client)
+    gh_client = GoogleHealthClient(settings, db, i18n=i18n)
+    oauth_app = create_oauth_app(settings, db, i18n=i18n)
+    tg_app = build_telegram_application(settings, db, gh_client, i18n)
 
     uvicorn_config = uvicorn.Config(
         oauth_app,
@@ -109,10 +123,16 @@ async def run() -> None:
         assert tg_app.updater is not None
         await tg_app.updater.start_polling(drop_pending_updates=True)
 
+        regen_task = asyncio.create_task(
+            run_startup_locale_regeneration(tg_app, settings, i18n)
+        )
         try:
             await oauth_server.serve()
         finally:
             logger.info("Shutting down Mini Health Coach...")
+            regen_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await regen_task
             await tg_app.updater.stop()
             await tg_app.stop()
             await gh_client.close()

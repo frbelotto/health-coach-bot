@@ -3,13 +3,16 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx2
 
 from app.config import Settings
 from app.db import Database, OAuthTokenRecord
 from app.google_health.models import build_civil_datetime
+
+if TYPE_CHECKING:
+    from app.i18n.service import I18nService
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +22,10 @@ GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 
 class GoogleHealthAuthError(RuntimeError):
     """OAuth authentication error (missing, expired, or revoked token)."""
+
+    def __init__(self, message: str, *, error_key: str = "session_expired") -> None:
+        super().__init__(message)
+        self.error_key = error_key
 
 
 class GoogleHealthAPIError(RuntimeError):
@@ -49,11 +56,13 @@ class GoogleHealthClient:
         settings: Settings,
         db: Database,
         http_client: httpx2.AsyncClient | None = None,
+        i18n: I18nService | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self._http = http_client or httpx2.AsyncClient(timeout=25.0)
         self._owns_http = http_client is None
+        self._i18n = i18n
         self._refresh_lock = asyncio.Lock()
 
     async def close(self) -> None:
@@ -84,13 +93,17 @@ class GoogleHealthClient:
                     error_code,
                 )
                 raise GoogleHealthAuthError(
-                    "OAuth session expired or revoked. Use /auth in Telegram to reconnect."
+                    "OAuth session expired or revoked. Use /auth in Telegram to reconnect.",
+                    error_key="session_expired",
                 )
 
             data = resp.json()
             new_access = data.get("access_token")
             if not new_access:
-                raise GoogleHealthAuthError("OAuth refresh response did not include access_token.")
+                raise GoogleHealthAuthError(
+                    "OAuth refresh response did not include access_token.",
+                    error_key="missing_access_token",
+                )
 
             new_refresh = data.get("refresh_token") or current.refresh_token
             expires_in = int(data.get("expires_in", 3600))
@@ -109,7 +122,8 @@ class GoogleHealthClient:
         tokens = await self.db.get_oauth_tokens()
         if not tokens:
             raise GoogleHealthAuthError(
-                "Google Health account is not connected yet. Use /auth in Telegram to authorize."
+                "Google Health account is not connected yet. Use /auth in Telegram to authorize.",
+                error_key="not_connected",
             )
         if force_refresh or tokens.expires_at <= datetime.now(UTC) + timedelta(seconds=30):
             return await self._refresh_access_token(tokens)
@@ -131,6 +145,8 @@ class GoogleHealthClient:
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/json",
             }
+            if self._i18n and self._i18n.is_configured:
+                headers["Accept-Language"] = self._i18n.language_code
             resp = await self._http.request(
                 method,
                 url,

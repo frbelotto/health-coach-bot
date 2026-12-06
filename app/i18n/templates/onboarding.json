@@ -1,0 +1,19 @@
+{
+  "welcome": "👋 <b>Welcome to Mini Health Coach!</b>\n\nBefore we begin, let's set up your <b>preferred language</b> and <b>timezone</b>.\n\nPlease reply with a text message telling me both in natural language — for example:\n• <i>\"Portuguese (Brazil), São Paulo\"</i>\n• <i>\"English, New York\"</i>\n• <i>\"Spanish, Madrid\"</i>",
+  "non_text_reminder": "👋 Setup is not complete yet.\n\nPlease send a <b>text message</b> with your preferred language and city/timezone (for example: <i>\"Portuguese (Brazil), São Paulo\"</i>).",
+  "missing_both": "🤔 I couldn't identify your language or timezone from that message.\n\nPlease tell me both in one text message (for example: <i>\"Portuguese (Brazil), São Paulo\"</i>).",
+  "missing_language": "🕒 I found your timezone: <code>{iana_timezone}</code>.\n\nNow please tell me your <b>preferred language</b> (for example: <i>\"Portuguese (Brazil)\"</i> or <i>\"English\"</i>).",
+  "missing_timezone": "🌐 I detected your language: <b>{language_name}</b> (<code>{language_code}</code>).\n\nNow please tell me your <b>city or timezone</b> (for example: <i>\"São Paulo\"</i> or <i>\"Europe/Lisbon\"</i>).",
+  "invalid_timezone": "🌐 Language: <b>{language_name}</b> (<code>{language_code}</code>).\n\n⚠️ I couldn't resolve a valid timezone ({ambiguity_note}). Please reply with a clearer city or IANA timezone (for example: <i>\"America/Sao_Paulo\"</i> or <i>\"Lisbon\"</i>).",
+  "parse_error": "⚠️ Could not interpret your message right now due to a temporary error. Please send your preferred language and city/timezone again.",
+  "confirm_card": "🌐 <b>Confirm your setup</b>\n\n• <b>Language:</b> {language_name} (<code>{language_code}</code>)\n• <b>Timezone:</b> <code>{iana_timezone}</code>\n• <b>Current local time:</b> <code>{current_local_time}</code>\n\n<i>If you want to change something, tap Try again or send a text message with the correction.</i>",
+  "btn_confirm": "✅ Confirm",
+  "btn_retry": "🔄 Try again",
+  "translating": "⏳ Setting up your language ({language_name}) and timezone ({iana_timezone})...",
+  "translation_error": "⚠️ Could not finish translating the interface right now. Your settings ({language_name} / {iana_timezone}) were preserved — tap Confirm to retry or Try again to re-enter.",
+  "try_again_prompt": "🔄 No problem! Please tell me your preferred language and city or timezone.",
+  "regen_in_progress": "⏳ Updating interface translations after a bot update. Normal messages are paused until this finishes — please try again shortly.",
+  "regen_retry_scheduled": "⚠️ Failed to regenerate interface translations ({language_code}) on attempt {attempt}/{max_attempts}. Retrying in {delay_label}...",
+  "regen_failed_paused": "❌ Could not regenerate interface translations ({language_code}) after {max_attempts} attempts. Normal messages remain paused until resolved. Tap Retry now or check your API key/quota.",
+  "btn_regen_retry": "🔄 Retry now"
+}
