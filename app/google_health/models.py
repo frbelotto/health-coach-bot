@@ -142,6 +142,7 @@ class SleepSummary(BaseModel):
 class ExerciseSummary(BaseModel):
     date_label: str
     exercise_type: str
+    display_name: str | None = None
     duration_minutes: int
     calories_kcal: float | None = None
 

@@ -25,7 +25,7 @@ RUN uv sync --frozen --no-dev --no-install-project
 COPY app ./app
 RUN uv sync --frozen --no-dev
 
-RUN mkdir -p /app/data/media_cache
+RUN mkdir -p /app/data/media_cache /app/data/i18n /app/locales
 
 EXPOSE 8080
 

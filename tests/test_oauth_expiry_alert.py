@@ -9,6 +9,7 @@ import pytest
 
 from app.config import Settings
 from app.db import Database
+from app.i18n.service import I18nService
 from app.telegram.jobs import check_oauth_expiry_job
 
 
@@ -42,15 +43,20 @@ async def test_oauth_expiry_alert_fires_on_day_6_once(tmp_path: Path) -> None:
         await conn.commit()
 
     settings = Settings(
+        _env_file=None,
         allowed_telegram_user_id=777,
         google_client_id="client-id",
         public_base_url="https://vps.tail.ts.net",
         database_path=tmp_path / "test.db",
+        i18n_config_dir=tmp_path / "i18n",
+        i18n_locales_dir=tmp_path / "locales",
     )
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    i18n.load()
     bot_mock = SimpleNamespace(send_message=AsyncMock())
     ctx = SimpleNamespace(
         bot=bot_mock,
-        bot_data={"settings": settings, "db": db},
+        bot_data={"settings": settings, "db": db, "i18n": i18n},
     )
 
     await check_oauth_expiry_job(ctx)

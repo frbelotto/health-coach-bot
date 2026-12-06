@@ -11,8 +11,8 @@ This document describes the functional, data, security, and deployment architect
 | **Single-User Private Assistant** | Every Telegram update and callback is gated by `ALLOWED_TELEGRAM_USER_ID`; all other users are ignored. | Eliminates multi-tenant complexity and prevents unauthorized access to personal health data. |
 | **Zero Exposed Public Ports** | Telegram uses outbound *long polling*; FastAPI OAuth binds to `127.0.0.1:8080` and is reached privately via **Tailscale Serve** or SSH tunnel. | Removes the need for public DNS, TLS certificate management, or firewall ingress rules on the VPS. |
 | **Provider-Agnostic AI** | Built on **Pydantic AI** using `<provider>:<model>` identifiers and `FallbackModel`. | Allows switching LLM providers or models via `.env` without changing application logic. |
-| **Quota-Saving Deterministic Paths** | `/today`, `/profile`, and `/language` bypass full Coach orchestration; `/profile` caches translated output in memory, and photos are EXIF-normalized and resized to `1280px` JPEG. | Preserves Free Tier LLM quotas and keeps common operations instantaneous. |
-| **English UI + Universal AI Language** | Bot commands, inline buttons, and system messages use consistent EN-US, while AI prompts inject the user's configured language (`BOT_LANGUAGE` or `user_profile.preferred_language`) and `/profile` adapts its content on demand. | Keeps the codebase and UI uniform for open-source contributors while supporting any spoken language for meal logging, coaching, and profile viewing. |
+| **Deterministic Profile & Quota Optimization** | `/profile` renders instantaneously from SQLite and `config.json` with zero AI calls; photos are EXIF-normalized and resized to `1280px` JPEG; UI catalogs are translated **once** during onboarding. | Preserves Free Tier LLM quotas and eliminates runtime UI translation overhead. |
+| **Onboarding-Driven Modular i18n** | First interaction triggers a blocking English onboarding gate (handler group `-1`) that resolves BCP-47 language + `ZoneInfo` timezone, translates 3 clean JSON catalogs (`buttons.json`, `commands.json`, `messages.json`) in one structured LLM call, and locks `config.json`. | Supports any language and timezone without `.env` configuration or hardcoded UI strings, while regenerating container-layer locales automatically after rebuilds. |
 
 ---
 
@@ -29,7 +29,8 @@ flowchart LR
 
     subgraph Host["VPS / Docker Container"]
         Main["app.main (Asyncio Runner)"]
-        Bot["app.telegram (Handlers, Callbacks, JobQueue)"]
+        Bot["app.telegram (Handlers, Callbacks, Onboarding, JobQueue)"]
+        I18n["app.i18n (Service, Translator, JSON Catalogs)"]
         AI["app.ai (Router, Analyzer, Coach, Factory)"]
         GH["app.google_health (Client, Queries, Models)"]
         OAuth["app.oauth_server (FastAPI on 127.0.0.1:8080)"]
@@ -42,7 +43,9 @@ flowchart LR
     Tailnet -->|"Private Loopback Proxy"| OAuth
     OAuth <-->|"Auth Code & Token Exchange"| GAuth
     Main --> Bot
+    Main --> I18n
     Main --> OAuth
+    Bot --> I18n
     Bot --> AI
     Bot --> GH
     Bot --> DB
@@ -134,32 +137,44 @@ sequenceDiagram
     TG-->>User: Coach reply
 ```
 
-### 3.3 Zero-AI Deterministic Commands
+### 3.3 `/today` and Deterministic `/profile`
 
 ```mermaid
 sequenceDiagram
     actor User
     participant TG as Telegram Handlers
     participant GH as Google Health Queries
+    participant AI as Gemini Formatter
     participant DB as SQLite
 
     alt /today
         User->>TG: /today
-        TG->>GH: get_daily_summary (today in USER_TIMEZONE)
+        TG->>GH: get_daily_summary (today in onboarding ZoneInfo)
         GH-->>TG: DailyHealthSummary
-        TG-->>User: Formatted daily nutrition, water, steps, sleep
+        TG->>AI: format_daily_summary_with_ai (active language)
+        AI-->>TG: Plain-text localized summary
+        TG-->>User: Daily nutrition, water, steps, sleep, exercises
     else /profile
         User->>TG: /profile [clear]
         TG->>DB: get_user_profile / upsert_user_profile
-        TG-->>User: Localized profile summary (cached)
-    else /language pt-BR
-        User->>TG: /language pt-BR
-        TG->>DB: translate_profile_fields (if non-empty) + upsert_user_profile
-        TG-->>User: Active AI language confirmation
+        TG-->>User: Deterministic localized profile + read-only Language & Timezone
     end
 ```
 
-### 3.4 OAuth 2.0 Flow via Tailscale Serve & Fernet Encryption
+### 3.4 Onboarding & Post-Rebuild Locale Regeneration (`group=-1`)
+
+```mermaid
+flowchart TD
+    Boot["app/main.py"] --> Load["I18nService.load()"]
+    Load --> Cfg{"config.json<br/>exists?"}
+    Cfg -- No --> GateOnb["Group -1 Onboarding Gate<br/>1st msg: English instructions (0 LLM)<br/>Text -> OnboardingParseResult + ZoneInfo<br/>Confirm -> 1 LLM call -> locales/ + config.json<br/>-> set_my_commands + weekly_summary_job"]
+    Cfg -- Yes --> Poll["Start Polling + Uvicorn (/healthz immediate)"]
+    Poll --> HasLoc{"3 JSONs present and<br/>keys match templates?"}
+    HasLoc -- Yes --> Ready["Ready (0 LLM calls) + set_my_commands"]
+    HasLoc -- No --> Regen["Background Task (Group -1 gate active)<br/>1 LLM call -> hot-swap + set_my_commands<br/>On failure: notify + retries (5m, 15m, 1h) + Retry button"]
+```
+
+### 3.5 OAuth 2.0 Flow via Tailscale Serve & Fernet Encryption
 
 ```mermaid
 sequenceDiagram
@@ -186,7 +201,7 @@ sequenceDiagram
     OAuth-->>User: Escaped HTML confirmation + security headers
 ```
 
-### 3.5 Scheduled Background Jobs (`JobQueue`)
+### 3.6 Scheduled Background Jobs (`JobQueue`)
 
 ```mermaid
 sequenceDiagram
@@ -275,7 +290,7 @@ erDiagram
         TEXT dietary_preferences
         TEXT restrictions
         TEXT notes
-        TEXT preferred_language "Overrides BOT_LANGUAGE"
+        TEXT preferred_language "Legacy unused column (kept for DB compatibility)"
         TEXT updated_at
     }
 
@@ -301,8 +316,9 @@ erDiagram
 
 | Module | Responsibility |
 | --- | --- |
-| `app/main.py` | Application bootstrap: initializes `Database`, `GoogleHealthClient`, FastAPI OAuth server, Telegram `Application`, and runs both concurrently. |
-| `app/config.py` | Pydantic `BaseSettings` validation, `SecretStr` wrapping for secrets, timezone validation, and `@lru_cache` singleton `get_settings()`. |
+| `app/i18n/` | `service.py` (`I18nService`, atomic persistence, `.format()` validation), `translator.py` (`OnboardingParseResult`, `TranslatedCatalogs`), and English base `templates/*.json`. |
+| `app/main.py` | Application bootstrap: loads `I18nService`, initializes `Database`, `GoogleHealthClient`, FastAPI OAuth server, Telegram `Application` (with group `-1` gate), and startup locale regeneration task. |
+| `app/config.py` | Pydantic `BaseSettings` validation (`extra="forbid"`), `SecretStr` wrapping for secrets, i18n directory paths, and `@lru_cache` singleton `get_settings()`. |
 | `app/db.py` | Async SQLite repository (`Database`), WAL mode, Fernet encryption/decryption, draft lifecycle, and token/profile persistence. |
 | `app/oauth_server.py` | Local FastAPI server (`/healthz`, `/oauth/start`, `/oauth/callback`) with anti-CSRF state, HTML escaping, and security headers. |
 | `app/ai/factory.py` | Provider-agnostic model resolution (`build_model`) and `FallbackModel` assembly. |
@@ -312,7 +328,7 @@ erDiagram
 | `app/ai/prompts.py` | Dynamic prompt builders (`build_analyzer_system_prompt`, `build_coach_system_prompt`) with language injection. |
 | `app/google_health/client.py` | Async `httpx2` client with automatic OAuth token refresh, 401 retry, `:batchDelete`, `reconcile`, and `dailyRollup`. |
 | `app/google_health/queries.py` | Parallel `asyncio.gather` aggregation across nutrition, hydration, steps, active energy, sleep, and exercise. |
-| `app/telegram/` | `handlers.py` (commands & media intake), `callbacks.py` (save, toggle, cancel, undo + rollback), `formatters.py` (HTML preview), and `jobs.py` (scheduled tasks). |
+| `app/telegram/` | `onboarding.py` (group `-1` onboarding & regen gate), `handlers.py` (commands & media intake), `callbacks.py` (save, toggle, cancel, undo + rollback), `formatters.py` (HTML meal preview & profile), and `jobs.py` (scheduled tasks). |
 
 ### Design Patterns Applied
 
@@ -357,7 +373,7 @@ erDiagram
 - **Rationale:** Provides type-safe structured outputs (`MealAnalysisResult`, `IntentRoute`), clean async tool injection (`CoachDeps`), and automatic model fallback when Free Tier quotas return HTTP `429`.
 - **Trade-off:** Minor abstraction overhead compared to calling a single vendor SDK directly.
 
-### ADR-05: Deterministic Zero-AI Commands & English UI with Universal AI Language
-- **Decision:** Route `/today`, `/profile`, and `/language` deterministically without full Coach orchestration; standardize commands and static UI in EN-US while injecting `BOT_LANGUAGE` / `preferred_language` into AI prompts, localizing `/profile` output on demand (with in-memory caching), and translating stored profile fields on `/language` updates.
-- **Rationale:** Eliminates unnecessary LLM latency and quota usage for structured queries, while letting users log meals, chat with the Coach, and read `/profile` in their preferred language without maintaining hardcoded translation files.
-- **Trade-off:** Static operational messages and commands remain in English, and the first `/profile` view after switching to a non-English language makes one lightweight translation call.
+### ADR-05: Onboarding-Driven Internationalization & Modular LLM-Translated JSON Catalogs
+- **Decision:** Remove `BOT_LANGUAGE`, `USER_TIMEZONE`, `/language`, and runtime UI translation; instead, run a blocking English onboarding gate (handler group `-1`) on first interaction to capture language and `ZoneInfo` timezone in natural language, translate 3 separated structural catalogs (`buttons.json`, `commands.json`, `messages.json`) in a single structured LLM call (skipping LLM for English `en*`), persist `config.json` in `./data/i18n/` while keeping generated locales in `/app/locales/` (regenerated non-blockingly after container rebuilds with retry notifications), and forward `/today` Google Health summaries directly to Gemini in the active language.
+- **Rationale:** Gives self-hosted users zero-config multilingual onboarding, eliminates hardcoded user-facing strings and Google Health enum translation tables, keeps `/profile` 100% deterministic, and guarantees clean catalog regeneration across upgrades without blocking Docker's `/healthz` check.
+- **Trade-off:** Reconfiguring language or timezone requires deleting `data/i18n/config.json` and restarting, and `/today` consumes a lightweight LLM call instead of rendering a hardcoded English template.

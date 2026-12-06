@@ -155,6 +155,7 @@ async def test_client_create_delete_and_range_summary(tmp_path: Path) -> None:
                                     "endTime": "2026-12-03T12:45:00Z",
                                 },
                                 "exerciseType": "STRENGTH_TRAINING",
+                                "displayName": "Upper Body Hypertrophy",
                             }
                         }
                     ]
@@ -164,7 +165,7 @@ async def test_client_create_delete_and_range_summary(tmp_path: Path) -> None:
 
     transport = httpx2.MockTransport(handler)
     async with httpx2.AsyncClient(transport=transport) as http_client:
-        settings = Settings(database_path=tmp_path / "test.db")
+        settings = Settings(_env_file=None, database_path=tmp_path / "test.db")
         gh = GoogleHealthClient(settings, db, http_client=http_client)
 
         created_name = await gh.create_nutrition_log({"nutritionLog": {}})
@@ -186,5 +187,6 @@ async def test_client_create_delete_and_range_summary(tmp_path: Path) -> None:
         assert day.sleep_sessions[0].total_minutes_asleep == 440
         assert day.exercises[0].duration_minutes == 45
         assert day.exercises[0].exercise_type == "Strength Training"
+        assert day.exercises[0].display_name == "Upper Body Hypertrophy"
 
     assert ("POST", "/v4/users/me/dataTypes/nutrition-log/dataPoints:batchDelete") in calls
