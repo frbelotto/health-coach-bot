@@ -83,4 +83,10 @@ Because Mini Health Coach is provider-agnostic, you can pair any supported provi
 - **[Setup Guide](docs/SETUP_GUIDE.md)** — Step-by-step VPS, Tailscale Serve, Google Cloud OAuth 2.0, and Docker deployment instructions.
 - **[Architecture](docs/ARCHITECTURE.md)** — System context, functional sequence diagrams, SQLite data model, design patterns, security boundaries, and ADRs.
 - **[Security Policy](SECURITY.md)** — Vulnerability reporting and security architecture overview.
-- **[License](LICENSE)** — Project licensing terms.
+- **[License](LICENSE)** — PolyForm Noncommercial License 1.0.0.
+
+## License
+
+This project is licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** — free for personal, educational, research, and other non-commercial uses.
+
+Commercial use is not permitted under this license and requires prior written authorization from the author. For commercial licensing inquiries, please contact the author via GitHub.

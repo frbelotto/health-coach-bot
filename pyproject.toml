@@ -7,6 +7,7 @@ name = "health-coach-bot"
 version = "0.1.0"
 description = "Private Mini Health Coach built with Telegram, Pydantic AI, and Google Health API v4"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
     "aiosqlite>=0.20.0",
