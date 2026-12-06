@@ -118,7 +118,7 @@ sequenceDiagram
 
     User->>TG: Send question (text or voice)
     TG->>Router: classify_intent
-    Router-->>TG: IntentRoute (intent=coach_question)
+    Router-->>TG: IntentRoute (intent=coach_chat)
     TG->>DB: Load coach_messages + user_profile
     TG->>Coach: run_coach_chat (trimmed history + deps)
 
@@ -264,7 +264,7 @@ erDiagram
         INTEGER chat_id
         INTEGER preview_message_id
         TEXT status "active | saved | cancelled | expired"
-        TEXT granularity_mode "auto | split | grouped"
+        TEXT granularity_mode "separated | grouped"
         TEXT draft_json "Serialized MealAnalysisResult"
         TEXT message_history_json "Cleared upon expiry"
         TEXT media_paths_json "JSON list of cached paths"
@@ -290,7 +290,6 @@ erDiagram
         TEXT dietary_preferences
         TEXT restrictions
         TEXT notes
-        TEXT preferred_language "Legacy unused column (kept for DB compatibility)"
         TEXT updated_at
     }
 
@@ -318,7 +317,7 @@ erDiagram
 | --- | --- |
 | `app/i18n/` | `service.py` (`I18nService`, atomic persistence, `.format()` validation), `translator.py` (`OnboardingParseResult`, `TranslatedCatalogs`), and English base `templates/*.json`. |
 | `app/main.py` | Application bootstrap: validates core Telegram config and configured AI models (`validate_configured_models`), loads `I18nService`, initializes `Database`, `GoogleHealthClient`, FastAPI OAuth server, Telegram `Application` (with group `-1` gate), and startup locale regeneration task. |
-| `app/config.py` | Pydantic `BaseSettings` validation (`extra="ignore"`, `hide_input_in_errors=True`), legacy env key rejection (`BOT_LANGUAGE`, `USER_TIMEZONE`), `SecretStr` wrapping (`provider_env` with `repr=False`), 3-tier model fields (`llm_fast_model`, `llm_model`, `llm_coach_model`, `llm_fallback_models`), i18n directory paths, and `@lru_cache` singleton `get_settings()`. |
+| `app/config.py` | Pydantic `BaseSettings` validation (`extra="ignore"`, `hide_input_in_errors=True`), `SecretStr` wrapping (`provider_env` with `repr=False`), 3-tier model fields (`llm_fast_model`, `llm_model`, `llm_coach_model`, `llm_fallback_models`), i18n directory paths, and `@lru_cache` singleton `get_settings()`. |
 | `app/db.py` | Async SQLite repository (`Database`), WAL mode, Fernet encryption/decryption, draft lifecycle, and token/profile persistence. |
 | `app/oauth_server.py` | Local FastAPI server (`/healthz`, `/oauth/start`, `/oauth/callback`) with anti-CSRF state, HTML escaping, and security headers. |
 | `app/ai/factory.py` | `ModelRole` (`FAST`, `DEFAULT`, `COACH`) tier routing, `ensure_provider_env()`, `build_model()`, `validate_configured_models()`, and ordered deduplicated `FallbackModel` assembly. |
@@ -335,8 +334,8 @@ erDiagram
 1. **Factory (`app/ai/factory.py`, `app/oauth_server.py`):** `build_model(settings, role=...)` resolves the primary `<provider>:<model>` for `ModelRole.FAST`, `ModelRole.DEFAULT`, or `ModelRole.COACH` (inheriting `llm_model` when tier-specific overrides are empty) and constructs either a single model string or an ordered deduplicated `FallbackModel` chain; `validate_configured_models()` performs startup fail-fast checks via `infer_model()` before Telegram polling begins; `create_oauth_app()` builds an isolated FastAPI instance with injected `Settings` and `Database`. *Why:* decouples agent/server construction from configuration parsing, catches missing keys or SDKs at boot, and simplifies test mocking.
 2. **Dependency Injection (`CoachDeps`, `application.bot_data`):** `CoachDeps` is passed via Pydantic AI `RunContext[CoachDeps]` to every Coach tool, while Telegram handlers retrieve `settings`, `db`, and `gh_client` from `context.bot_data`. *Why:* avoids module-level global state and enables clean unit testing with fake clients and temporary SQLite databases.
 3. **Repository (`Database` in `app/db.py`):** Centralizes all SQL queries, `PRAGMA journal_mode=WAL`, foreign keys, and Fernet encryption/decryption behind typed async methods and dataclasses. *Why:* keeps SQL and encryption details out of Telegram and AI layers.
-4. **Strategy / Fallback (`ModelRole`, `FallbackModel`, & `IntentRoute`):** Agents select a `ModelRole` tier (`FAST` for intent routing, `/today` formatting, and onboarding parsing; `DEFAULT` for meal analysis/refinement and catalog translation; `COACH` for tool-calling Q&A and weekly summaries) while `FallbackModel` transparently retries ordered fallback models on quota/rate-limit/API errors; `classify_intent()` routes ambiguous messages to the appropriate downstream strategy (`meal_or_water_log`, `profile_update`, or `coach_question`). *Why:* optimizes Free Tier quota usage across task complexity, preserves reliability, and keeps each AI agent focused on a single responsibility.
-5. **Draft State Machine (`meal_drafts`):** Drafts transition strictly through `active` → `saved` | `cancelled` | `expired`, with `granularity_mode` (`auto` | `split` | `grouped`) controlling how multi-item meals are written to Google Health. *Why:* ensures user confirmation before any external write and supports iterative refinement without duplicating entries.
+4. **Strategy / Fallback (`ModelRole`, `FallbackModel`, & `IntentRoute`):** Agents select a `ModelRole` tier (`FAST` for intent routing, `/today` formatting, and onboarding parsing; `DEFAULT` for meal analysis/refinement and catalog translation; `COACH` for tool-calling Q&A and weekly summaries) while `FallbackModel` transparently retries ordered fallback models on quota/rate-limit/API errors; `classify_intent()` routes ambiguous messages to the appropriate downstream strategy (`log_entry`, `profile_update`, or `coach_chat`). *Why:* optimizes Free Tier quota usage across task complexity, preserves reliability, and keeps each AI agent focused on a single responsibility.
+5. **Draft State Machine (`meal_drafts`):** Drafts transition strictly through `active` → `saved` | `cancelled` | `expired`, with `granularity_mode` (`separated` | `grouped`) controlling how multi-item meals are written to Google Health. *Why:* ensures user confirmation before any external write and supports iterative refinement without duplicating entries.
 
 ---
 
@@ -374,7 +373,7 @@ erDiagram
 - **Trade-off:** Minor abstraction overhead compared to calling a single vendor SDK directly, and new provider ecosystems beyond the installed extras require adding the matching `pydantic-ai-slim[...]` extra and rebuilding.
 
 ### ADR-05: Onboarding-Driven Internationalization & Modular LLM-Translated JSON Catalogs
-- **Decision:** Remove `BOT_LANGUAGE`, `USER_TIMEZONE`, `/language`, and runtime UI translation; instead, run a blocking English onboarding gate (handler group `-1`) on first interaction to capture language and `ZoneInfo` timezone in natural language, translate 3 separated structural catalogs (`buttons.json`, `commands.json`, `messages.json`) in a single structured LLM call (skipping LLM for English `en*`), persist `config.json` in `./data/i18n/` while keeping generated locales in `/app/locales/` (regenerated non-blockingly after container rebuilds with retry notifications), and forward `/today` Google Health summaries directly to the fast-tier AI model in the active language.
+- **Decision:** Use a blocking English onboarding gate (handler group `-1`) on first interaction instead of static `.env` locale variables or runtime UI translation to capture language and `ZoneInfo` timezone in natural language, translate 3 separated structural catalogs (`buttons.json`, `commands.json`, `messages.json`) in a single structured LLM call (skipping LLM for English `en*`), persist `config.json` in `./data/i18n/` while keeping generated locales in `/app/locales/` (regenerated non-blockingly after container rebuilds with retry notifications), and forward `/today` Google Health summaries directly to the fast-tier AI model in the active language.
 - **Rationale:** Gives self-hosted users zero-config multilingual onboarding, eliminates hardcoded user-facing strings and Google Health enum translation tables, keeps `/profile` 100% deterministic, and guarantees clean catalog regeneration across upgrades without blocking Docker's `/healthz` check.
 - **Trade-off:** Reconfiguring language or timezone requires deleting `data/i18n/config.json` and restarting, and `/today` consumes a lightweight LLM call instead of rendering a hardcoded English template.
 

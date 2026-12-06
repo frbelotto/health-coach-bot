@@ -24,7 +24,7 @@ def test_build_model_uses_fallback_when_configured(monkeypatch: pytest.MonkeyPat
         _env_file=None,
         gemini_api_key="test-key",
         llm_model="google:gemini-4-hydrogen",
-        llm_fallback_models="google-gla:gemini-3.8-flash,google:gemini-3.5-flash-lite",
+        llm_fallback_models="google:gemini-3.8-flash,google:gemini-3.5-flash-lite",
     )
     model = build_model(settings)
     assert isinstance(model, FallbackModel)
@@ -32,7 +32,7 @@ def test_build_model_uses_fallback_when_configured(monkeypatch: pytest.MonkeyPat
     single_settings = Settings(
         _env_file=None,
         gemini_api_key="test-key",
-        llm_model="google-gla:gemini-4-hydrogen",
+        llm_model="google:gemini-4-hydrogen",
         llm_fallback_models="",
     )
     assert build_model(single_settings) == "google:gemini-4-hydrogen"

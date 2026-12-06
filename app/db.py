@@ -88,7 +88,6 @@ class UserProfileRecord:
     dietary_preferences: str
     restrictions: str
     notes: str
-    preferred_language: str
     updated_at: datetime
 
 
@@ -164,7 +163,7 @@ class Database:
                     chat_id INTEGER NOT NULL,
                     preview_message_id INTEGER,
                     status TEXT NOT NULL DEFAULT 'active',
-                    granularity_mode TEXT NOT NULL DEFAULT 'auto',
+                    granularity_mode TEXT NOT NULL DEFAULT 'separated',
                     draft_json TEXT NOT NULL,
                     message_history_json TEXT,
                     media_paths_json TEXT NOT NULL DEFAULT '[]',
@@ -194,7 +193,6 @@ class Database:
                     dietary_preferences TEXT NOT NULL DEFAULT '',
                     restrictions TEXT NOT NULL DEFAULT '',
                     notes TEXT NOT NULL DEFAULT '',
-                    preferred_language TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL
                 );
 
@@ -553,7 +551,6 @@ class Database:
                 dietary_preferences=str(row["dietary_preferences"]),
                 restrictions=str(row["restrictions"]),
                 notes=str(row["notes"]),
-                preferred_language=str(row["preferred_language"]),
                 updated_at=_parse_iso(str(row["updated_at"])) or _utc_now(),
             )
 
@@ -565,7 +562,6 @@ class Database:
         dietary_preferences: str | None = None,
         restrictions: str | None = None,
         notes: str | None = None,
-        preferred_language: str | None = None,
     ) -> UserProfileRecord:
         existing = await self.get_user_profile(telegram_user_id)
         now = _iso(_utc_now())
@@ -581,28 +577,21 @@ class Database:
             else (existing.restrictions if existing else "")
         )
         new_notes = notes if notes is not None else (existing.notes if existing else "")
-        new_lang = (
-            preferred_language
-            if preferred_language is not None
-            else (existing.preferred_language if existing else "")
-        )
 
         async with self._connect() as conn:
             await conn.execute(
                 """
                 INSERT INTO user_profile (
-                    telegram_user_id, goal, dietary_preferences, restrictions, notes,
-                    preferred_language, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    telegram_user_id, goal, dietary_preferences, restrictions, notes, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(telegram_user_id) DO UPDATE SET
                     goal = excluded.goal,
                     dietary_preferences = excluded.dietary_preferences,
                     restrictions = excluded.restrictions,
                     notes = excluded.notes,
-                    preferred_language = excluded.preferred_language,
                     updated_at = excluded.updated_at
                 """,
-                (telegram_user_id, new_goal, new_prefs, new_restr, new_notes, new_lang, now),
+                (telegram_user_id, new_goal, new_prefs, new_restr, new_notes, now),
             )
             await conn.commit()
         profile = await self.get_user_profile(telegram_user_id)

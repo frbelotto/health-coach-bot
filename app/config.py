@@ -7,8 +7,6 @@ from typing import Any
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-FORBIDDEN_LEGACY_ENV_KEYS: frozenset[str] = frozenset({"BOT_LANGUAGE", "USER_TIMEZONE"})
-
 
 class Settings(BaseSettings):
     """Centralized application settings loaded via .env."""
@@ -83,19 +81,10 @@ class Settings(BaseSettings):
 
     @model_validator(mode="before")
     @classmethod
-    def _validate_and_capture_provider_env(cls, data: Any) -> Any:
-        """Reject legacy locale env keys and capture extra provider variables into SecretStr map."""
+    def _capture_provider_env(cls, data: Any) -> Any:
+        """Capture extra provider environment variables into SecretStr map."""
         if not isinstance(data, dict):
             return data
-
-        for raw_key in data:
-            if isinstance(raw_key, str):
-                normalized_key = raw_key.strip().upper()
-                if normalized_key in FORBIDDEN_LEGACY_ENV_KEYS:
-                    raise ValueError(
-                        f"Legacy setting '{normalized_key}' is no longer supported; "
-                        "language and timezone are configured during Telegram onboarding."
-                    )
 
         known_lower: set[str] = set()
         for field_name, field_info in cls.model_fields.items():

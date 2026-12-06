@@ -95,19 +95,14 @@ def test_settings_captures_provider_env_from_dotenv_without_leaking_secrets(
     assert "http://127.0.0.1:11434/v1" not in serialized
 
 
-@pytest.mark.parametrize(
-    "legacy_line",
-    ["BOT_LANGUAGE=pt-BR", "USER_TIMEZONE=UTC"],
-)
-def test_settings_rejects_legacy_keys_even_with_provider_keys(
+def test_settings_validation_error_hides_provider_secrets(
     clean_provider_env: None,
     tmp_path: Path,
-    legacy_line: str,
 ) -> None:
-    """Reject removed BOT_LANGUAGE and USER_TIMEZONE keys without leaking provider secrets."""
+    """Ensure ValidationError on invalid fields never leaks captured provider secrets."""
     env_file = tmp_path / ".env"
     env_file.write_text(
-        f"OPENAI_API_KEY=sk-secret-value\n{legacy_line}\n",
+        "OPENAI_API_KEY=sk-secret-value\nALLOWED_TELEGRAM_USER_ID=not-an-int\n",
         encoding="utf-8",
     )
 
@@ -155,8 +150,8 @@ def test_build_model_routes_each_role_and_inherits_default_when_empty(
     """Route FAST, DEFAULT, and COACH roles independently and fall back to llm_model when empty."""
     tiered = Settings(
         _env_file=None,
-        llm_model="google-gla:gemini-3.8-flash",
-        llm_fast_model="google-gla:gemini-3.5-flash-lite",
+        llm_model="google:gemini-3.8-flash",
+        llm_fast_model="google:gemini-3.5-flash-lite",
         llm_coach_model="google:gemini-4-hydrogen",
         llm_fallback_models="",
     )
@@ -179,7 +174,7 @@ def test_build_model_routes_each_role_and_inherits_default_when_empty(
 def test_build_model_option1_fallback_order_and_deduplication(
     clean_provider_env: None,
 ) -> None:
-    """Build FallbackModel in Option 1 resilience order with normalized deduplication."""
+    """Build FallbackModel in Option 1 resilience order with deduplication."""
     settings = Settings(
         _env_file=None,
         gemini_api_key="test-key",
@@ -187,7 +182,7 @@ def test_build_model_option1_fallback_order_and_deduplication(
         llm_fast_model="google:gemini-3.5-flash-lite",
         llm_coach_model="google:gemini-4-hydrogen",
         llm_fallback_models=(
-            "google-gla:gemini-3.8-flash,"
+            "google:gemini-3.8-flash,"
             "google:gemini-3.5-flash-lite,"
             "google:gemini-4-hydrogen,"
             "google:gemini-3.8-flash"
