@@ -15,7 +15,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 
-from app.ai.factory import build_model
+from app.ai.factory import ModelRole, build_model
 from app.ai.prompts import build_coach_system_prompt, build_daily_summary_system_prompt
 from app.config import Settings
 from app.db import Database
@@ -45,7 +45,7 @@ def create_coach_agent(
     """Create the Pydantic AI Mini Health Coach agent with Google Health and profile tools."""
     active_language = language.strip() or "en-US"
     agent: Agent[CoachDeps, str] = Agent(
-        model=build_model(settings, for_coach=True),
+        model=build_model(settings, role=ModelRole.COACH),
         deps_type=CoachDeps,
         output_type=str,
         system_prompt=build_coach_system_prompt(active_language),
@@ -228,7 +228,7 @@ async def format_daily_summary_with_ai(
 ) -> str:
     """Format a DailyHealthSummary into localized plain Telegram text via a lightweight no-tool LLM call."""
     formatter = agent or Agent(
-        model=build_model(settings),
+        model=build_model(settings, role=ModelRole.FAST),
         output_type=str,
         system_prompt=build_daily_summary_system_prompt(language),
         retries=1,

@@ -19,7 +19,7 @@ A private, single-user personal health assistant on **Telegram**, integrated wit
 | --- | --- |
 | **Runtime** | Python 3.12+, `uv`, Docker & Docker Compose |
 | **Bot Interface** | `python-telegram-bot` (long polling + `JobQueue`) |
-| **AI Orchestration** | `pydantic-ai` (`FallbackModel`, structured outputs, async tools) |
+| **AI Orchestration** | `pydantic-ai-slim` (multi-provider clients, 3-tier `ModelRole` routing, `FallbackModel`, structured outputs, async tools) |
 | **OAuth Server** | FastAPI + Uvicorn (bound to loopback `127.0.0.1:8080`) |
 | **HTTP Client** | `httpx2` (async Google Health API v4 & OAuth2 client) |
 | **Persistence & Security** | SQLite (WAL mode via `aiosqlite`), `cryptography` (Fernet), Pydantic `SecretStr` |
@@ -36,6 +36,22 @@ A private, single-user personal health assistant on **Telegram**, integrated wit
 | `/summary` | Generate an on-demand 7-day Coach health summary | Yes |
 | `/profile` | View or clear your goal, dietary preferences, restrictions, and read-only language/timezone | No |
 
+## Required Model Capabilities
+
+Because Mini Health Coach is provider-agnostic, you can pair any supported provider (`google:`, `openai:`, `anthropic:`, `openrouter:`, `groq:`, `mistral:`, `ollama:`) with the `FAST`, `DEFAULT`, and `COACH` tiers. However, each tier relies on specific model capabilities depending on which Telegram features you use:
+
+| Capability | Used By (Tiers & Agents) | Requirement | Notes |
+| --- | --- | --- | --- |
+| **Structured Output** | `FAST` (`IntentRoute`, `OnboardingParseResult`), `DEFAULT` (`MealAnalysisResult`, `TranslatedCatalogs`) | **Required** | Needed for intent routing, meal parsing/refinement, and onboarding UI translation. |
+| **Tool Calling** | `COACH` (`fetch_daily_health_data`, `fetch_range_health_data`, `get_user_profile_context`, `update_user_profile_context`) | **Required** | Needed for `/summary`, Coach Q&A, and reading/updating your profile context. |
+| **Vision (`image/jpeg`)** | `DEFAULT` (`analyze_new_meal`) | **Required for meal photos** | Incoming Telegram photos are EXIF-normalized and resized (`<= 1280px` JPEG) before analysis. |
+| **Native Audio (`audio/ogg`)** | `FAST` (intent router), `DEFAULT` (meal analyzer/refiner), `COACH` (voice chat) | **Required for voice notes** | Telegram voice/audio notes are forwarded natively as `audio/ogg` without a separate transcription step. |
+
+> **Multimodal Importance & Safe Failure Behavior:**
+> - **Multimodal workflows:** Meal photo logging and native `.ogg` voice notes are core workflows. If you choose a text-only model (for example, certain Groq or local Ollama models) for a tier that receives photos or voice notes, the provider API will reject the binary media input.
+> - **Startup fail-fast:** At boot, `validate_configured_models()` verifies that every configured `<provider>:<model>` identifier has an installed SDK extra and valid provider credentials/URLs, exiting immediately with a clear diagnostic before polling Telegram.
+> - **Runtime safety:** If a configured model fails at runtime due to an unsupported modality, tool-calling limitation, or API error, Telegram handlers catch the exception, delete any temporary cached photo file, avoid writing corrupt drafts or history, and reply with a localized user-friendly error message without crashing the bot.
+
 ## Quick Start
 
 1. **Clone the repository and configure environment variables:**
@@ -47,7 +63,7 @@ A private, single-user personal health assistant on **Telegram**, integrated wit
 
 2. **Edit `.env`** with your credentials:
    - `TELEGRAM_BOT_TOKEN` and `ALLOWED_TELEGRAM_USER_ID`
-   - `GEMINI_API_KEY` (or another Pydantic AI-supported provider)
+   - Your chosen LLM provider key or base URL (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, or `OLLAMA_BASE_URL`) and model tiers (`LLM_MODEL`, `LLM_FAST_MODEL`, `LLM_COACH_MODEL`, `LLM_FALLBACK_MODELS`)
    - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI`
    - `TOKEN_ENCRYPTION_KEY` (recommended Fernet key for encrypting stored refresh tokens)
 

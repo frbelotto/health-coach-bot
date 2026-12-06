@@ -134,7 +134,7 @@ async def cmd_authcode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /today by fetching today's Google Health summary and formatting it via Gemini."""
+    """Handle /today by fetching today's Google Health summary and formatting it via AI."""
     settings: Settings = context.bot_data["settings"]
     if not _is_authorized(update, settings) or not update.message:
         return

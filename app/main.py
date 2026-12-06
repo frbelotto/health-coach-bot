@@ -13,6 +13,7 @@ from telegram.ext import (
     filters,
 )
 
+from app.ai.factory import validate_configured_models
 from app.config import Settings, get_settings
 from app.db import Database
 from app.google_health.client import GoogleHealthClient
@@ -88,6 +89,7 @@ async def run() -> None:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured in .env.")
     if settings.allowed_telegram_user_id <= 0:
         raise RuntimeError("ALLOWED_TELEGRAM_USER_ID must be set to a positive Telegram user ID.")
+    validate_configured_models(settings)
 
     encryption_key = settings.token_encryption_key.get_secret_value()
     if not encryption_key:
