@@ -314,19 +314,21 @@ class Database:
         message_history_json: str | None,
         media_paths: list[str],
         ttl_minutes: int = 30,
+        expire_previous: bool = True,
     ) -> MealDraftRecord:
         now = _utc_now()
         expires_at = now + timedelta(minutes=ttl_minutes)
         async with self._connect() as conn:
-            # Expire any previous active drafts for this user
-            await conn.execute(
-                """
-                UPDATE meal_drafts
-                SET status = 'expired', updated_at = ?
-                WHERE telegram_user_id = ? AND status = 'active'
-                """,
-                (_iso(now), telegram_user_id),
-            )
+            if expire_previous:
+                # Expire any previous active drafts for this user
+                await conn.execute(
+                    """
+                    UPDATE meal_drafts
+                    SET status = 'expired', updated_at = ?
+                    WHERE telegram_user_id = ? AND status = 'active'
+                    """,
+                    (_iso(now), telegram_user_id),
+                )
             cur = await conn.execute(
                 """
                 INSERT INTO meal_drafts (
@@ -437,20 +439,32 @@ class Database:
             await conn.execute(sql, values)
             await conn.commit()
 
-    async def expire_and_collect_stale_media(self) -> list[str]:
+    async def expire_and_collect_stale_media(
+        self,
+        *,
+        protected_draft_ids: set[int] | None = None,
+    ) -> list[str]:
         """Mark expired drafts as 'expired', scrub message history, and return media paths for deletion."""
         now = _iso(_utc_now())
+        protected = sorted(protected_draft_ids) if protected_draft_ids else []
+        protection_clause = ""
+        params: list[Any] = [now]
+        if protected:
+            placeholders = ",".join("?" for _ in protected)
+            protection_clause = f" AND id NOT IN ({placeholders})"
+            params.extend(protected)
+
         async with self._connect() as conn:
             cur = await conn.execute(
-                """
+                f"""
                 SELECT id, media_paths_json FROM meal_drafts
-                WHERE (status = 'active' AND expires_at <= ?)
+                WHERE (status = 'active' AND expires_at <= ?{protection_clause})
                    OR (
                        status IN ('saved', 'cancelled', 'expired')
                        AND (media_paths_json != '[]' OR COALESCE(message_history_json, '') != '')
                    )
                 """,
-                (now,),
+                params,
             )
             rows = await cur.fetchall()
             paths: list[str] = []

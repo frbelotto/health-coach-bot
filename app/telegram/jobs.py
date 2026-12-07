@@ -13,6 +13,7 @@ from app.google_health.client import GoogleHealthClient
 from app.i18n.service import I18nService
 from app.oauth_server import build_authorization_url
 from app.telegram.callbacks import _cleanup_media_files
+from app.telegram.retry_queue import RetryQueueService, edit_message_safe, send_message_safe
 
 logger = logging.getLogger(__name__)
 
@@ -20,10 +21,28 @@ WEEKLY_JOB_NAME = "weekly_summary"
 
 
 async def cleanup_stale_media_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Remove temporary media files from expired or finalized drafts."""
+    """Remove temporary media files from expired or finalized drafts and purge expired manual retries."""
     settings: Settings = context.bot_data["settings"]
     db: Database = context.bot_data["db"]
-    stale_paths = await db.expire_and_collect_stale_media()
+    retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
+
+    protected_draft_ids: set[int] | None = None
+    if retry_queue is not None:
+        i18n: I18nService | None = context.bot_data.get("i18n")
+        expired_tasks = retry_queue.purge_expired_manual_tasks()
+        if i18n is not None:
+            for expired in expired_tasks:
+                if expired.status_message_id is not None:
+                    await edit_message_safe(
+                        context.bot,
+                        chat_id=expired.chat_id,
+                        message_id=expired.status_message_id,
+                        text=i18n.msg("ai_retry.already_finished"),
+                        reply_markup=None,
+                    )
+        protected_draft_ids = retry_queue.protected_draft_ids() or None
+
+    stale_paths = await db.expire_and_collect_stale_media(protected_draft_ids=protected_draft_ids)
     if stale_paths:
         _cleanup_media_files(stale_paths, settings.media_cache_dir)
 
@@ -77,20 +96,35 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         language=i18n.language_code,
         tz=i18n.tz,
     )
-    try:
+    async def _run_weekly_summary(_is_retry: bool) -> None:
         summary_text = await generate_weekly_summary_text(deps)
+        await send_message_safe(
+            context.bot,
+            chat_id=settings.allowed_telegram_user_id,
+            text=i18n.msg("jobs.weekly_summary_header", summary=summary_text),
+        )
+
+    retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
+    try:
+        if retry_queue is not None:
+            await retry_queue.run_with_retry(
+                operation=_run_weekly_summary,
+                bot=context.bot,
+                job_queue=context.job_queue,
+                i18n=i18n,
+                telegram_user_id=settings.allowed_telegram_user_id,
+                chat_id=settings.allowed_telegram_user_id,
+                task_label="weekly_summary",
+                dedup_key="weekly_summary",
+            )
+        else:
+            await _run_weekly_summary(False)
     except Exception:
         logger.exception("Error in weekly summary job")
         await context.bot.send_message(
             chat_id=settings.allowed_telegram_user_id,
             text=i18n.msg("jobs.weekly_summary_error"),
         )
-        return
-
-    await context.bot.send_message(
-        chat_id=settings.allowed_telegram_user_id,
-        text=i18n.msg("jobs.weekly_summary_header", summary=summary_text),
-    )
 
 
 def schedule_weekly_summary_job(application, settings: Settings, i18n: I18nService) -> None:

@@ -38,6 +38,13 @@ from app.i18n.service import I18nService
 from app.oauth_server import build_authorization_url, exchange_code_for_tokens
 from app.telegram.callbacks import build_draft_keyboard
 from app.telegram.formatters import format_meal_preview, format_profile
+from app.telegram.retry_queue import (
+    RetryOperation,
+    RetryQueueService,
+    edit_message_safe,
+    html_to_plain_text,
+    send_message_safe,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +78,63 @@ def _restrict_path_permissions(path: Path, mode: int) -> None:
         os.chmod(path, mode)
     except OSError as exc:
         logger.warning("Could not apply permissions %o to %s: %s", mode, path, exc)
+
+
+async def _reply_text_for_flow(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    text: str,
+    *,
+    is_retry: bool,
+) -> None:
+    """Reply using bot.send_message when running as a background retry, else update.message.reply_text."""
+    if is_retry and getattr(context, "bot", None) is not None and update.effective_chat:
+        await send_message_safe(
+            context.bot,
+            chat_id=update.effective_chat.id,
+            text=text,
+            reply_to_message_id=getattr(update.message, "message_id", None),
+        )
+        return
+    assert update.message
+    await update.message.reply_text(text)
+
+
+async def _execute_ai_flow(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    operation: RetryOperation,
+    task_label: str,
+    error_msg_key: str,
+    log_msg: str,
+    dedup_key: str | None = None,
+    draft_id: int | None = None,
+) -> None:
+    """Execute an AI workflow with transparent retry queueing on transient failures."""
+    i18n: I18nService = context.bot_data["i18n"]
+    retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
+    bot = getattr(context, "bot", None)
+    try:
+        if retry_queue is not None and bot is not None and update.effective_user and update.effective_chat:
+            await retry_queue.run_with_retry(
+                operation=operation,
+                bot=bot,
+                job_queue=getattr(context, "job_queue", None),
+                i18n=i18n,
+                telegram_user_id=update.effective_user.id,
+                chat_id=update.effective_chat.id,
+                task_label=task_label,
+                original_message_id=getattr(update.message, "message_id", None),
+                dedup_key=dedup_key,
+                draft_id=draft_id,
+            )
+        else:
+            await operation(False)
+    except Exception:
+        logger.exception(log_msg)
+        assert update.message
+        await update.message.reply_text(i18n.msg(error_msg_key))
 
 
 async def build_start_welcome_html(db: Database, i18n: I18nService) -> str:
@@ -153,23 +217,35 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     gh_client: GoogleHealthClient = context.bot_data["gh_client"]
     i18n: I18nService = context.bot_data["i18n"]
     await update.message.chat.send_action(ChatAction.TYPING)
+    today = datetime.now(i18n.tz).date()
     try:
-        today = datetime.now(i18n.tz).date()
         summary = await get_daily_summary(gh_client, target_date=today, tz=i18n.tz)
-        formatted = await format_daily_summary_with_ai(
-            settings,
-            summary,
-            language=i18n.language_code,
-        )
     except GoogleHealthAuthError as exc:
         await update.message.reply_text(f"🔐 {i18n.msg(f'auth_errors.{exc.error_key}')}")
         return
     except (GoogleHealthAPIError, Exception):
-        logger.exception("Error generating /today summary")
+        logger.exception("Error fetching /today Google Health data")
         await update.message.reply_text(i18n.msg("today.error"))
         return
 
-    await update.message.reply_text(formatted)
+    async def _run_today(is_retry: bool) -> None:
+        fresh_summary = await get_daily_summary(gh_client, target_date=today, tz=i18n.tz) if is_retry else summary
+        formatted = await format_daily_summary_with_ai(
+            settings,
+            fresh_summary,
+            language=i18n.language_code,
+        )
+        await _reply_text_for_flow(update, context, formatted, is_retry=is_retry)
+
+    await _execute_ai_flow(
+        update,
+        context,
+        operation=_run_today,
+        task_label="cmd_today",
+        error_msg_key="today.error",
+        log_msg="Error formatting /today summary",
+        dedup_key="cmd_today",
+    )
 
 
 async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -178,17 +254,22 @@ async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not _is_authorized(update, settings) or not update.message or not update.effective_user:
         return
 
-    i18n: I18nService = context.bot_data["i18n"]
     await update.message.chat.send_action(ChatAction.TYPING)
     deps = _get_deps(context, update.effective_user.id)
-    try:
-        text = await generate_weekly_summary_text(deps)
-    except Exception:
-        logger.exception("Error generating weekly summary")
-        await update.message.reply_text(i18n.msg("summary.error"))
-        return
 
-    await update.message.reply_text(text)
+    async def _run_summary(is_retry: bool) -> None:
+        text = await generate_weekly_summary_text(deps)
+        await _reply_text_for_flow(update, context, text, is_retry=is_retry)
+
+    await _execute_ai_flow(
+        update,
+        context,
+        operation=_run_summary,
+        task_label="cmd_summary",
+        error_msg_key="summary.error",
+        log_msg="Error generating weekly summary",
+        dedup_key="cmd_summary",
+    )
 
 
 async def cmd_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -255,15 +336,9 @@ async def cmd_barcode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await update.message.reply_text(i18n.msg("barcode.awaiting_photo"))
 
 
-_A_TAG_RE = re.compile(r'<a\s+href="([^"]+)"[^>]*>(.*?)</a>', re.IGNORECASE | re.DOTALL)
-_ANY_TAG_RE = re.compile(r"<[^>]+>")
-
-
 def _html_to_plain_text(html_text: str) -> str:
     """Convert Telegram HTML into readable plain text while preserving link URLs."""
-    with_links = _A_TAG_RE.sub(r"\2 (\1)", html_text)
-    stripped = _ANY_TAG_RE.sub("", with_links)
-    return html.unescape(stripped)
+    return html_to_plain_text(html_text)
 
 
 async def _reply_html_safe(message: Any, html_text: str, **kwargs: Any) -> Any:
@@ -278,6 +353,7 @@ async def _reply_html_safe(message: Any, html_text: str, **kwargs: Any) -> Any:
 async def _process_barcode_photo(
     *,
     update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
     settings: Settings,
     db: Database,
     i18n: I18nService,
@@ -329,30 +405,48 @@ async def _process_barcode_photo(
 
     now_local = datetime.now(i18n.tz)
     if consumption_text.strip():
-        try:
+        product_context = format_product_context_for_llm(lookup.product, consumption_text)
+
+        async def _run_barcode_scaling(is_retry: bool) -> None:
             analysis, history_json = await analyze_new_meal(
                 settings,
                 now_local=now_local,
-                caption_or_text=format_product_context_for_llm(lookup.product, consumption_text),
+                caption_or_text=product_context,
                 image_bytes=None,
                 language=i18n.language_code,
                 iana_timezone=i18n.iana_timezone,
             )
-        except Exception:
-            logger.exception("Error scaling barcode product %s with consumption note", barcode)
-            await update.message.reply_text(i18n.msg("errors.process_text"))
-            return
-    else:
-        analysis = build_meal_analysis_from_product(lookup.product, now_local=now_local)
-        history_json = ""
+            await _send_new_draft_preview(
+                update=update,
+                context=context,
+                settings=settings,
+                db=db,
+                i18n=i18n,
+                analysis=analysis,
+                history_json=history_json,
+                media_paths=[],
+                is_retry=is_retry,
+            )
 
+        await _execute_ai_flow(
+            update,
+            context,
+            operation=_run_barcode_scaling,
+            task_label="barcode_scaling",
+            error_msg_key="errors.process_text",
+            log_msg=f"Error scaling barcode product {barcode} with consumption note",
+        )
+        return
+
+    analysis = build_meal_analysis_from_product(lookup.product, now_local=now_local)
     await _send_new_draft_preview(
         update=update,
+        context=context,
         settings=settings,
         db=db,
         i18n=i18n,
         analysis=analysis,
-        history_json=history_json,
+        history_json="",
         media_paths=[],
     )
 
@@ -360,12 +454,14 @@ async def _process_barcode_photo(
 async def _send_new_draft_preview(
     *,
     update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
     settings: Settings,
     db: Database,
     i18n: I18nService,
     analysis: MealAnalysisResult,
     history_json: str,
     media_paths: list[str],
+    is_retry: bool = False,
 ) -> None:
     assert update.message and update.effective_user and update.effective_chat
     granularity = analysis.recommended_granularity
@@ -377,11 +473,24 @@ async def _send_new_draft_preview(
         message_history_json=history_json,
         media_paths=media_paths,
         ttl_minutes=settings.draft_ttl_minutes,
+        expire_previous=not is_retry,
     )
     preview_text = format_meal_preview(analysis, granularity_mode=granularity, tz=i18n.tz, i18n=i18n)
     keyboard = build_draft_keyboard(draft.id, granularity, len(analysis.items) > 1, i18n)
-    sent = await update.message.reply_html(preview_text, reply_markup=keyboard)
-    await db.update_meal_draft(draft.id, preview_message_id=sent.message_id)
+    bot = getattr(context, "bot", None)
+    if is_retry and bot is not None:
+        sent = await send_message_safe(
+            bot,
+            chat_id=update.effective_chat.id,
+            text=preview_text,
+            parse_mode="HTML",
+            reply_to_message_id=getattr(update.message, "message_id", None),
+            reply_markup=keyboard,
+        )
+    else:
+        sent = await update.message.reply_html(preview_text, reply_markup=keyboard)
+    if sent and getattr(sent, "message_id", None) is not None:
+        await db.update_meal_draft(draft.id, preview_message_id=sent.message_id)
 
 
 async def _refine_existing_draft(
@@ -394,21 +503,24 @@ async def _refine_existing_draft(
     draft_id: int,
     refinement_text: str | None = None,
     audio_bytes: bytes | None = None,
-) -> None:
+    audio_media_type: str = "audio/ogg",
+    now_local: datetime | None = None,
+    is_retry: bool = False,
+) -> str | None:
     assert update.message and update.effective_chat and update.effective_user
     draft = await db.get_meal_draft(draft_id)
-    if not draft:
-        return
+    if not draft or draft.status != "active":
+        return "draft_inactive"
 
     current = MealAnalysisResult.model_validate_json(draft.draft_json)
-    now_local = datetime.now(i18n.tz)
     updated, updated_history_json = await refine_meal(
         settings,
-        now_local=now_local,
+        now_local=now_local or datetime.now(i18n.tz),
         previous_history_json=draft.message_history_json,
         current_draft=current,
         refinement_text=refinement_text,
         audio_bytes=audio_bytes,
+        audio_media_type=audio_media_type,
         language=i18n.language_code,
         iana_timezone=i18n.iana_timezone,
     )
@@ -426,23 +538,35 @@ async def _refine_existing_draft(
         i18n=i18n,
     )
     keyboard = build_draft_keyboard(draft.id, draft.granularity_mode, len(updated.items) > 1, i18n)
+    bot = getattr(context, "bot", None)
 
-    if draft.preview_message_id:
-        try:
-            await context.bot.edit_message_text(
-                chat_id=draft.chat_id,
-                message_id=draft.preview_message_id,
-                text=preview_text,
-                parse_mode="HTML",
-                reply_markup=keyboard,
-            )
-            await update.message.reply_text(i18n.msg("meal.preview_updated"))
-            return
-        except Exception:
-            pass
+    if draft.preview_message_id and bot is not None:
+        edited = await edit_message_safe(
+            bot,
+            chat_id=draft.chat_id,
+            message_id=draft.preview_message_id,
+            text=preview_text,
+            parse_mode="HTML",
+            reply_markup=keyboard,
+        )
+        if edited:
+            await _reply_text_for_flow(update, context, i18n.msg("meal.preview_updated"), is_retry=is_retry)
+            return None
 
-    sent = await update.message.reply_html(preview_text, reply_markup=keyboard)
-    await db.update_meal_draft(draft.id, preview_message_id=sent.message_id)
+    if is_retry and bot is not None:
+        sent = await send_message_safe(
+            bot,
+            chat_id=update.effective_chat.id,
+            text=preview_text,
+            parse_mode="HTML",
+            reply_to_message_id=getattr(update.message, "message_id", None),
+            reply_markup=keyboard,
+        )
+    else:
+        sent = await update.message.reply_html(preview_text, reply_markup=keyboard)
+    if sent and getattr(sent, "message_id", None) is not None:
+        await db.update_meal_draft(draft.id, preview_message_id=sent.message_id)
+    return None
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -465,6 +589,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         combined_consumption = " ".join(part for part in (pending_text, caption_text) if part).strip()
         await _process_barcode_photo(
             update=update,
+            context=context,
             settings=settings,
             db=db,
             i18n=i18n,
@@ -474,36 +599,42 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     optimized = optimize_image_bytes(raw_bytes)
+    now_local = datetime.now(i18n.tz)
+    caption = update.message.caption
 
-    settings.media_cache_dir.mkdir(parents=True, exist_ok=True)
-    _restrict_path_permissions(settings.media_cache_dir, 0o700)
-    temp_path = settings.media_cache_dir / f"{uuid.uuid4().hex}.jpg"
-    temp_path.write_bytes(optimized)
-    _restrict_path_permissions(temp_path, 0o600)
-
-    try:
+    async def _run_photo(is_retry: bool) -> None:
         analysis, history_json = await analyze_new_meal(
             settings,
-            now_local=datetime.now(i18n.tz),
-            caption_or_text=update.message.caption,
+            now_local=now_local,
+            caption_or_text=caption,
             image_bytes=optimized,
             language=i18n.language_code,
             iana_timezone=i18n.iana_timezone,
         )
-    except Exception:
-        temp_path.unlink(missing_ok=True)
-        logger.exception("Error analyzing meal photo")
-        await update.message.reply_text(i18n.msg("errors.analyze_photo"))
-        return
+        settings.media_cache_dir.mkdir(parents=True, exist_ok=True)
+        _restrict_path_permissions(settings.media_cache_dir, 0o700)
+        temp_path = settings.media_cache_dir / f"{uuid.uuid4().hex}.jpg"
+        temp_path.write_bytes(optimized)
+        _restrict_path_permissions(temp_path, 0o600)
+        await _send_new_draft_preview(
+            update=update,
+            context=context,
+            settings=settings,
+            db=db,
+            i18n=i18n,
+            analysis=analysis,
+            history_json=history_json,
+            media_paths=[str(temp_path)],
+            is_retry=is_retry,
+        )
 
-    await _send_new_draft_preview(
-        update=update,
-        settings=settings,
-        db=db,
-        i18n=i18n,
-        analysis=analysis,
-        history_json=history_json,
-        media_paths=[str(temp_path)],
+    await _execute_ai_flow(
+        update,
+        context,
+        operation=_run_photo,
+        task_label="photo_meal",
+        error_msg_key="errors.analyze_photo",
+        log_msg="Error analyzing meal photo",
     )
 
 
@@ -532,6 +663,7 @@ async def handle_image_document(update: Update, context: ContextTypes.DEFAULT_TY
     combined_consumption = " ".join(part for part in (pending_text, caption_text) if part).strip()
     await _process_barcode_photo(
         update=update,
+        context=context,
         settings=settings,
         db=db,
         i18n=i18n,
@@ -557,11 +689,14 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
     tg_file = await voice.get_file()
     audio_bytes = bytes(await tg_file.download_as_bytearray())
     media_type = voice.mime_type or "audio/ogg"
+    now_local = datetime.now(i18n.tz)
 
     active_draft = await db.get_active_meal_draft(update.effective_user.id)
     if active_draft:
-        try:
-            await _refine_existing_draft(
+        await _execute_ai_flow(
+            update,
+            context,
+            operation=lambda is_retry: _refine_existing_draft(
                 update=update,
                 context=context,
                 settings=settings,
@@ -569,18 +704,29 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
                 i18n=i18n,
                 draft_id=active_draft.id,
                 audio_bytes=audio_bytes,
-            )
-        except Exception:
-            logger.exception("Error refining draft via audio")
-            await update.message.reply_text(i18n.msg("errors.refine_draft"))
+                audio_media_type=media_type,
+                now_local=now_local,
+                is_retry=is_retry,
+            ),
+            task_label="refine_audio",
+            error_msg_key="errors.refine_draft",
+            log_msg="Error refining draft via audio",
+            draft_id=active_draft.id,
+        )
         return
 
-    try:
-        route = await classify_intent(settings, audio_bytes=audio_bytes, audio_media_type=media_type)
-        if route.intent == IntentKind.LOG_ENTRY:
+    resolved_intent: IntentKind | None = None
+
+    async def _run_audio(is_retry: bool) -> None:
+        nonlocal resolved_intent
+        if resolved_intent is None:
+            resolved_intent = (
+                await classify_intent(settings, audio_bytes=audio_bytes, audio_media_type=media_type)
+            ).intent
+        if resolved_intent == IntentKind.LOG_ENTRY:
             analysis, history_json = await analyze_new_meal(
                 settings,
-                now_local=datetime.now(i18n.tz),
+                now_local=now_local,
                 audio_bytes=audio_bytes,
                 audio_media_type=media_type,
                 language=i18n.language_code,
@@ -588,21 +734,29 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
             )
             await _send_new_draft_preview(
                 update=update,
+                context=context,
                 settings=settings,
                 db=db,
                 i18n=i18n,
                 analysis=analysis,
                 history_json=history_json,
                 media_paths=[],
+                is_retry=is_retry,
             )
             return
 
         deps = _get_deps(context, update.effective_user.id)
         reply = await run_coach_chat(deps, audio_bytes=audio_bytes, audio_media_type=media_type)
-        await update.message.reply_text(reply)
-    except Exception:
-        logger.exception("Error processing voice/audio message")
-        await update.message.reply_text(i18n.msg("errors.process_audio"))
+        await _reply_text_for_flow(update, context, reply, is_retry=is_retry)
+
+    await _execute_ai_flow(
+        update,
+        context,
+        operation=_run_audio,
+        task_label="audio_message",
+        error_msg_key="errors.process_audio",
+        log_msg="Error processing voice/audio message",
+    )
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -623,11 +777,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     db: Database = context.bot_data["db"]
     i18n: I18nService = context.bot_data["i18n"]
     await update.message.chat.send_action(ChatAction.TYPING)
+    now_local = datetime.now(i18n.tz)
 
     active_draft = await db.get_active_meal_draft(update.effective_user.id)
     if active_draft:
-        try:
-            await _refine_existing_draft(
+        await _execute_ai_flow(
+            update,
+            context,
+            operation=lambda is_retry: _refine_existing_draft(
                 update=update,
                 context=context,
                 settings=settings,
@@ -635,36 +792,52 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 i18n=i18n,
                 draft_id=active_draft.id,
                 refinement_text=text,
-            )
-        except Exception:
-            logger.exception("Error refining draft via text")
-            await update.message.reply_text(i18n.msg("errors.refine_draft"))
+                now_local=now_local,
+                is_retry=is_retry,
+            ),
+            task_label="refine_text",
+            error_msg_key="errors.refine_draft",
+            log_msg="Error refining draft via text",
+            draft_id=active_draft.id,
+        )
         return
 
-    try:
-        route = await classify_intent(settings, text=text)
-        if route.intent == IntentKind.LOG_ENTRY:
+    resolved_intent: IntentKind | None = None
+
+    async def _run_text(is_retry: bool) -> None:
+        nonlocal resolved_intent
+        if resolved_intent is None:
+            resolved_intent = (await classify_intent(settings, text=text)).intent
+        if resolved_intent == IntentKind.LOG_ENTRY:
             analysis, history_json = await analyze_new_meal(
                 settings,
-                now_local=datetime.now(i18n.tz),
+                now_local=now_local,
                 caption_or_text=text,
                 language=i18n.language_code,
                 iana_timezone=i18n.iana_timezone,
             )
             await _send_new_draft_preview(
                 update=update,
+                context=context,
                 settings=settings,
                 db=db,
                 i18n=i18n,
                 analysis=analysis,
                 history_json=history_json,
                 media_paths=[],
+                is_retry=is_retry,
             )
             return
 
         deps = _get_deps(context, update.effective_user.id)
         reply = await run_coach_chat(deps, text=text)
-        await update.message.reply_text(reply)
-    except Exception:
-        logger.exception("Error processing text message")
-        await update.message.reply_text(i18n.msg("errors.process_text"))
+        await _reply_text_for_flow(update, context, reply, is_retry=is_retry)
+
+    await _execute_ai_flow(
+        update,
+        context,
+        operation=_run_text,
+        task_label="text_message",
+        error_msg_key="errors.process_text",
+        log_msg="Error processing text message",
+    )

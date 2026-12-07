@@ -52,7 +52,7 @@ Because Mini Health Coach is provider-agnostic, you can pair any supported provi
 > **Multimodal Importance & Safe Failure Behavior:**
 > - **Multimodal workflows:** Meal photo logging and native `.ogg` voice notes are core workflows. If you choose a text-only model (for example, certain Groq or local Ollama models) for a tier that receives photos or voice notes, the provider API will reject the binary media input.
 > - **Startup fail-fast:** At boot, `validate_configured_models()` verifies that every configured `<provider>:<model>` identifier has an installed SDK extra and valid provider credentials/URLs, exiting immediately with a clear diagnostic before polling Telegram.
-> - **Runtime safety:** If a configured model fails at runtime due to an unsupported modality, tool-calling limitation, or API error, Telegram handlers catch the exception, delete any temporary cached photo file, avoid writing corrupt drafts or history, and reply with a localized user-friendly error message without crashing the bot.
+> - **Runtime safety & automatic retry queue:** Permanent errors (such as unsupported modalities or invalid credentials) clean up temporary cached photos, avoid corrupt drafts, and reply with a localized error message. Transient provider outages (`503 UNAVAILABLE`, `429` rate limits, `5xx`, or timeouts) alert the user once with **Try again now** / **Cancel retry** buttons and automatically retry in the background (`2m → 5m → 15m → 30m → 60m`), replying to the original message as soon as the AI recovers; quota exhaustion pauses auto-retries and keeps a manual retry button available for 24h.
 
 ## Quick Start
 

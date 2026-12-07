@@ -4,6 +4,7 @@ import html
 import logging
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
@@ -18,6 +19,9 @@ from app.google_health.models import (
 )
 from app.i18n.service import I18nService
 from app.telegram.formatters import format_meal_preview
+
+if TYPE_CHECKING:
+    from app.telegram.retry_queue import RetryQueueService
 
 logger = logging.getLogger(__name__)
 
@@ -287,3 +291,28 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             return
 
         await query.edit_message_text(i18n.msg("callbacks.undo_success"))
+        return
+
+    if action == "cancel_retry":
+        retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
+        cancelled = await retry_queue.cancel_task(target, user.id) if retry_queue else False
+        if cancelled:
+            await query.edit_message_text(i18n.msg("ai_retry.cancelled"))
+        else:
+            await query.edit_message_text(i18n.msg("ai_retry.already_finished"))
+        return
+
+    if action == "retry_now":
+        retry_queue = context.bot_data.get("retry_queue")
+        if not retry_queue or not retry_queue.can_trigger_manual(target, user.id):
+            await query.edit_message_text(i18n.msg("ai_retry.already_finished"))
+            return
+        await query.edit_message_text(i18n.msg("ai_retry.retrying_now"), reply_markup=None)
+        await retry_queue.execute_task(
+            target,
+            bot=context.bot,
+            job_queue=context.job_queue,
+            i18n=i18n,
+            manual_trigger=True,
+        )
+        return

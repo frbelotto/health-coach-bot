@@ -39,6 +39,7 @@ from app.telegram.onboarding import (
     handle_onboarding_message,
     run_startup_locale_regeneration,
 )
+from app.telegram.retry_queue import RetryQueueService
 
 logging.basicConfig(
     level=logging.INFO,
@@ -63,6 +64,7 @@ def build_telegram_application(
     app.bot_data["db"] = db
     app.bot_data["gh_client"] = gh_client
     app.bot_data["i18n"] = i18n
+    app.bot_data["retry_queue"] = RetryQueueService()
 
     # Group -1: blocking initial onboarding and post-rebuild locale regeneration gate
     app.add_handler(MessageHandler(filters.ALL, handle_onboarding_message), group=-1)
