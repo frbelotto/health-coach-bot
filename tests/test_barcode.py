@@ -12,6 +12,7 @@ import httpx2
 import pytest
 import zxingcpp
 from PIL import Image, ImageOps
+from telegram.error import BadRequest
 
 from app.ai.models import MealAnalysisResult
 from app.ai.prompts import build_analyzer_system_prompt
@@ -30,7 +31,7 @@ from app.barcode import (
 from app.config import Settings
 from app.db import Database
 from app.google_health.models import MealType
-from app.i18n.service import I18nService
+from app.i18n.service import I18nService, _is_valid_telegram_html, _validate_catalog
 from app.telegram.handlers import cmd_barcode, handle_image_document, handle_photo
 
 
@@ -577,3 +578,90 @@ def test_analyzer_prompt_includes_nutrition_label_and_reference_rules() -> None:
     assert "Nutrition facts labels" in prompt
     assert "Authoritative reference data" in prompt
     assert "100g/100ml" in prompt
+
+
+# ---------------------------------------------------------------------------
+# 6. Telegram HTML validation in i18n & safe fallback reply
+# ---------------------------------------------------------------------------
+
+
+def test_telegram_html_validation_and_catalog_fallback(tmp_path: Path) -> None:
+    """Validate all base HTML templates and verify malformed LLM HTML falls back to English."""
+    i18n = I18nService(tmp_path / "i18n", tmp_path / "locales")
+    for key, base_text in i18n._base_messages.items():  # noqa: SLF001
+        if key == "auth.code_usage":
+            continue  # Plain-text placeholder <oauth_code>
+        assert _is_valid_telegram_html(base_text), f"Base template {key} has invalid Telegram HTML"
+
+    assert _is_valid_telegram_html('<a href="{product_url}"') is False
+    assert _is_valid_telegram_html("<i>unclosed") is False
+    assert _is_valid_telegram_html("<b><i>mismatched</b></i>") is False
+    assert _is_valid_telegram_html("x < y <b>ok</b>") is False
+
+    base_catalog = {
+        "barcode.not_found": i18n._base_messages["barcode.not_found"],  # noqa: SLF001
+        "auth.code_usage": i18n._base_messages["auth.code_usage"],  # noqa: SLF001
+    }
+    corrupted_translated = {
+        "barcode.not_found": (
+            '🔎 Código <code>{barcode}</code> não encontrado.\n'
+            '<a href="{product_url}"Página</a> • <a href="{contribute_url}">Contribuir</a>'
+        ),
+        "auth.code_usage": "Uso: /authcode <codigo_oauth>",
+    }
+    validated = _validate_catalog(corrupted_translated, base_catalog, "messages")
+    assert validated["barcode.not_found"] == base_catalog["barcode.not_found"]
+    assert validated["auth.code_usage"] == "Uso: /authcode <codigo_oauth>"
+
+
+@pytest.mark.asyncio
+async def test_barcode_reply_html_safe_falls_back_to_plain_text_on_bad_request(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Fall back to plain text preserving URLs when Telegram rejects malformed HTML."""
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path)
+    await db.init()
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    i18n.load()
+
+    monkeypatch.setattr(
+        "app.telegram.handlers.fetch_openfoodfacts_product",
+        AsyncMock(
+            return_value=BarcodeLookupResult(
+                status=BarcodeLookupStatus.NOT_FOUND,
+                barcode="7891000100103",
+                product_url="https://world.openfoodfacts.org/product/7891000100103",
+            )
+        ),
+    )
+
+    png_file = SimpleNamespace(
+        download_as_bytearray=AsyncMock(return_value=bytearray(_make_ean13_png_bytes()))
+    )
+    reply_html = AsyncMock(
+        side_effect=BadRequest("Can't parse entities: unexpected end of name token")
+    )
+    reply_text = AsyncMock()
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=555),
+        effective_chat=SimpleNamespace(id=555),
+        message=SimpleNamespace(
+            photo=[SimpleNamespace(get_file=AsyncMock(return_value=png_file))],
+            caption="/barcode",
+            chat=SimpleNamespace(send_action=AsyncMock()),
+            reply_html=reply_html,
+            reply_text=reply_text,
+        ),
+    )
+    ctx = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
+
+    await handle_photo(update, ctx)
+
+    reply_html.assert_awaited_once()
+    reply_text.assert_awaited_once()
+    plain_msg = reply_text.call_args.args[0]
+    assert "7891000100103" in plain_msg
+    assert "https://world.openfoodfacts.org/product/7891000100103" in plain_msg
+    assert "https://world.openfoodfacts.org/contribute" in plain_msg

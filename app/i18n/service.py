@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -89,22 +90,68 @@ def _extract_format_fields(text: str) -> set[str] | None:
         return None
 
 
+_TELEGRAM_HTML_TAGS = frozenset(
+    {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "blockquote"}
+)
+_TAG_TOKEN_RE = re.compile(r"<(/?)([a-z]+)(\s+[^<>]*)?>")
+_A_HREF_ATTR_RE = re.compile(r'^\s+href="[^"<>]+"$')
+
+
+def _contains_telegram_html(text: str) -> bool:
+    """Return True when the template contains at least one Telegram HTML tag."""
+    return any(match.group(2) in _TELEGRAM_HTML_TAGS for match in _TAG_TOKEN_RE.finditer(text))
+
+
+def _is_valid_telegram_html(text: str) -> bool:
+    """Validate that all `<...>` tokens form balanced, supported Telegram HTML tags."""
+    stack: list[str] = []
+    pos = 0
+    while True:
+        idx = text.find("<", pos)
+        if idx == -1:
+            break
+        match = _TAG_TOKEN_RE.match(text, idx)
+        if not match:
+            return False
+        closing, tag, attrs = match.groups()
+        if tag not in _TELEGRAM_HTML_TAGS:
+            return False
+        if closing == "/":
+            if attrs or not stack or stack[-1] != tag:
+                return False
+            stack.pop()
+        else:
+            if tag == "a":
+                if not attrs or not _A_HREF_ATTR_RE.match(attrs):
+                    return False
+            elif attrs:
+                return False
+            stack.append(tag)
+        pos = match.end()
+    return len(stack) == 0
+
+
 def _validate_catalog(
     translated: dict[str, str],
     template: dict[str, str],
     catalog_name: str,
 ) -> dict[str, str]:
-    """Validate non-empty strings and exact `.format(...)` placeholders with per-key EN fallback."""
+    """Validate non-empty strings, `.format(...)` placeholders, and Telegram HTML with EN fallback."""
     validated: dict[str, str] = {}
     for key, base_text in template.items():
         candidate = translated.get(key)
         expected_fields = _extract_format_fields(base_text)
         candidate_fields = _extract_format_fields(candidate) if isinstance(candidate, str) else None
+        html_ok = (
+            isinstance(candidate, str)
+            and ((not _contains_telegram_html(base_text)) or _is_valid_telegram_html(candidate))
+        )
         if (
             isinstance(candidate, str)
             and candidate.strip()
             and candidate_fields is not None
             and candidate_fields == expected_fields
+            and html_ok
         ):
             validated[key] = candidate
         else:
