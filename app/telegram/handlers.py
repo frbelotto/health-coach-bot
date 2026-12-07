@@ -7,9 +7,11 @@ import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from telegram import Update
 from telegram.constants import ChatAction
+from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from app.ai.analyzer import analyze_new_meal, optimize_image_bytes, refine_meal
@@ -253,6 +255,26 @@ async def cmd_barcode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await update.message.reply_text(i18n.msg("barcode.awaiting_photo"))
 
 
+_A_TAG_RE = re.compile(r'<a\s+href="([^"]+)"[^>]*>(.*?)</a>', re.IGNORECASE | re.DOTALL)
+_ANY_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _html_to_plain_text(html_text: str) -> str:
+    """Convert Telegram HTML into readable plain text while preserving link URLs."""
+    with_links = _A_TAG_RE.sub(r"\2 (\1)", html_text)
+    stripped = _ANY_TAG_RE.sub("", with_links)
+    return html.unescape(stripped)
+
+
+async def _reply_html_safe(message: Any, html_text: str, **kwargs: Any) -> Any:
+    """Send an HTML reply, falling back to plain text if Telegram rejects malformed HTML entities."""
+    try:
+        return await message.reply_html(html_text, **kwargs)
+    except BadRequest as exc:
+        logger.warning("Telegram rejected HTML reply (%s); falling back to plain text.", exc)
+        return await message.reply_text(_html_to_plain_text(html_text), **kwargs)
+
+
 async def _process_barcode_photo(
     *,
     update: Update,
@@ -275,7 +297,8 @@ async def _process_barcode_photo(
         language=i18n.language_code,
     )
     if lookup.status == BarcodeLookupStatus.NOT_FOUND:
-        await update.message.reply_html(
+        await _reply_html_safe(
+            update.message,
             i18n.msg(
                 "barcode.not_found",
                 barcode=html.escape(barcode),
@@ -287,7 +310,8 @@ async def _process_barcode_photo(
         return
 
     if lookup.status == BarcodeLookupStatus.INCOMPLETE_NUTRITION:
-        await update.message.reply_html(
+        await _reply_html_safe(
+            update.message,
             i18n.msg(
                 "barcode.incomplete_nutrition",
                 barcode=html.escape(barcode),
