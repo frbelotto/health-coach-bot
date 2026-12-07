@@ -1,13 +1,42 @@
 from __future__ import annotations
 
+import logging
 import os
 from enum import StrEnum
 
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.models import Model, infer_model
 from pydantic_ai.models.fallback import FallbackModel
 
 from app.config import Settings
+
+logger = logging.getLogger(__name__)
+
+_UNSUPPORTED_MEDIA_MARKERS = ("audio", "binary content", "not supported", "unsupported")
+
+
+def _should_fallback_on_exception(exc: Exception) -> bool:
+    """Return True when FallbackModel should advance to the next model and log a warning."""
+    should_fallback = isinstance(exc, (ModelAPIError, NotImplementedError)) or (
+        isinstance(exc, (UserError, RuntimeError))
+        and any(marker in str(exc).lower() for marker in _UNSUPPORTED_MEDIA_MARKERS)
+    )
+    if not should_fallback:
+        return False
+
+    model_name = getattr(exc, "model_name", None)
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(model_name, str) and model_name.strip():
+        detail = (
+            str(status_code)
+            if isinstance(status_code, int) and status_code > 0
+            else exc.__class__.__name__
+        )
+        label = f"{model_name.strip()}={detail}"
+    else:
+        label = f"{exc.__class__.__name__}: {str(exc)[:120]}"
+    logger.warning("Model fallback triggered (%s); trying next model...", label)
+    return True
 
 
 class ModelRole(StrEnum):
@@ -48,7 +77,7 @@ def build_model(settings: Settings, *, role: ModelRole = ModelRole.DEFAULT) -> M
             fallbacks.append(fallback)
     if not fallbacks:
         return primary
-    return FallbackModel(primary, *fallbacks)
+    return FallbackModel(primary, *fallbacks, fallback_on=_should_fallback_on_exception)
 
 
 def validate_configured_models(settings: Settings) -> None:

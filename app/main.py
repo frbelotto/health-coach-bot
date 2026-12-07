@@ -47,10 +47,11 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-# Prevent Telegram Bot API URLs containing TELEGRAM_BOT_TOKEN from appearing in logs
+# Prevent Telegram Bot API URLs containing TELEGRAM_BOT_TOKEN and noisy periodic jobs from appearing in logs
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logging.getLogger("httpx2").setLevel(logging.WARNING)
+logging.getLogger("apscheduler").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
@@ -108,6 +109,13 @@ async def run() -> None:
     if settings.allowed_telegram_user_id <= 0:
         raise RuntimeError("ALLOWED_TELEGRAM_USER_ID must be set to a positive Telegram user ID.")
     validate_configured_models(settings)
+    logger.info(
+        "Configured AI tiers — DEFAULT=%s | FAST=%s | COACH=%s | FALLBACKS=%s",
+        settings.llm_model,
+        settings.llm_fast_model or settings.llm_model,
+        settings.llm_coach_model or settings.llm_model,
+        settings.fallback_model_list,
+    )
 
     encryption_key = settings.token_encryption_key.get_secret_value()
     if not encryption_key:

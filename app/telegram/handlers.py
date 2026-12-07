@@ -4,6 +4,7 @@ import html
 import logging
 import os
 import re
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -123,9 +124,12 @@ async def _execute_ai_flow(
     i18n: I18nService = context.bot_data["i18n"]
     retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
     bot = getattr(context, "bot", None)
+    user_id = update.effective_user.id if update.effective_user else None
+    started = time.monotonic()
+    logger.info("[%s] Processing request (user=%s)", task_label, user_id)
     try:
         if retry_queue is not None and bot is not None and update.effective_user and update.effective_chat:
-            await retry_queue.run_with_retry(
+            succeeded = await retry_queue.run_with_retry(
                 operation=operation,
                 bot=bot,
                 job_queue=getattr(context, "job_queue", None),
@@ -137,8 +141,21 @@ async def _execute_ai_flow(
                 dedup_key=dedup_key,
                 draft_id=draft_id,
             )
+            if succeeded:
+                logger.info(
+                    "[%s] Completed in %.1fs (user=%s)",
+                    task_label,
+                    time.monotonic() - started,
+                    user_id,
+                )
         else:
             await operation(False)
+            logger.info(
+                "[%s] Completed in %.1fs (user=%s)",
+                task_label,
+                time.monotonic() - started,
+                user_id,
+            )
     except Exception:
         logger.exception(log_msg)
         assert update.message
@@ -731,6 +748,11 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
             resolved_intent = (
                 await classify_intent(settings, audio_bytes=audio_bytes, audio_media_type=media_type)
             ).intent
+            logger.info(
+                "[audio_message] Routed intent=%s (user=%s)",
+                resolved_intent,
+                update.effective_user.id,
+            )
         if resolved_intent == IntentKind.LOG_ENTRY:
             analysis, history_json = await analyze_new_meal(
                 settings,
@@ -816,6 +838,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         nonlocal resolved_intent
         if resolved_intent is None:
             resolved_intent = (await classify_intent(settings, text=text)).intent
+            logger.info(
+                "[text_message] Routed intent=%s (user=%s)",
+                resolved_intent,
+                update.effective_user.id,
+            )
         if resolved_intent == IntentKind.LOG_ENTRY:
             analysis, history_json = await analyze_new_meal(
                 settings,

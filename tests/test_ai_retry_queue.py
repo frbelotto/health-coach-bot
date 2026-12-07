@@ -23,9 +23,13 @@ from pydantic_ai.exceptions import (
     ModelServerError,
     ModelTimeoutError,
     ModelUnavailableError,
+    UserError,
 )
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.function import FunctionModel
 
 from app.ai.errors import AIErrorAction, AIErrorKind, classify_ai_error, format_delay_label
+from app.ai.factory import _should_fallback_on_exception
 from app.ai.models import IntentKind, IntentRoute, MealAnalysisResult, MealItem, MealType
 from app.barcode import BarcodeLookupResult, BarcodeLookupStatus, BarcodeProduct
 from app.config import Settings
@@ -428,3 +432,35 @@ def test_i18n_ai_retry_templates_valid_html() -> None:
         assert isinstance(val, str) and val.strip()
         if _contains_telegram_html(val):
             assert _is_valid_telegram_html(val), f"Invalid Telegram HTML in {key}"
+
+
+@pytest.mark.asyncio
+async def test_fallback_model_continues_on_unsupported_media_and_preserves_503() -> None:
+    """FallbackModel must continue past NotImplementedError/UserError audio rejections and preserve 503."""
+    assert _should_fallback_on_exception(ModelUnavailableError("m", "503")) is True
+    assert _should_fallback_on_exception(NotImplementedError("Only images are supported")) is True
+    assert _should_fallback_on_exception(UserError("Unsupported audio format: audio/ogg")) is True
+    assert _should_fallback_on_exception(RuntimeError("Unsupported binary content media type")) is True
+    assert _should_fallback_on_exception(RuntimeError("database locked")) is False
+    assert _should_fallback_on_exception(ValueError("bad value")) is False
+
+    def fail_503(_messages: Any, _info: Any) -> Any:
+        raise ModelUnavailableError("google:gemini-3.8-flash", "503 unavailable")
+
+    def fail_audio(_messages: Any, _info: Any) -> Any:
+        raise NotImplementedError("Only images are supported for BinaryContent in Groq user prompts")
+
+    fb = FallbackModel(
+        FunctionModel(fail_503),
+        FunctionModel(fail_audio),
+        fallback_on=_should_fallback_on_exception,
+    )
+    from pydantic_ai import Agent
+
+    agent = Agent(model=fb)
+    with pytest.raises(FallbackExceptionGroup) as exc_info:
+        await agent.run("audio test")
+
+    classification = classify_ai_error(exc_info.value)
+    assert classification.action == AIErrorAction.AUTO_RETRY
+    assert classification.kind == AIErrorKind.HIGH_DEMAND

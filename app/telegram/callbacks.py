@@ -124,6 +124,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     await answer_callback_safe(query)
     action, _, target = query.data.partition(":")
+    logger.info("Callback action=%s target=%s (user=%s)", action, target, user.id)
 
     if action == "toggle":
         try:

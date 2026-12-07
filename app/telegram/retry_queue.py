@@ -5,6 +5,7 @@ import html
 import logging
 import random
 import re
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -241,6 +242,7 @@ class RetryQueueService:
         task.updated_at = datetime.now(UTC)
         self._release(task)
         self._tasks.pop(task_id, None)
+        logger.info("[retry:%s] Cancelled %s (user=%s)", task.task_id, task.task_label, telegram_user_id)
         return True
 
     def cancel_all_for_user(self, telegram_user_id: int) -> int:
@@ -455,11 +457,28 @@ class RetryQueueService:
             self._tasks[task.task_id] = task
             await self._notify_status(task, bot=bot, i18n=i18n, text=alert_text, with_keyboard=True)
             if initial_status == RetryTaskStatus.PENDING:
+                delay = self._compute_delay(self.retry_delays[0])
                 self._schedule_task(
                     task,
                     job_queue=job_queue,
-                    delay_seconds=self._compute_delay(self.retry_delays[0]),
+                    delay_seconds=delay,
                     i18n=i18n,
+                )
+                logger.info(
+                    "[retry:%s] Queued %s (user=%s) — attempt 1/%s scheduled in %ds",
+                    task.task_id,
+                    task.task_label,
+                    telegram_user_id,
+                    len(self.retry_delays),
+                    round(delay),
+                )
+            else:
+                logger.info(
+                    "[retry:%s] Paused %s in awaiting_manual (user=%s, reason=%s)",
+                    task.task_id,
+                    task.task_label,
+                    telegram_user_id,
+                    classification.kind,
                 )
             return False
 
@@ -495,6 +514,17 @@ class RetryQueueService:
 
             task.status = RetryTaskStatus.PROCESSING
             task.updated_at = datetime.now(UTC)
+            mode = "manual" if manual_trigger else "auto"
+            logger.info(
+                "[retry:%s] Starting %s retry %s/%s for %s (user=%s)",
+                task.task_id,
+                mode,
+                task.attempt_count + 1,
+                len(self.retry_delays),
+                task.task_label,
+                task.telegram_user_id,
+            )
+            started = time.monotonic()
 
             try:
                 outcome = await task.operation(True)
@@ -513,6 +543,23 @@ class RetryQueueService:
                 self._tasks.pop(task.task_id, None)
                 task.status = RetryTaskStatus.COMPLETED
                 self._release(task)
+                elapsed = time.monotonic() - started
+                if outcome == "draft_inactive":
+                    logger.info(
+                        "[retry:%s] Closed %s (draft_inactive) in %.1fs (user=%s)",
+                        task.task_id,
+                        task.task_label,
+                        elapsed,
+                        task.telegram_user_id,
+                    )
+                else:
+                    logger.info(
+                        "[retry:%s] Recovered %s in %.1fs (user=%s)",
+                        task.task_id,
+                        task.task_label,
+                        elapsed,
+                        task.telegram_user_id,
+                    )
                 key = (
                     "ai_retry.draft_no_longer_active"
                     if outcome == "draft_inactive"
