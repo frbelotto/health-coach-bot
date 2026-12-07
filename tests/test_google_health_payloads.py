@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from datetime import date, datetime
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx2
@@ -241,8 +242,9 @@ async def test_client_pagination_for_daily_rollup_and_reconcile(tmp_path: Path) 
                 json={"rollupDataPoints": [{"totalCalories": {"kcalSum": 2250}}]},
             )
         if request.url.path.endswith("/exercise/dataPoints:reconcile"):
-            reconcile_params.append(dict(request.url.params))
-            if "pageToken" not in request.url.params:
+            params = {k: v[0] for k, v in parse_qs(urlsplit(str(request.url)).query).items()}
+            reconcile_params.append(params)
+            if "pageToken" not in params:
                 return httpx2.Response(
                     200,
                     json={"dataPoints": [{"exercise": {"id": 1}}], "nextPageToken": "e2"},

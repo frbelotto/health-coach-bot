@@ -277,7 +277,12 @@ def test_format_meal_preview_escapes_coach_tip_and_omits_when_empty(tmp_path: Pa
         items=base_items,
         coach_tip="Add fiber & greens <script>alert(1)</script>",
     )
-    rendered_with_tip = format_meal_preview(with_tip, "separated", i18n=i18n)
+    rendered_with_tip = format_meal_preview(
+        with_tip,
+        granularity_mode="separated",
+        tz=ZoneInfo("America/Sao_Paulo"),
+        i18n=i18n,
+    )
     assert "Coach tip:" in rendered_with_tip
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered_with_tip
     assert "<script>" not in rendered_with_tip
@@ -290,7 +295,12 @@ def test_format_meal_preview_escapes_coach_tip_and_omits_when_empty(tmp_path: Pa
         items=base_items,
         coach_tip="   ",
     )
-    rendered_without_tip = format_meal_preview(without_tip, "grouped", i18n=i18n)
+    rendered_without_tip = format_meal_preview(
+        without_tip,
+        granularity_mode="grouped",
+        tz=ZoneInfo("America/Sao_Paulo"),
+        i18n=i18n,
+    )
     assert "Coach tip:" not in rendered_without_tip
 
 
