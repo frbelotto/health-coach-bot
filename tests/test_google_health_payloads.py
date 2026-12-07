@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 from datetime import date, datetime
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx2
@@ -15,7 +17,12 @@ from app.google_health.models import (
     build_hydration_log_payload,
     build_nutrition_log_payload,
 )
-from app.google_health.queries import get_health_range_summary
+from app.google_health.queries import (
+    get_daily_summary,
+    get_health_range_summary,
+    get_today_meal_context,
+)
+from app.oauth_server import GOOGLE_HEALTH_SCOPES
 
 
 def test_build_nutrition_log_payload_formats_offsets_and_nutrients_in_grams() -> None:
@@ -190,3 +197,143 @@ async def test_client_create_delete_and_range_summary(tmp_path: Path) -> None:
         assert day.exercises[0].display_name == "Upper Body Hypertrophy"
 
     assert ("POST", "/v4/users/me/dataTypes/nutrition-log/dataPoints:batchDelete") in calls
+
+
+def test_oauth_scopes_only_nutrition_write_and_five_scopes() -> None:
+    """Verify exactly 5 scopes exist and only nutrition.writeonly requests write permission."""
+    assert len(GOOGLE_HEALTH_SCOPES) == 5
+    assert "https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly" in GOOGLE_HEALTH_SCOPES
+    assert [s for s in GOOGLE_HEALTH_SCOPES if "write" in s] == ["https://www.googleapis.com/auth/googlehealth.nutrition.writeonly"]
+
+
+@pytest.mark.asyncio
+async def test_client_pagination_for_daily_rollup_and_reconcile(tmp_path: Path) -> None:
+    """Verify daily_rollup nextPageToken loop and reconcile optional filter + exercise 25-cap."""
+    db = Database(tmp_path / "test.db")
+    await db.init()
+    await db.save_oauth_tokens(access_token="valid-access", refresh_token="refresh-tok", expires_in_seconds=3600, scope="all")
+
+    rollup_bodies, reconcile_params = [], []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/total-calories/dataPoints:dailyRollUp"):
+            body = json.loads(request.content.decode("utf-8"))
+            rollup_bodies.append(body)
+            return httpx2.Response(200, json={"rollupDataPoints": [{"totalCalories": {"kcalSum": 2250}}] if "pageToken" in body else [{"totalCalories": {"kcalSum": 2100}}], **({} if "pageToken" in body else {"nextPageToken": "p2"})})
+        if request.url.path.endswith("/exercise/dataPoints:reconcile"):
+            params = {k: v[0] for k, v in parse_qs(urlsplit(str(request.url)).query).items()}
+            reconcile_params.append(params)
+            return httpx2.Response(200, json={"dataPoints": [{"exercise": {"id": 2}}] if "pageToken" in params else [{"exercise": {"id": 1}}], **({} if "pageToken" in params else {"nextPageToken": "e2"})})
+        return httpx2.Response(404, json={"error": "not mocked"})
+
+    tz = ZoneInfo("America/Sao_Paulo")
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        gh = GoogleHealthClient(Settings(_env_file=None, database_path=tmp_path / "test.db"), db, http_client=http_client)
+        rollups = await gh.daily_rollup("total-calories", start_local=datetime(2026, 11, 1, 0, 0, tzinfo=tz), end_local=datetime(2026, 11, 20, 0, 0, tzinfo=tz), page_size=14)
+        assert len(rollups) == 2 and rollup_bodies[0]["pageSize"] == 14 and "pageToken" not in rollup_bodies[0] and rollup_bodies[1]["pageToken"] == "p2"
+        exercises = await gh.reconcile("exercise", filter_expr=None, page_size=100)
+        assert len(exercises) == 2 and reconcile_params[0]["pageSize"] == "25" and "filter" not in reconcile_params[0] and reconcile_params[1]["pageToken"] == "e2"
+
+
+@pytest.mark.asyncio
+async def test_full_v4_daily_and_range_aggregation_and_body_snapshot(tmp_path: Path) -> None:
+    """Verify parsing of all Google Health v4 metrics, durations, int64 strings, and BodyMetricsSnapshot."""
+    db = Database(tmp_path / "test.db")
+    await db.init()
+    await db.save_oauth_tokens(access_token="valid-access", refresh_token="refresh-tok", expires_in_seconds=3600, scope="all")
+
+    dec3 = {"date": {"year": 2026, "month": 12, "day": 3}}
+    routes: dict[str, dict[str, object]] = {
+        "/nutrition-log/dataPoints:dailyRollUp": {"rollupDataPoints": [{"civilStartTime": dec3, "nutritionLog": {"energy": {"kcalSum": 1900}, "totalCarbohydrate": {"gramsSum": 180}, "totalFat": {"gramsSum": 60}, "nutrients": [{"nutrient": "PROTEIN", "quantity": {"gramsSum": 140}}, {"nutrient": "DIETARY_FIBER", "quantity": {"gramsSum": 28}}, {"nutrient": "SUGAR", "quantity": {"gramsSum": 35}}, {"nutrient": "SATURATED_FAT", "quantity": {"gramsSum": 14}}, {"nutrient": "SODIUM", "quantity": {"gramsSum": 1.95}}]}}]},
+        "/hydration-log/dataPoints:dailyRollUp": {"rollupDataPoints": [{"civilStartTime": dec3, "hydrationLog": {"amountConsumed": {"millilitersSum": 2500}}}]},
+        "/steps/dataPoints:dailyRollUp": {"rollupDataPoints": [{"civilStartTime": dec3, "steps": {"countSum": "9200"}}]},
+        "/active-energy-burned/dataPoints:dailyRollUp": {"rollupDataPoints": [{"civilStartTime": dec3, "activeEnergyBurned": {"kcalSum": 540.0}}]},
+        "/total-calories/dataPoints:dailyRollUp": {"rollupDataPoints": [{"civilStartTime": dec3, "totalCalories": {"kcalSum": 2450.0}}]},
+        "/active-zone-minutes/dataPoints:dailyRollUp": {"rollupDataPoints": [{"civilStartTime": dec3, "activeZoneMinutes": {"sumInFatBurnHeartZone": "25", "sumInCardioHeartZone": "18", "sumInPeakHeartZone": "4"}}]},
+        "/sedentary-period/dataPoints:dailyRollUp": {"rollupDataPoints": [{"civilStartTime": dec3, "sedentaryPeriod": {"durationSum": "21600s"}}]},
+        "/sleep/dataPoints:reconcile": {"dataPoints": [{"sleep": {"interval": {"startTime": "2026-12-03T02:00:00Z", "endTime": "2026-12-03T10:00:00Z"}, "summary": {"minutesAsleep": "420", "minutesInSleepPeriod": "480", "stagesSummary": [{"type": "DEEP", "minutes": "90"}, {"type": "REM", "minutes": "100"}]}}}]},
+        "/exercise/dataPoints:reconcile": {"dataPoints": [{"exercise": {"interval": {"startTime": "2026-12-03T15:00:00Z", "endTime": "2026-12-03T16:00:00Z"}, "exerciseType": "SOCCER", "displayName": "Futebol Quinta", "activeDuration": "2400s", "metricsSummary": {"caloriesKcal": 480.0, "distanceMillimeters": 5250000, "averageHeartRateBeatsPerMinute": "152", "activeZoneMinutes": "42"}, "notes": "Jogo intenso"}}]},
+        "/nutrition-log/dataPoints:reconcile": {"dataPoints": [{"nutritionLog": {"interval": {"startTime": "2026-12-03T15:30:00Z"}, "mealType": "LUNCH", "foodDisplayName": "Prato Executivo", "energy": {"kcal": 720}, "totalCarbohydrate": {"grams": 65}, "totalFat": {"grams": 20}, "nutrients": [{"nutrient": "PROTEIN", "quantity": {"grams": 52}}, {"nutrient": "SUGAR", "quantity": {"grams": 4}}, {"nutrient": "SATURATED_FAT", "quantity": {"grams": 6}}, {"nutrient": "SODIUM", "quantity": {"grams": 0.9}}]}}]},
+        "/daily-resting-heart-rate/dataPoints:reconcile": {"dataPoints": [{"dailyRestingHeartRate": {"date": dec3["date"], "beatsPerMinute": "58"}}]},
+        "/daily-heart-rate-variability/dataPoints:reconcile": {"dataPoints": [{"dailyHeartRateVariability": {"date": dec3["date"], "averageHeartRateVariabilityMilliseconds": 46.4}}]},
+        "/daily-vo2-max/dataPoints:reconcile": {"dataPoints": [{"dailyVo2Max": {"date": {"year": 2026, "month": 12, "day": 2}, "vo2Max": 44.2, "cardioFitnessLevel": "GOOD"}}]},
+        "/weight/dataPoints:reconcile": {"dataPoints": [{"weight": {"weightGrams": 82000, "sampleTime": {"physicalTime": "2026-11-15T11:00:00Z"}}}, {"weight": {"weightGrams": 80000, "sampleTime": {"physicalTime": "2026-12-03T11:00:00Z"}}}]},
+        "/body-fat/dataPoints:reconcile": {"dataPoints": [{"bodyFat": {"percentage": 19.4, "sampleTime": {"physicalTime": "2026-12-03T11:00:00Z"}}}]},
+        "/height/dataPoints:reconcile": {"dataPoints": [{"height": {"heightMillimeters": "1800", "sampleTime": {"physicalTime": "2026-11-01T11:00:00Z"}}}]},
+    }
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        for suffix, payload in routes.items():
+            if request.url.path.endswith(suffix):
+                return httpx2.Response(200, json=payload)
+        return httpx2.Response(404, json={"error": "not mocked"})
+
+    tz = ZoneInfo("America/Sao_Paulo")
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        gh = GoogleHealthClient(Settings(_env_file=None, database_path=tmp_path / "test.db"), db, http_client=http_client)
+        daily = await get_daily_summary(gh, target_date=date(2026, 12, 3), tz=tz)
+        assert (daily.calories_consumed_kcal, daily.sugar_grams, daily.saturated_fat_grams, daily.sodium_mg) == (1900.0, 35.0, 14.0, 1950.0)
+        assert (daily.total_calories_kcal, daily.active_calories_kcal, daily.steps) == (2450.0, 540.0, 9200)
+        assert daily.calorie_balance_kcal == pytest.approx(-550.0)
+        assert (daily.active_zone_minutes, daily.azm_fat_burn, daily.azm_cardio, daily.azm_peak, daily.sedentary_minutes) == (47, 25, 18, 4, 360)
+        assert (daily.sleep_sessions[0].bedtime_local, daily.sleep_sessions[0].wake_time_local, daily.sleep_sessions[0].efficiency_pct) == ("23:00", "07:00", 88)
+
+        ex = daily.exercises[0]
+        assert (ex.duration_minutes, ex.active_duration_minutes, ex.calories_kcal, ex.distance_km, ex.avg_heart_rate_bpm, ex.active_zone_minutes, ex.notes) == (60, 40, 480.0, 5.25, 152, 42, "Jogo intenso")
+        assert len(daily.meals) == 1 and (daily.meals[0].time_label, daily.meals[0].food_name, daily.meals[0].sodium_mg) == ("12:30", "Prato Executivo", 900.0)
+        assert (daily.resting_heart_rate_bpm, daily.hrv_ms, daily.weight_kg, daily.body_fat_pct) == (58, 46.4, 80.0, 19.4)
+        assert daily.body_snapshot is not None
+        assert (daily.body_snapshot.latest_weight_kg, daily.body_snapshot.weight_7d_avg_kg, daily.body_snapshot.weight_30d_delta_kg) == (80.0, 80.0, -2.0)
+        assert (daily.body_snapshot.height_cm, daily.body_snapshot.bmi, daily.body_snapshot.latest_vo2_max, daily.body_snapshot.latest_cardio_fitness_level) == (180.0, 24.7, 44.2, "Good")
+
+        weekly = await get_health_range_summary(gh, start_date=date(2026, 12, 2), end_date=date(2026, 12, 3), tz=tz)
+        assert weekly.avg_total_calories_kcal == 2450.0 and weekly.avg_calorie_balance_kcal == pytest.approx(-550.0)
+        assert (weekly.avg_resting_heart_rate_bpm, weekly.avg_hrv_ms, weekly.avg_active_zone_minutes, weekly.avg_sedentary_minutes) == (58.0, 46.4, 23, 180)
+
+
+@pytest.mark.asyncio
+async def test_graceful_403_degradation_and_lightweight_meal_context(tmp_path: Path) -> None:
+    """Verify HTTP 403 on optional scope degrades cleanly and get_today_meal_context issues only 4 calls."""
+    db = Database(tmp_path / "test.db")
+    await db.init()
+    await db.save_oauth_tokens(access_token="valid-access", refresh_token="refresh-tok", expires_in_seconds=3600, scope="core")
+
+    dec3 = {"date": {"year": 2026, "month": 12, "day": 3}}
+    ok_routes = {
+        "/nutrition-log/dataPoints:dailyRollUp": {"rollupDataPoints": [{"civilStartTime": dec3, "nutritionLog": {"energy": {"kcalSum": 1500}}}]},
+        "/hydration-log/dataPoints:dailyRollUp": {"rollupDataPoints": [{"civilStartTime": dec3, "hydrationLog": {"amountConsumed": {"millilitersSum": 1800}}}]},
+        "/total-calories/dataPoints:dailyRollUp": {"rollupDataPoints": [{"civilStartTime": dec3, "totalCalories": {"kcalSum": 2200}}]},
+    }
+    forbidden_suffixes = ("/weight/dataPoints:reconcile", "/body-fat/dataPoints:reconcile", "/height/dataPoints:reconcile", "/daily-resting-heart-rate/dataPoints:reconcile", "/daily-heart-rate-variability/dataPoints:reconcile", "/daily-vo2-max/dataPoints:reconcile")
+    called_paths: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        called_paths.append(request.url.path)
+        for suffix, payload in ok_routes.items():
+            if request.url.path.endswith(suffix):
+                return httpx2.Response(200, json=payload)
+        if request.url.path.endswith(forbidden_suffixes):
+            return httpx2.Response(403, json={"error": "insufficient_scope"})
+        return httpx2.Response(200, json={})
+
+    tz = ZoneInfo("America/Sao_Paulo")
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        gh = GoogleHealthClient(Settings(_env_file=None, database_path=tmp_path / "test.db"), db, http_client=http_client)
+        daily = await get_daily_summary(gh, target_date=date(2026, 12, 3), tz=tz)
+        assert daily.calories_consumed_kcal == 1500.0 and daily.calorie_balance_kcal == pytest.approx(-700.0)
+        assert daily.body_snapshot is None and daily.resting_heart_rate_bpm is None and daily.hrv_ms is None and daily.vo2_max is None
+
+        called_paths.clear()
+        meal_ctx = await get_today_meal_context(gh, target_date=date(2026, 12, 3), tz=tz)
+        assert meal_ctx is not None and (meal_ctx.calories_consumed_kcal, meal_ctx.hydration_ml, meal_ctx.total_calories_kcal) == (1500.0, 1800.0, 2200.0)
+        assert meal_ctx.calorie_balance_kcal == pytest.approx(-700.0)
+        assert set(called_paths) == {*("/v4/users/me/dataTypes" + s for s in ok_routes), "/v4/users/me/dataTypes/exercise/dataPoints:reconcile"}
+        assert len(called_paths) == 4
+
+    unauth_db = Database(tmp_path / "unauth.db")
+    await unauth_db.init()
+    unauth_gh = GoogleHealthClient(Settings(_env_file=None, database_path=tmp_path / "unauth.db"), unauth_db)
+    try:
+        assert await get_today_meal_context(unauth_gh, target_date=date(2026, 12, 3), tz=tz) is None
+    finally:
+        await unauth_gh.close()

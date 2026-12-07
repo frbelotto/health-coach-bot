@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import SecretStr, ValidationError
@@ -12,8 +14,9 @@ from pydantic_ai.models.test import TestModel
 
 import app.ai.coach as coach_module
 import app.ai.factory as factory_module
+import app.i18n.translator as translator_module
 from app.ai.analyzer import create_analyzer_agent
-from app.ai.coach import create_coach_agent, format_daily_summary_with_ai
+from app.ai.coach import CoachDeps, create_coach_agent, generate_weekly_summary_text
 from app.ai.factory import (
     ModelRole,
     build_model,
@@ -22,7 +25,7 @@ from app.ai.factory import (
 )
 from app.ai.router import create_router_agent
 from app.config import Settings
-from app.google_health.models import DailyHealthSummary
+from app.google_health.models import WeeklyHealthSummary
 from app.i18n.translator import (
     create_catalog_translator_agent,
     create_onboarding_parser_agent,
@@ -332,12 +335,36 @@ def test_agents_use_expected_model_roles(clean_provider_env: None) -> None:
     assert _model_name_of(coach_agent.model) == "gpt-4o"
 
 
-@pytest.mark.asyncio
-async def test_format_daily_summary_uses_fast_role(
+def test_catalog_translator_uses_fast_role(
     clean_provider_env: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify format_daily_summary_with_ai requests ModelRole.FAST from build_model."""
+    """Verify create_catalog_translator_agent requests ModelRole.FAST from build_model."""
+    settings = Settings(_env_file=None, llm_fallback_models="")
+    recorded_roles: list[ModelRole] = []
+
+    def fake_build_model(
+        cfg: Settings,
+        *,
+        role: ModelRole = ModelRole.DEFAULT,
+    ) -> TestModel:
+        recorded_roles.append(role)
+        return TestModel()
+
+    monkeypatch.setattr(translator_module, "build_model", fake_build_model)
+
+    agent = create_catalog_translator_agent(settings)
+
+    assert recorded_roles == [ModelRole.FAST]
+    assert isinstance(agent.model, TestModel)
+
+
+@pytest.mark.asyncio
+async def test_generate_weekly_summary_uses_coach_role_with_preloaded_summary(
+    clean_provider_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify generate_weekly_summary_text requests ModelRole.COACH and runs tool-free."""
     settings = Settings(_env_file=None, llm_fallback_models="")
     recorded_roles: list[ModelRole] = []
 
@@ -351,9 +378,17 @@ async def test_format_daily_summary_uses_fast_role(
 
     monkeypatch.setattr(coach_module, "build_model", fake_build_model)
 
-    summary = DailyHealthSummary(day=date(2026, 12, 6))
-    output = await format_daily_summary_with_ai(settings, summary, language="pt-BR")
+    deps = CoachDeps(
+        settings=settings,
+        db=SimpleNamespace(get_user_profile=AsyncMock(return_value=None)),
+        gh_client=SimpleNamespace(),
+        telegram_user_id=1,
+        language="pt-BR",
+    )
+    summary = WeeklyHealthSummary(start_date=date(2026, 12, 1), end_date=date(2026, 12, 7))
 
-    assert recorded_roles == [ModelRole.FAST]
+    output = await generate_weekly_summary_text(deps, preloaded_summary=summary)
+
+    assert recorded_roles == [ModelRole.COACH]
     assert isinstance(output, str)
     assert output

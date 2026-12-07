@@ -3,7 +3,7 @@
   "barcode": "Scan a product barcode via Open Food Facts",
   "auth": "Connect or renew Google Health access",
   "authcode": "Exchange a manual OAuth authorization code",
-  "today": "Show today's AI-formatted health summary",
+  "today": "Show today's health summary",
   "summary": "Generate a 7-day Coach health analysis",
   "profile": "View or clear your optional Coach profile"
 }

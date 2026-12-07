@@ -9,7 +9,8 @@ from telegram.ext import ContextTypes
 from app.ai.coach import CoachDeps, generate_weekly_summary_text
 from app.config import Settings
 from app.db import Database
-from app.google_health.client import GoogleHealthClient
+from app.google_health.client import GoogleHealthAuthError, GoogleHealthClient
+from app.google_health.queries import get_health_range_summary
 from app.i18n.service import I18nService
 from app.oauth_server import build_authorization_url
 from app.telegram.callbacks import _cleanup_media_files
@@ -96,8 +97,27 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         language=i18n.language_code,
         tz=i18n.tz,
     )
+
     async def _run_weekly_summary(_is_retry: bool) -> None:
-        summary_text = await generate_weekly_summary_text(deps)
+        end_d = datetime.now(i18n.tz).date()
+        start_d = end_d - timedelta(days=6)
+        try:
+            weekly_summary = await get_health_range_summary(
+                gh_client,
+                start_date=start_d,
+                end_date=end_d,
+                tz=i18n.tz,
+                include_meal_details=False,
+                include_body_lookback=True,
+            )
+        except GoogleHealthAuthError as exc:
+            await send_message_safe(
+                context.bot,
+                chat_id=settings.allowed_telegram_user_id,
+                text=f"🔐 {i18n.msg(f'auth_errors.{exc.error_key}')}",
+            )
+            return
+        summary_text = await generate_weekly_summary_text(deps, preloaded_summary=weekly_summary)
         await send_message_safe(
             context.bot,
             chat_id=settings.allowed_telegram_user_id,

@@ -18,8 +18,9 @@ from app.google_health.models import (
     build_hydration_log_payload,
     build_nutrition_log_payload,
 )
+from app.google_health.queries import get_today_meal_context
 from app.i18n.service import I18nService
-from app.telegram.formatters import format_meal_preview
+from app.telegram.formatters import format_meal_preview, format_post_save_daily_totals
 
 if TYPE_CHECKING:
     from app.telegram.retry_queue import RetryQueueService
@@ -282,6 +283,17 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             msg += i18n.msg(key, calories=f"{analysis.total_calories_kcal:.0f}", count=count)
         if hydration_names:
             msg += "\n" + i18n.msg("meal.saved_hydration", ml=f"{analysis.total_hydration_ml:.0f}")
+
+        try:
+            today_totals = await get_today_meal_context(
+                gh_client,
+                target_date=datetime.now(i18n.tz).date(),
+                tz=i18n.tz,
+            )
+            if today_totals is not None:
+                msg += "\n\n" + format_post_save_daily_totals(today_totals, i18n=i18n)
+        except Exception as exc:
+            logger.debug("Skipping deterministic post-save daily totals: %s", exc)
 
         reply_markup = build_undo_keyboard(entry_ids, i18n) if entry_ids else None
         await query.edit_message_text(text=msg, parse_mode="HTML", reply_markup=reply_markup)

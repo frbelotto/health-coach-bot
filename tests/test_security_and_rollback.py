@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -11,18 +11,33 @@ from pydantic_ai import BinaryContent
 from pydantic_ai.messages import ModelRequest, UserPromptPart
 
 from app.ai.coach import (
+    HEALTH_SNAPSHOT_PREFIX,
     OMITTED_MEDIA_PLACEHOLDER,
+    OMITTED_SNAPSHOT_PLACEHOLDER,
+    PROFILE_CONTEXT_PREFIX,
     sanitize_history_for_storage,
 )
 from app.ai.models import HydrationItem, MealAnalysisResult, MealItem
-from app.ai.prompts import build_analyzer_system_prompt, build_coach_system_prompt
+from app.ai.prompts import (
+    ANALYZER_SYSTEM_PROMPT,
+    COACH_SYSTEM_PROMPT,
+    build_analyzer_system_prompt,
+    build_coach_system_prompt,
+)
 from app.config import Settings
 from app.db import Database
 from app.google_health.client import GoogleHealthAPIError
-from app.google_health.models import MealType
+from app.google_health.models import (
+    BodyMetricsSnapshot,
+    DailyHealthSummary,
+    ExerciseSummary,
+    MealType,
+    SleepSummary,
+)
 from app.i18n.service import I18nService
 from app.oauth_server import create_oauth_app
 from app.telegram.callbacks import _cleanup_media_files, handle_callback_query
+from app.telegram.formatters import format_daily_summary
 
 
 @pytest.mark.asyncio
@@ -93,9 +108,20 @@ async def test_expire_clears_message_history_and_cleanup_enforces_cache_boundary
 
 
 def test_sanitize_history_for_storage_strips_binary_content() -> None:
-    """Verify BinaryContent audio parts are replaced with a placeholder before persistence."""
+    """Verify audio BinaryContent and injected health/profile snapshots are stripped before persistence."""
     audio_part = BinaryContent(data=b"raw-ogg-bytes", media_type="audio/ogg")
-    req = ModelRequest(parts=[UserPromptPart(content=["Voice question", audio_part])])
+    req = ModelRequest(
+        parts=[
+            UserPromptPart(
+                content=[
+                    f"{PROFILE_CONTEXT_PREFIX} Goal: Lose fat]",
+                    f"{HEALTH_SNAPSHOT_PREFIX} (2026-12-07)]: {{}}",
+                    "Voice question",
+                    audio_part,
+                ]
+            )
+        ]
+    )
 
     sanitized = sanitize_history_for_storage([req])
     assert len(sanitized) == 1
@@ -103,7 +129,12 @@ def test_sanitize_history_for_storage_strips_binary_content() -> None:
     assert isinstance(sanitized_req, ModelRequest)
     part = sanitized_req.parts[0]
     assert isinstance(part, UserPromptPart)
-    assert part.content == ["Voice question", OMITTED_MEDIA_PLACEHOLDER]
+    assert part.content == [
+        OMITTED_SNAPSHOT_PLACEHOLDER,
+        OMITTED_SNAPSHOT_PLACEHOLDER,
+        "Voice question",
+        OMITTED_MEDIA_PLACEHOLDER,
+    ]
 
 
 @pytest.mark.asyncio
@@ -191,12 +222,15 @@ async def test_partial_save_failure_rolls_back_created_entries_and_sanitizes_rep
 
 
 def test_prompt_language_injection() -> None:
-    """Verify explicit language injection into analyzer and coach system prompts."""
+    """Verify explicit language injection and coaching boundaries in system prompts."""
     analyzer_prompt = build_analyzer_system_prompt("pt-BR")
     coach_prompt = build_coach_system_prompt("es-ES")
     assert "pt-BR" in analyzer_prompt
+    assert "coach_tip" in ANALYZER_SYSTEM_PROMPT
     assert "es-ES" in coach_prompt
     assert "update_user_profile_context" in coach_prompt
+    assert "CANNOT modify native goals" in COACH_SYSTEM_PROMPT
+    assert "NO HTML tags" in coach_prompt
 
 
 def test_telegram_app_registers_expected_commands_and_onboarding_gate(tmp_path: Path) -> None:
@@ -229,3 +263,84 @@ def test_telegram_app_registers_expected_commands_and_onboarding_gate(tmp_path: 
     assert {"start", "barcode", "auth", "authcode", "today", "summary", "profile"} == registered_commands
     assert -1 in app.handlers
     assert len(app.handlers[-1]) == 2
+
+
+def _load_en_i18n(tmp_path: Path) -> tuple[Settings, I18nService]:
+    settings = Settings(
+        _env_file=None,
+        allowed_telegram_user_id=777,
+        database_path=tmp_path / "test.db",
+        media_cache_dir=tmp_path / "cache",
+        i18n_config_dir=tmp_path / "i18n",
+        i18n_locales_dir=tmp_path / "locales",
+    )
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    i18n.load()
+    return settings, i18n
+
+
+def test_format_daily_summary_adaptive_body_and_html_escaping(tmp_path: Path) -> None:
+    """Verify format_daily_summary omits empty Body & Recovery and escapes dynamic text."""
+    _, i18n = _load_en_i18n(tmp_path)
+
+    minimal_out = format_daily_summary(DailyHealthSummary(day=date(2026, 12, 7), calories_consumed_kcal=1500.0), i18n=i18n)
+    assert "Body and Recovery" not in minimal_out and "1500 kcal" in minimal_out
+
+    full = DailyHealthSummary(
+        day=date(2026, 12, 7),
+        calories_consumed_kcal=2000.0,
+        protein_grams=145.0,
+        carbs_grams=180.0,
+        fat_grams=65.0,
+        fiber_grams=30.0,
+        sugar_grams=25.0,
+        saturated_fat_grams=8.0,
+        sodium_mg=1400.0,
+        hydration_ml=2500.0,
+        steps=9500,
+        total_calories_kcal=2400.0,
+        active_calories_kcal=500.0,
+        calorie_balance_kcal=-400.0,
+        active_zone_minutes=38,
+        sedentary_minutes=300,
+        sleep_sessions=[SleepSummary(date_label="2026-12-07", total_minutes_asleep=420, minutes_in_bed=480, deep_minutes=80, rem_minutes=90, bedtime_local="23:00", wake_time_local="07:00", efficiency_pct=88)],
+        exercises=[ExerciseSummary(date_label="2026-12-07", exercise_type="Run", display_name="<script>Run</script>", duration_minutes=45, calories_kcal=450.0, avg_heart_rate_bpm=155, distance_km=7.2)],
+        resting_heart_rate_bpm=56,
+        hrv_ms=48.2,
+        body_snapshot=BodyMetricsSnapshot(latest_weight_kg=79.5, weight_7d_avg_kg=79.8, weight_30d_delta_kg=-1.5, latest_body_fat_pct=18.2, bmi=24.5, latest_vo2_max=45.0, latest_cardio_fitness_level="Good"),
+    )
+    full_out = format_daily_summary(full, i18n=i18n)
+    assert "<script>" not in full_out
+    for expected in ("Body and Recovery", "&lt;script&gt;Run&lt;/script&gt;", "2400 kcal", "-400 kcal", "56 bpm", "48.2 ms", "79.5 kg", "24.5", "45.0 (Good)"):
+        assert expected in full_out
+
+
+@pytest.mark.asyncio
+async def test_save_callback_appends_post_save_daily_totals_and_ignores_fetch_errors(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify save callback appends deterministic today totals (0 LLM) and skips cleanly on error."""
+    settings, i18n = _load_en_i18n(tmp_path)
+    db = Database(settings.database_path)
+    await db.init()
+    analysis = MealAnalysisResult(
+        summary_title="Chicken Bowl",
+        meal_type=MealType.LUNCH,
+        consumed_at_iso="2026-12-07T12:30:00Z",
+        recommended_granularity="grouped",
+        items=[MealItem(name="Chicken Bowl", portion_description="1 bowl", calories_kcal=550.0, carbs_grams=50.0, fat_grams=15.0, protein_grams=48.0)],
+    )
+    gh_client = SimpleNamespace(create_nutrition_log=AsyncMock(return_value="users/me/dataTypes/nutrition-log/dataPoints/dp-nutri-1"), create_hydration_log=AsyncMock(), batch_delete=AsyncMock())
+    context = SimpleNamespace(bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n})
+
+    d1 = await db.create_meal_draft(telegram_user_id=777, chat_id=777, granularity_mode="grouped", draft_json=analysis.model_dump_json(), message_history_json="[]", media_paths=[], ttl_minutes=30)
+    monkeypatch.setattr("app.telegram.callbacks.get_today_meal_context", AsyncMock(return_value=DailyHealthSummary(day=date(2026, 12, 7), calories_consumed_kcal=1650.0, protein_grams=120.0, carbs_grams=140.0, fat_grams=50.0, hydration_ml=2000.0, total_calories_kcal=2350.0)))
+    edit1 = AsyncMock()
+    await handle_callback_query(SimpleNamespace(callback_query=SimpleNamespace(data=f"save:{d1.id}", answer=AsyncMock(), edit_message_text=edit1, message=SimpleNamespace(reply_text=AsyncMock())), effective_user=SimpleNamespace(id=777)), context)
+    saved_msg = edit1.await_args.kwargs["text"]
+    assert all(tok in saved_msg for tok in ("Today so far:", "1650 kcal", "2000 ml", "Burned: 2350 kcal"))
+
+    d2 = await db.create_meal_draft(telegram_user_id=777, chat_id=777, granularity_mode="grouped", draft_json=analysis.model_dump_json(), message_history_json="[]", media_paths=[], ttl_minutes=30)
+    monkeypatch.setattr("app.telegram.callbacks.get_today_meal_context", AsyncMock(side_effect=RuntimeError("transient failure")))
+    edit2 = AsyncMock()
+    await handle_callback_query(SimpleNamespace(callback_query=SimpleNamespace(data=f"save:{d2.id}", answer=AsyncMock(), edit_message_text=edit2, message=SimpleNamespace(reply_text=AsyncMock())), effective_user=SimpleNamespace(id=777)), context)
+    saved_msg2 = edit2.await_args.kwargs["text"]
+    assert "Saved to Google Health!" in saved_msg2 and "Today so far:" not in saved_msg2

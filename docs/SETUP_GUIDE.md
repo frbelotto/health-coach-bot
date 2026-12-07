@@ -217,13 +217,14 @@ Official reference: https://developers.google.com/health/setup
    - Confirm **Publishing status = Testing** and **User type = External**.
    - Under **Test users**, click **+ Add users**, enter your `@gmail.com` address, and click **Save**.
 
-4. **Add the 4 Google Health API scopes:**
+4. **Add the 5 Google Health API scopes:**
    - Open: https://console.developers.google.com/auth/scopes
    - Click **Add or remove scopes**, filter the **API** column by `Google Health API`, and select:
      - `https://www.googleapis.com/auth/googlehealth.nutrition.writeonly`
      - `https://www.googleapis.com/auth/googlehealth.nutrition.readonly`
      - `https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly`
      - `https://www.googleapis.com/auth/googlehealth.sleep.readonly`
+     - `https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly` *(optional for body composition, resting heart rate, HRV, and VO2 max; if omitted, the bot degrades gracefully without those metrics)*
    - Click **Update** and then **Save**.
 
 ---

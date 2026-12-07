@@ -15,10 +15,14 @@ from telegram.constants import ChatAction
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
-from app.ai.analyzer import analyze_new_meal, optimize_image_bytes, refine_meal
+from app.ai.analyzer import (
+    analyze_new_meal,
+    format_meal_coach_context,
+    optimize_image_bytes,
+    refine_meal,
+)
 from app.ai.coach import (
     CoachDeps,
-    format_daily_summary_with_ai,
     generate_weekly_summary_text,
     run_coach_chat,
 )
@@ -34,11 +38,15 @@ from app.barcode import (
 from app.config import Settings
 from app.db import Database
 from app.google_health.client import GoogleHealthAPIError, GoogleHealthAuthError, GoogleHealthClient
-from app.google_health.queries import get_daily_summary
+from app.google_health.queries import (
+    get_daily_summary,
+    get_health_range_summary,
+    get_today_meal_context,
+)
 from app.i18n.service import I18nService
 from app.oauth_server import build_authorization_url, exchange_code_for_tokens
 from app.telegram.callbacks import build_draft_keyboard
-from app.telegram.formatters import format_meal_preview, format_profile
+from app.telegram.formatters import format_daily_summary, format_meal_preview, format_profile
 from app.telegram.retry_queue import (
     RetryOperation,
     RetryQueueService,
@@ -233,8 +241,22 @@ async def cmd_authcode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(i18n.msg("auth.code_success"))
 
 
+async def _build_meal_context(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> str | None:
+    """Fetch local profile and today's Google Health totals non-blockingly for meal tips."""
+    db: Database = context.bot_data["db"]
+    i18n: I18nService = context.bot_data["i18n"]
+    gh_client: GoogleHealthClient | None = context.bot_data.get("gh_client")
+    profile = await db.get_user_profile(user_id)
+    today_summary = (
+        await get_today_meal_context(gh_client, target_date=datetime.now(i18n.tz).date(), tz=i18n.tz)
+        if gh_client is not None
+        else None
+    )
+    return format_meal_coach_context(profile, today_summary) or None
+
+
 async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /today by fetching today's Google Health summary and formatting it via AI."""
+    """Handle /today by fetching today's Google Health summary and formatting it deterministically."""
     settings: Settings = context.bot_data["settings"]
     if not _is_authorized(update, settings) or not update.message:
         return
@@ -253,37 +275,36 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(i18n.msg("today.error"))
         return
 
-    async def _run_today(is_retry: bool) -> None:
-        fresh_summary = await get_daily_summary(gh_client, target_date=today, tz=i18n.tz) if is_retry else summary
-        formatted = await format_daily_summary_with_ai(
-            settings,
-            fresh_summary,
-            language=i18n.language_code,
-        )
-        await _reply_text_for_flow(update, context, formatted, is_retry=is_retry)
-
-    await _execute_ai_flow(
-        update,
-        context,
-        operation=_run_today,
-        task_label="cmd_today",
-        error_msg_key="today.error",
-        log_msg="Error formatting /today summary",
-        dedup_key="cmd_today",
-    )
+    await _reply_html_safe(update.message, format_daily_summary(summary, i18n=i18n))
 
 
 async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /summary by generating an on-demand weekly Coach summary."""
+    """Handle /summary by pre-fetching 7-day Google Health data and running a single Coach request."""
     settings: Settings = context.bot_data["settings"]
     if not _is_authorized(update, settings) or not update.message or not update.effective_user:
         return
 
+    i18n: I18nService = context.bot_data["i18n"]
+    gh_client: GoogleHealthClient = context.bot_data["gh_client"]
     await send_typing_safe(update.message.chat)
     deps = _get_deps(context, update.effective_user.id)
 
     async def _run_summary(is_retry: bool) -> None:
-        text = await generate_weekly_summary_text(deps)
+        end_d = datetime.now(i18n.tz).date()
+        start_d = end_d - timedelta(days=6)
+        try:
+            weekly_summary = await get_health_range_summary(
+                gh_client,
+                start_date=start_d,
+                end_date=end_d,
+                tz=i18n.tz,
+                include_meal_details=False,
+                include_body_lookback=True,
+            )
+        except GoogleHealthAuthError as exc:
+            await _reply_text_for_flow(update, context, f"🔐 {i18n.msg(f'auth_errors.{exc.error_key}')}", is_retry=is_retry)
+            return
+        text = await generate_weekly_summary_text(deps, preloaded_summary=weekly_summary)
         await _reply_text_for_flow(update, context, text, is_retry=is_retry)
 
     await _execute_ai_flow(
@@ -430,9 +451,12 @@ async def _process_barcode_photo(
 
     now_local = datetime.now(i18n.tz)
     if consumption_text.strip():
+        assert update.effective_user
         product_context = format_product_context_for_llm(lookup.product, consumption_text)
+        user_id = update.effective_user.id
 
         async def _run_barcode_scaling(is_retry: bool) -> None:
+            meal_context = await _build_meal_context(context, user_id)
             analysis, history_json = await analyze_new_meal(
                 settings,
                 now_local=now_local,
@@ -440,6 +464,7 @@ async def _process_barcode_photo(
                 image_bytes=None,
                 language=i18n.language_code,
                 iana_timezone=i18n.iana_timezone,
+                user_profile_context=meal_context,
             )
             await _send_new_draft_preview(
                 update=update,
@@ -538,6 +563,7 @@ async def _refine_existing_draft(
         return "draft_inactive"
 
     current = MealAnalysisResult.model_validate_json(draft.draft_json)
+    meal_context = await _build_meal_context(context, update.effective_user.id)
     updated, updated_history_json = await refine_meal(
         settings,
         now_local=now_local or datetime.now(i18n.tz),
@@ -548,6 +574,7 @@ async def _refine_existing_draft(
         audio_media_type=audio_media_type,
         language=i18n.language_code,
         iana_timezone=i18n.iana_timezone,
+        user_profile_context=meal_context,
     )
     await db.update_meal_draft(
         draft.id,
@@ -626,8 +653,10 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     optimized = optimize_image_bytes(raw_bytes)
     now_local = datetime.now(i18n.tz)
     caption = update.message.caption
+    user_id = update.effective_user.id
 
     async def _run_photo(is_retry: bool) -> None:
+        meal_context = await _build_meal_context(context, user_id)
         analysis, history_json = await analyze_new_meal(
             settings,
             now_local=now_local,
@@ -635,6 +664,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             image_bytes=optimized,
             language=i18n.language_code,
             iana_timezone=i18n.iana_timezone,
+            user_profile_context=meal_context,
         )
         settings.media_cache_dir.mkdir(parents=True, exist_ok=True)
         _restrict_path_permissions(settings.media_cache_dir, 0o700)
@@ -715,8 +745,9 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
     audio_bytes = bytes(await tg_file.download_as_bytearray())
     media_type = voice.mime_type or "audio/ogg"
     now_local = datetime.now(i18n.tz)
+    user_id = update.effective_user.id
 
-    active_draft = await db.get_active_meal_draft(update.effective_user.id)
+    active_draft = await db.get_active_meal_draft(user_id)
     if active_draft:
         await _execute_ai_flow(
             update,
@@ -751,9 +782,10 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
             logger.info(
                 "[audio_message] Routed intent=%s (user=%s)",
                 resolved_intent,
-                update.effective_user.id,
+                user_id,
             )
         if resolved_intent == IntentKind.LOG_ENTRY:
+            meal_context = await _build_meal_context(context, user_id)
             analysis, history_json = await analyze_new_meal(
                 settings,
                 now_local=now_local,
@@ -761,6 +793,7 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
                 audio_media_type=media_type,
                 language=i18n.language_code,
                 iana_timezone=i18n.iana_timezone,
+                user_profile_context=meal_context,
             )
             await _send_new_draft_preview(
                 update=update,
@@ -775,7 +808,7 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
             )
             return
 
-        deps = _get_deps(context, update.effective_user.id)
+        deps = _get_deps(context, user_id)
         reply = await run_coach_chat(deps, audio_bytes=audio_bytes, audio_media_type=media_type)
         await _reply_text_for_flow(update, context, reply, is_retry=is_retry)
 
@@ -808,8 +841,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     i18n: I18nService = context.bot_data["i18n"]
     await send_typing_safe(update.message.chat)
     now_local = datetime.now(i18n.tz)
+    user_id = update.effective_user.id
 
-    active_draft = await db.get_active_meal_draft(update.effective_user.id)
+    active_draft = await db.get_active_meal_draft(user_id)
     if active_draft:
         await _execute_ai_flow(
             update,
@@ -841,15 +875,17 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             logger.info(
                 "[text_message] Routed intent=%s (user=%s)",
                 resolved_intent,
-                update.effective_user.id,
+                user_id,
             )
         if resolved_intent == IntentKind.LOG_ENTRY:
+            meal_context = await _build_meal_context(context, user_id)
             analysis, history_json = await analyze_new_meal(
                 settings,
                 now_local=now_local,
                 caption_or_text=text,
                 language=i18n.language_code,
                 iana_timezone=i18n.iana_timezone,
+                user_profile_context=meal_context,
             )
             await _send_new_draft_preview(
                 update=update,
@@ -864,7 +900,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
             return
 
-        deps = _get_deps(context, update.effective_user.id)
+        deps = _get_deps(context, user_id)
         reply = await run_coach_chat(deps, text=text)
         await _reply_text_for_flow(update, context, reply, is_retry=is_retry)
 
