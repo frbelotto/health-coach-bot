@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
-from pydantic_ai.messages import ModelMessagesTypeAdapter
+from pydantic_ai.messages import ModelMessagesTypeAdapter, UserPromptPart
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.test import TestModel
 
@@ -349,7 +349,9 @@ async def test_run_coach_chat_preinjects_context_sanitizes_snapshots_and_weekly_
         assert "Thursday soccer" not in saved_json
         assert "1450.0" not in saved_json
         saved_msgs = ModelMessagesTypeAdapter.validate_json(saved_json.encode("utf-8"))
-        user_content = saved_msgs[0].parts[0].content
+        user_parts = [p for p in saved_msgs[0].parts if isinstance(p, UserPromptPart)]
+        assert len(user_parts) == 1
+        user_content = user_parts[0].content
         assert isinstance(user_content, list)
         assert user_content.count(OMITTED_SNAPSHOT_PLACEHOLDER) == 2
 

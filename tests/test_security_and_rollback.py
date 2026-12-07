@@ -390,15 +390,6 @@ async def test_save_callback_appends_post_save_daily_totals_and_ignores_fetch_er
         media_paths=[],
         ttl_minutes=30,
     )
-    d2 = await db.create_meal_draft(
-        telegram_user_id=777,
-        chat_id=777,
-        granularity_mode="grouped",
-        draft_json=analysis.model_dump_json(),
-        message_history_json="[]",
-        media_paths=[],
-        ttl_minutes=30,
-    )
 
     gh_client = SimpleNamespace(
         create_nutrition_log=AsyncMock(
@@ -445,6 +436,15 @@ async def test_save_callback_appends_post_save_daily_totals_and_ignores_fetch_er
     assert "Burned: 2350 kcal" in saved_msg
 
     # Non-blocking fallback when post-save context fetch raises
+    d2 = await db.create_meal_draft(
+        telegram_user_id=777,
+        chat_id=777,
+        granularity_mode="grouped",
+        draft_json=analysis.model_dump_json(),
+        message_history_json="[]",
+        media_paths=[],
+        ttl_minutes=30,
+    )
     monkeypatch.setattr(
         "app.telegram.callbacks.get_today_meal_context",
         AsyncMock(side_effect=RuntimeError("transient failure")),
