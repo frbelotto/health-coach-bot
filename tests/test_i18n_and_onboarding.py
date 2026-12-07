@@ -13,6 +13,8 @@ import httpx2
 import pytest
 from telegram.ext import ApplicationHandlerStop
 
+import app.i18n.translator as translator_module
+from app.ai.factory import ModelRole
 from app.ai.models import MealAnalysisResult, MealItem
 from app.config import Settings
 from app.db import Database
@@ -24,7 +26,12 @@ from app.google_health.models import (
     WeeklyHealthSummary,
 )
 from app.i18n.service import COMMAND_ORDER, I18nService
-from app.i18n.translator import OnboardingParseResult, TranslatedCatalogs, TranslationEntry
+from app.i18n.translator import (
+    OnboardingParseResult,
+    TranslatedCatalogs,
+    TranslationEntry,
+    translate_all_catalogs,
+)
 from app.oauth_server import create_oauth_app
 from app.telegram.callbacks import build_draft_keyboard, build_undo_keyboard, handle_callback_query
 from app.telegram.formatters import format_daily_summary, format_meal_preview
@@ -1198,3 +1205,166 @@ async def test_google_health_auth_error_keys(tmp_path: Path) -> None:
         with pytest.raises(GoogleHealthAuthError) as exc3:
             await gh3._get_valid_access_token(force_refresh=True)  # noqa: SLF001
         assert exc3.value.error_key == "missing_access_token"
+
+
+@pytest.mark.asyncio
+async def test_catalog_targeted_repair_retry_fixes_missing_invalid_and_untranslated_keys(
+    tmp_path: Path,
+) -> None:
+    """Repair retry sends only missing, invalid, or untranslated keys and persists clean JSON."""
+    settings = _make_settings(tmp_path)
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    pt_buttons, pt_commands, pt_messages = _make_pt_br_catalogs(i18n)
+
+    # Corrupt pass-1 messages: omit barcode.not_found, break HTML in auth.instructions, leave incomplete_nutrition in EN
+    pass1_messages = dict(pt_messages)
+    pass1_messages.pop("barcode.not_found")
+    pass1_messages["auth.instructions"] = (
+        '🔐 <b>Conectar\n<a href="{tailscale_url}">Tailscale</a> <a href="{google_url}">Google</a>'
+    )
+    pass1_messages["barcode.incomplete_nutrition"] = i18n._base_messages["barcode.incomplete_nutrition"]  # noqa: SLF001
+
+    recorded_calls: list[tuple[dict[str, str], dict[str, str], dict[str, str]]] = []
+
+    async def fake_translator(
+        _settings: Settings,
+        *,
+        language_code: str,
+        language_name: str,
+        buttons: dict[str, str],
+        commands: dict[str, str],
+        messages: dict[str, str],
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+        assert language_code == "pt-BR"
+        assert language_name == "Português (Brasil)"
+        recorded_calls.append((dict(buttons), dict(commands), dict(messages)))
+        if len(recorded_calls) == 1:
+            return pt_buttons, pt_commands, pass1_messages
+        return (
+            {},
+            {},
+            {
+                "barcode.not_found": pt_messages["barcode.not_found"],
+                "auth.instructions": pt_messages["auth.instructions"],
+                "barcode.incomplete_nutrition": pt_messages["barcode.incomplete_nutrition"],
+            },
+        )
+
+    await i18n.complete_onboarding(
+        settings,
+        language_code="pt-BR",
+        language_name="Português (Brasil)",
+        iana_timezone="America/Sao_Paulo",
+        translator=fake_translator,
+    )
+
+    assert len(recorded_calls) == 2
+    retry_buttons, retry_commands, retry_messages = recorded_calls[1]
+    assert retry_buttons == {}
+    assert retry_commands == {}
+    assert set(retry_messages.keys()) == {
+        "barcode.not_found",
+        "auth.instructions",
+        "barcode.incomplete_nutrition",
+    }
+
+    assert i18n.msg(
+        "barcode.not_found",
+        barcode="123",
+        product_link="P",
+        contribute_link="C",
+    ).startswith("[pt-BR]")
+    assert i18n.msg(
+        "barcode.incomplete_nutrition",
+        product_name="Iogurte",
+        barcode="123",
+        product_link="P",
+        contribute_link="C",
+    ).startswith("[pt-BR]")
+    assert i18n.msg("auth.instructions", tailscale_url="https://a", google_url="https://b").startswith(
+        "[pt-BR]"
+    )
+
+    reloaded = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    reloaded.load()
+    assert reloaded.is_ready
+
+
+@pytest.mark.asyncio
+async def test_persisted_invalid_non_english_locales_trigger_regeneration(tmp_path: Path) -> None:
+    """Persisted non-English catalogs with invalid HTML or placeholders force regeneration on load."""
+    settings = _make_settings(tmp_path)
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    await i18n.complete_onboarding(
+        settings,
+        language_code="pt-BR",
+        language_name="Português (Brasil)",
+        iana_timezone="America/Sao_Paulo",
+        translator=AsyncMock(return_value=_make_pt_br_catalogs(i18n)),
+    )
+
+    msg_path = i18n.locale_dir_for("pt-BR") / "messages.json"
+    bad_msgs = json.loads(msg_path.read_text(encoding="utf-8"))
+    bad_msgs["barcode.not_found"] = "<i>quebrado {barcode} {product_link} {contribute_link}"
+    msg_path.write_text(json.dumps(bad_msgs, ensure_ascii=False), encoding="utf-8")
+
+    reloaded = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    reloaded.load()
+    assert reloaded.is_configured
+    assert not reloaded.is_ready
+    assert reloaded.regen_state.status == "regenerating"
+
+    # Also check placeholder mismatch triggers regeneration
+    bad_msgs["barcode.not_found"] = "Código {errado}"
+    msg_path.write_text(json.dumps(bad_msgs, ensure_ascii=False), encoding="utf-8")
+    reloaded_ph = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    reloaded_ph.load()
+    assert reloaded_ph.is_configured
+    assert not reloaded_ph.is_ready
+    assert reloaded_ph.regen_state.status == "regenerating"
+
+
+@pytest.mark.asyncio
+async def test_translate_all_catalogs_forwards_repair_hints_and_default_role(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """translate_all_catalogs passes requested role and embeds repair_hints into the prompt."""
+    settings = _make_settings(tmp_path)
+    recorded_roles: list[ModelRole] = []
+    recorded_prompts: list[str] = []
+
+    class FakeAgent:
+        async def run(self, prompt: str) -> SimpleNamespace:
+            recorded_prompts.append(prompt)
+            return SimpleNamespace(
+                output=TranslatedCatalogs(
+                    buttons=[],
+                    commands=[],
+                    messages=[
+                        TranslationEntry(key="barcode.not_found", text="Corrigido {barcode}"),
+                    ],
+                )
+            )
+
+    def fake_create_agent(_settings: Settings, *, role: ModelRole = ModelRole.FAST) -> FakeAgent:
+        recorded_roles.append(role)
+        return FakeAgent()
+
+    monkeypatch.setattr(translator_module, "create_catalog_translator_agent", fake_create_agent)
+
+    _b, _c, msgs = await translate_all_catalogs(
+        settings,
+        language_code="pt-BR",
+        language_name="Português (Brasil)",
+        buttons={},
+        commands={},
+        messages={"barcode.not_found": "Barcode {barcode}"},
+        repair_hints={"messages.barcode.not_found": "missing or empty"},
+        role=ModelRole.DEFAULT,
+    )
+
+    assert recorded_roles == [ModelRole.DEFAULT]
+    assert len(recorded_prompts) == 1
+    assert "messages.barcode.not_found: missing or empty" in recorded_prompts[0]
+    assert msgs == {"barcode.not_found": "Corrigido {barcode}"}

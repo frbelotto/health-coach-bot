@@ -6,7 +6,7 @@ import logging
 import re
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx2
 import zxingcpp
@@ -15,6 +15,9 @@ from pydantic import BaseModel, Field
 
 from app.ai.models import HydrationItem, MealAnalysisResult, MealItem
 from app.google_health.models import MealType
+
+if TYPE_CHECKING:
+    from app.i18n.service import I18nService
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +28,20 @@ OPENFOODFACTS_FIELDS = (
     "code,product_name,product_name_pt,brands,quantity,"
     "serving_size,serving_quantity,nutriments,categories_tags,nutrition_data_per"
 )
+
+
+def _language_short_code(language: str) -> str:
+    """Extract a 2-letter lowercase ISO language code from a BCP-47 tag."""
+    primary = language.strip().lower().replace("_", "-").split("-")[0]
+    return primary if len(primary) == 2 and primary.isalpha() else ""
+
+
+def _openfoodfacts_fields_for(language: str) -> str:
+    """Build Open Food Facts fields parameter including the active language name field."""
+    short = _language_short_code(language)
+    if short and short != "pt":
+        return f"{OPENFOODFACTS_FIELDS},product_name_{short}"
+    return OPENFOODFACTS_FIELDS
 
 _RETAIL_FORMATS = (
     zxingcpp.BarcodeFormat.EAN13,
@@ -174,13 +191,22 @@ def _detect_beverage_and_unit(
     return is_beverage, base_unit
 
 
-def _select_product_name(raw: dict[str, Any], barcode: str, language: str) -> str:
+def _select_product_name(
+    raw: dict[str, Any],
+    barcode: str,
+    language: str,
+    *,
+    fallback_name: str | None = None,
+) -> str:
     """Pick the most appropriate product name for the active language."""
-    pt_name = str(raw.get("product_name_pt") or "").strip()
+    short = _language_short_code(language)
     default_name = str(raw.get("product_name") or "").strip()
-    if language.strip().lower().startswith("pt"):
-        return pt_name or default_name or f"Product {barcode}"
-    return default_name or pt_name or f"Product {barcode}"
+    pt_name = str(raw.get("product_name_pt") or "").strip()
+    localized_name = str(raw.get(f"product_name_{short}") or "").strip() if short else ""
+    fallback = fallback_name or f"Product {barcode}"
+    if short == "en":
+        return default_name or localized_name or pt_name or fallback
+    return localized_name or default_name or pt_name or fallback
 
 
 def _parse_openfoodfacts_product(
@@ -188,6 +214,7 @@ def _parse_openfoodfacts_product(
     payload: dict[str, Any],
     *,
     language: str = "en-US",
+    fallback_product_name: str | None = None,
 ) -> BarcodeLookupResult:
     """Adapt an Open Food Facts API v2 product payload into BarcodeLookupResult."""
     product_url = OPENFOODFACTS_PRODUCT_URL.format(barcode=barcode)
@@ -199,7 +226,12 @@ def _parse_openfoodfacts_product(
         )
 
     raw = payload["product"]
-    product_name = _select_product_name(raw, barcode, language)
+    product_name = _select_product_name(
+        raw,
+        barcode,
+        language,
+        fallback_name=fallback_product_name,
+    )
     brand = str(raw.get("brands") or "").split(",")[0].strip()
     quantity_label = str(raw.get("quantity") or "").strip()
     serving_size_label = str(raw.get("serving_size") or "").strip()
@@ -280,6 +312,7 @@ async def fetch_openfoodfacts_product(
     *,
     user_agent: str,
     language: str = "en-US",
+    fallback_product_name: str | None = None,
     timeout_seconds: float = 10.0,
 ) -> BarcodeLookupResult:
     """Fetch and normalize product nutrition facts from the Open Food Facts API v2."""
@@ -298,7 +331,7 @@ async def fetch_openfoodfacts_product(
             timeout=timeout_seconds,
             headers={"User-Agent": user_agent},
         ) as client:
-            resp = await client.get(api_url, params={"fields": OPENFOODFACTS_FIELDS})
+            resp = await client.get(api_url, params={"fields": _openfoodfacts_fields_for(language)})
     except httpx2.HTTPError as exc:
         logger.warning("Open Food Facts request failed for barcode %s: %s", clean_barcode, exc)
         return BarcodeLookupResult(
@@ -336,7 +369,12 @@ async def fetch_openfoodfacts_product(
             product_url=product_url,
         )
 
-    return _parse_openfoodfacts_product(clean_barcode, payload, language=language)
+    return _parse_openfoodfacts_product(
+        clean_barcode,
+        payload,
+        language=language,
+        fallback_product_name=fallback_product_name,
+    )
 
 
 def infer_meal_type(now_local: datetime) -> MealType:
@@ -362,6 +400,7 @@ def build_meal_analysis_from_product(
     product: BarcodeProduct,
     *,
     now_local: datetime,
+    i18n: I18nService | None = None,
 ) -> MealAnalysisResult:
     """Build a MealAnalysisResult deterministically (zero LLM) from Open Food Facts data."""
     display_name = _display_name(product)
@@ -390,15 +429,30 @@ def build_meal_analysis_from_product(
     if product.is_beverage and product.base_unit == "ml":
         hydration.append(HydrationItem(beverage_name=display_name, milliliters=round(amount, 1)))
 
-    ref_parts = [
-        f"Open Food Facts (EAN {product.barcode})",
-        (
-            f"Ref/100{product.base_unit}: {product.kcal_100:.0f} kcal, "
-            f"P:{product.protein_100:.1f}g C:{product.carbs_100:.1f}g F:{product.fat_100:.1f}g"
-        ),
-    ]
-    if product.quantity_label:
-        ref_parts.append(f"Pkg: {product.quantity_label}")
+    if i18n is not None:
+        ref_parts = [
+            i18n.msg(
+                "barcode.ref_note",
+                barcode=product.barcode,
+                unit=product.base_unit,
+                calories=f"{product.kcal_100:.0f}",
+                protein=f"{product.protein_100:.1f}",
+                carbs=f"{product.carbs_100:.1f}",
+                fat=f"{product.fat_100:.1f}",
+            )
+        ]
+        if product.quantity_label:
+            ref_parts.append(i18n.msg("barcode.pkg_note", quantity=product.quantity_label))
+    else:
+        ref_parts = [
+            f"Open Food Facts (EAN {product.barcode})",
+            (
+                f"Ref/100{product.base_unit}: {product.kcal_100:.0f} kcal, "
+                f"P:{product.protein_100:.1f}g C:{product.carbs_100:.1f}g F:{product.fat_100:.1f}g"
+            ),
+        ]
+        if product.quantity_label:
+            ref_parts.append(f"Pkg: {product.quantity_label}")
 
     return MealAnalysisResult(
         summary_title=display_name,

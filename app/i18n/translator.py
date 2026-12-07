@@ -36,6 +36,8 @@ Strict rules:
 - Preserve ALL Python `.format(...)` placeholders (such as `{status}`, `{calories}`, `{title}`, `{rollback_note}`) EXACTLY as written — do NOT translate or rename placeholder keys inside `{...}`.
 - Preserve ALL literal Telegram slash commands (`/start`, `/barcode`, `/auth`, `/authcode`, `/today`, `/summary`, `/profile`, `/profile clear`) verbatim.
 - Preserve ALL Telegram HTML tags (`<b>`, `</b>`, `<i>`, `</i>`, `<code>`, `</code>`, `<a href="...">`, `</a>`) and emojis intact.
+- NEVER convert HTML `<a href="...">...</a>` tags into Markdown `[label](url)` links, and ensure every opening HTML tag is properly closed with matching `>` and `</tag>`.
+- NEVER leave English UI prose untranslated when translating into a non-English target language (keep brand/product names such as `Open Food Facts`, `Google Health`, `Tailscale`, and `Mini Health Coach` intact, while translating all surrounding UI prose).
 - Keep standard metric units (`kcal`, `g`, `ml`) natural for the target language.
 """.strip()
 
@@ -125,10 +127,14 @@ async def parse_onboarding_input(
     return result.output
 
 
-def create_catalog_translator_agent(settings: Settings) -> Agent[None, TranslatedCatalogs]:
+def create_catalog_translator_agent(
+    settings: Settings,
+    *,
+    role: ModelRole = ModelRole.FAST,
+) -> Agent[None, TranslatedCatalogs]:
     """Create the Pydantic AI agent that translates all UI catalogs in a single call."""
     return Agent(
-        model=build_model(settings, role=ModelRole.FAST),
+        model=build_model(settings, role=role),
         output_type=TranslatedCatalogs,
         system_prompt=CATALOG_TRANSLATOR_SYSTEM_PROMPT,
         retries=2,
@@ -143,10 +149,12 @@ async def translate_all_catalogs(
     buttons: dict[str, str],
     commands: dict[str, str],
     messages: dict[str, str],
+    repair_hints: dict[str, str] | None = None,
+    role: ModelRole = ModelRole.FAST,
     agent: Agent[None, TranslatedCatalogs] | None = None,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     """Translate buttons, commands, and messages in one structured LLM call."""
-    translator = agent or create_catalog_translator_agent(settings)
+    translator = agent or create_catalog_translator_agent(settings, role=role)
     payload = {
         "target_language_code": language_code,
         "target_language_name": language_name,
@@ -154,9 +162,14 @@ async def translate_all_catalogs(
         "commands": [{"key": k, "text": v} for k, v in commands.items()],
         "messages": [{"key": k, "text": v} for k, v in messages.items()],
     }
-    prompt = (
-        f"Translate all entries into {language_name} ({language_code}).\n"
-        f"Input catalogs JSON:\n{json.dumps(payload, ensure_ascii=False, indent=2)}"
-    )
-    result = await translator.run(prompt)
+    prompt_parts = [f"Translate all entries into {language_name} ({language_code})."]
+    if repair_hints:
+        hint_lines = "\n".join(f"- {key}: {reason}" for key, reason in repair_hints.items())
+        prompt_parts.append(
+            "Previous translation attempts for these keys failed validation or remained untranslated. "
+            "Fix every listed issue carefully while preserving placeholders and valid Telegram HTML:\n"
+            f"{hint_lines}"
+        )
+    prompt_parts.append(f"Input catalogs JSON:\n{json.dumps(payload, ensure_ascii=False, indent=2)}")
+    result = await translator.run("\n\n".join(prompt_parts))
     return result.output.to_dicts()
