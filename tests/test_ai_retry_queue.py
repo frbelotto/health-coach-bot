@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import random
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,6 +34,7 @@ from app.ai.models import IntentKind, IntentRoute, MealAnalysisResult, MealItem,
 from app.barcode import BarcodeLookupResult, BarcodeLookupStatus, BarcodeProduct
 from app.config import Settings
 from app.db import Database
+from app.google_health.models import WeeklyHealthSummary
 from app.i18n.service import (
     TEMPLATES_DIR,
     I18nService,
@@ -41,7 +42,7 @@ from app.i18n.service import (
     _is_valid_telegram_html,
 )
 from app.telegram.callbacks import handle_callback_query
-from app.telegram.handlers import cmd_summary, cmd_today, handle_photo, handle_text
+from app.telegram.handlers import cmd_summary, handle_photo, handle_text
 from app.telegram.jobs import cleanup_stale_media_job, weekly_summary_job
 from app.telegram.retry_queue import RetryQueueService, RetryTaskStatus
 
@@ -375,18 +376,23 @@ async def test_multi_user_limits_deduplication_ttl_and_cancel_all(
     monkeypatch: pytest.MonkeyPatch, env_bundle: SimpleNamespace,
 ) -> None:
     """Verify per-user command deduplication, cap eviction, 24h TTL purge, and cancel_all_for_user."""
-    monkeypatch.setattr("app.telegram.handlers.get_daily_summary", AsyncMock(return_value=SimpleNamespace()))
-    monkeypatch.setattr("app.telegram.handlers.format_daily_summary_with_ai", AsyncMock(side_effect=ModelUnavailableError("m", "503")))
+    sample_weekly = WeeklyHealthSummary(start_date=date(2026, 12, 1), end_date=date(2026, 12, 7))
+    monkeypatch.setattr("app.telegram.handlers.get_health_range_summary", AsyncMock(return_value=sample_weekly))
+    monkeypatch.setattr("app.telegram.jobs.get_health_range_summary", AsyncMock(return_value=sample_weekly))
     monkeypatch.setattr("app.telegram.handlers.generate_weekly_summary_text", AsyncMock(side_effect=ModelUnavailableError("m", "503")))
     monkeypatch.setattr("app.telegram.jobs.generate_weekly_summary_text", AsyncMock(side_effect=ModelUnavailableError("m", "503")))
 
-    await cmd_today(_text_update("/today", message_id=1), env_bundle.ctx)
-    await cmd_today(_text_update("/today", message_id=2), env_bundle.ctx)
+    await cmd_summary(_text_update("/summary", message_id=1), env_bundle.ctx)
+    await cmd_summary(_text_update("/summary", message_id=2), env_bundle.ctx)
     assert env_bundle.retry_queue.active_count_for_user(555) == 1
     assert env_bundle.bot.sent_messages[-1]["text"] == env_bundle.i18n.msg("ai_retry.already_queued")
 
-    await cmd_summary(_text_update("/summary", message_id=3), env_bundle.ctx)
     await weekly_summary_job(env_bundle.ctx)
+    await env_bundle.retry_queue.run_with_retry(
+        operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
+        bot=env_bundle.bot, job_queue=env_bundle.job_queue, i18n=env_bundle.i18n,
+        telegram_user_id=555, chat_id=555, task_label="extra_auto",
+    )
 
     for idx in range(2):
         await env_bundle.retry_queue.run_with_retry(

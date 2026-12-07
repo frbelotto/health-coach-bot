@@ -16,14 +16,17 @@ from pydantic_ai.messages import (
 )
 
 from app.ai.factory import ModelRole, build_model
-from app.ai.prompts import build_coach_system_prompt, build_daily_summary_system_prompt
+from app.ai.prompts import build_coach_system_prompt
 from app.config import Settings
-from app.db import Database
+from app.db import Database, UserProfileRecord
 from app.google_health.client import GoogleHealthAuthError, GoogleHealthClient
-from app.google_health.models import DailyHealthSummary
+from app.google_health.models import WeeklyHealthSummary
 from app.google_health.queries import get_daily_summary, get_health_range_summary
 
 OMITTED_MEDIA_PLACEHOLDER = "[Audio/media attachment omitted from history]"
+OMITTED_SNAPSHOT_PLACEHOLDER = "[Previous Google Health snapshot omitted from history]"
+HEALTH_SNAPSHOT_PREFIX = "[Today's Google Health snapshot"
+PROFILE_CONTEXT_PREFIX = "[User profile context:"
 logger = logging.getLogger(__name__)
 
 
@@ -35,6 +38,17 @@ class CoachDeps:
     telegram_user_id: int
     language: str = "en-US"
     tz: ZoneInfo = field(default_factory=lambda: ZoneInfo("UTC"))
+
+
+def _format_profile_for_prompt(profile: UserProfileRecord | None) -> str:
+    if not profile:
+        return "No personal profile configured yet."
+    return (
+        f"Goal: {profile.goal or 'not set'} | "
+        f"Preferences: {profile.dietary_preferences or 'not set'} | "
+        f"Restrictions: {profile.restrictions or 'none'} | "
+        f"Notes: {profile.notes or '-'}"
+    )
 
 
 def create_coach_agent(
@@ -61,7 +75,7 @@ def create_coach_agent(
             summary = await get_daily_summary(ctx.deps.gh_client, target_date=target, tz=tz)
         except GoogleHealthAuthError as exc:
             return f"AUTHENTICATION REQUIRED: {exc}"
-        return summary.model_dump_json()
+        return summary.model_dump_json(exclude_none=True)
 
     @agent.tool
     async def fetch_range_health_data(ctx: RunContext[CoachDeps], days: int = 7) -> str:
@@ -79,20 +93,13 @@ def create_coach_agent(
             )
         except GoogleHealthAuthError as exc:
             return f"AUTHENTICATION REQUIRED: {exc}"
-        return summary.model_dump_json()
+        return summary.model_dump_json(exclude_none=True)
 
     @agent.tool
     async def get_user_profile_context(ctx: RunContext[CoachDeps]) -> str:
         """Read the user's optional profile (goal, dietary preferences, and restrictions)."""
         profile = await ctx.deps.db.get_user_profile(ctx.deps.telegram_user_id)
-        if not profile:
-            return "No personal profile configured yet."
-        return (
-            f"Goal: {profile.goal or 'not set'} | "
-            f"Preferences: {profile.dietary_preferences or 'not set'} | "
-            f"Restrictions: {profile.restrictions or 'none'} | "
-            f"Notes: {profile.notes or '-'}"
-        )
+        return _format_profile_for_prompt(profile)
 
     @agent.tool
     async def update_user_profile_context(
@@ -129,8 +136,12 @@ def _trim_history(messages: list[ModelMessage], limit: int) -> list[ModelMessage
     return sliced
 
 
+def _is_snapshot_or_profile_part(text: str) -> bool:
+    return text.startswith(HEALTH_SNAPSHOT_PREFIX) or text.startswith(PROFILE_CONTEXT_PREFIX)
+
+
 def sanitize_history_for_storage(messages: list[ModelMessage]) -> list[ModelMessage]:
-    """Strip BinaryContent items from UserPromptPart before persisting coach history in SQLite."""
+    """Strip BinaryContent and large pre-injected snapshots before persisting coach history in SQLite."""
     sanitized: list[ModelMessage] = []
     for msg in messages:
         if not isinstance(msg, ModelRequest):
@@ -140,20 +151,30 @@ def sanitize_history_for_storage(messages: list[ModelMessage]) -> list[ModelMess
         new_parts: list[ModelRequestPart] = []
         parts_changed = False
         for part in msg.parts:
-            if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
-                new_content: list[UserContent] = []
-                content_changed = False
-                for item in part.content:
-                    if isinstance(item, BinaryContent):
-                        new_content.append(OMITTED_MEDIA_PLACEHOLDER)
-                        content_changed = True
+            if isinstance(part, UserPromptPart):
+                if isinstance(part.content, str):
+                    if _is_snapshot_or_profile_part(part.content):
+                        new_parts.append(replace(part, content=OMITTED_SNAPSHOT_PLACEHOLDER))
+                        parts_changed = True
                     else:
-                        new_content.append(item)
-                if content_changed:
-                    new_parts.append(replace(part, content=new_content))
-                    parts_changed = True
+                        new_parts.append(part)
                 else:
-                    new_parts.append(part)
+                    new_content: list[UserContent] = []
+                    content_changed = False
+                    for item in part.content:
+                        if isinstance(item, BinaryContent):
+                            new_content.append(OMITTED_MEDIA_PLACEHOLDER)
+                            content_changed = True
+                        elif isinstance(item, str) and _is_snapshot_or_profile_part(item):
+                            new_content.append(OMITTED_SNAPSHOT_PLACEHOLDER)
+                            content_changed = True
+                        else:
+                            new_content.append(item)
+                    if content_changed:
+                        new_parts.append(replace(part, content=new_content))
+                        parts_changed = True
+                    else:
+                        new_parts.append(part)
             else:
                 new_parts.append(part)
 
@@ -173,7 +194,7 @@ async def run_coach_chat(
     audio_media_type: str = "audio/ogg",
     agent: Agent[CoachDeps, str] | None = None,
 ) -> str:
-    """Run a Mini Health Coach interaction while maintaining a short sanitized memory window in SQLite."""
+    """Run a Mini Health Coach interaction with pre-injected profile/today snapshot and sanitized memory."""
     coach = agent or create_coach_agent(deps.settings, language=deps.language)
 
     raw_history = await deps.db.get_coach_messages_json(deps.telegram_user_id)
@@ -184,7 +205,30 @@ async def run_coach_chat(
     )
 
     now_local = datetime.now(deps.tz)
-    parts: list[str | BinaryContent] = [f"[Time context: {now_local.isoformat()}]"]
+    profile = await deps.db.get_user_profile(deps.telegram_user_id)
+
+    parts: list[str | BinaryContent] = [
+        f"[Time context: {now_local.isoformat()}]",
+        f"{PROFILE_CONTEXT_PREFIX} {_format_profile_for_prompt(profile)}]",
+    ]
+
+    try:
+        today_summary = await get_daily_summary(
+            deps.gh_client,
+            target_date=now_local.date(),
+            tz=deps.tz,
+            include_meal_details=True,
+            include_body_lookback=True,
+        )
+        parts.append(
+            f"{HEALTH_SNAPSHOT_PREFIX} ({now_local.date().isoformat()})]: "
+            f"{today_summary.model_dump_json(exclude_none=True)}"
+        )
+    except GoogleHealthAuthError as exc:
+        parts.append(f"{HEALTH_SNAPSHOT_PREFIX}]: AUTHENTICATION REQUIRED ({exc})")
+    except Exception as exc:
+        logger.warning("Failed to pre-fetch today's Google Health snapshot for Coach: %s", exc)
+
     if text:
         parts.append(text)
     if audio_bytes:
@@ -200,40 +244,44 @@ async def run_coach_chat(
 
 async def generate_weekly_summary_text(
     deps: CoachDeps,
+    *,
+    preloaded_summary: WeeklyHealthSummary | None = None,
     agent: Agent[CoachDeps, str] | None = None,
 ) -> str:
-    """Generate a weekly summary consolidating nutrition, hydration, exercise, and sleep."""
-    coach = agent or create_coach_agent(deps.settings, language=deps.language)
-
+    """Generate a 7-day weekly summary in a single LLM request using pre-loaded data."""
     tz = deps.tz
     end_d = datetime.now(tz).date()
     start_d = end_d - timedelta(days=6)
 
+    profile = await deps.db.get_user_profile(deps.telegram_user_id)
+    summary = preloaded_summary or await get_health_range_summary(
+        deps.gh_client,
+        start_date=start_d,
+        end_date=end_d,
+        tz=tz,
+        include_meal_details=False,
+        include_body_lookback=True,
+    )
+
     prompt = (
-        f"Generate my weekly health summary from {start_d.isoformat()} to {end_d.isoformat()}. "
-        "Query the real data from the last 7 days and my profile (if available). "
-        "Highlight trends in nutrition (calories/protein), hydration, exercise/steps, and sleep, "
-        "and give 2 to 3 practical, realistic suggestions for next week."
+        f"Generate my weekly health summary from {start_d.isoformat()} to {end_d.isoformat()}.\n"
+        f"{PROFILE_CONTEXT_PREFIX} {_format_profile_for_prompt(profile)}]\n"
+        f"Real 7-day Google Health data JSON:\n{summary.model_dump_json(exclude_none=True)}\n\n"
+        "Highlight trends in nutrition (calories, protein, and calorie balance vs. total burn when present), "
+        "hydration, activity (steps, active zone minutes, workouts), sleep, and body composition & recovery "
+        "(weight, body fat, resting HR, HRV, VO2 max when present), then give 2 to 3 practical, realistic "
+        "suggestions for next week."
     )
-    result = await coach.run(prompt, deps=deps)
-    return result.output
 
+    if agent is not None:
+        result = await agent.run(prompt, deps=deps)
+        return result.output
 
-async def format_daily_summary_with_ai(
-    settings: Settings,
-    summary: DailyHealthSummary,
-    *,
-    language: str = "en-US",
-    agent: Agent[None, str] | None = None,
-) -> str:
-    """Format a DailyHealthSummary into localized plain Telegram text via a lightweight no-tool LLM call."""
-    formatter = agent or Agent(
-        model=build_model(settings, role=ModelRole.FAST),
+    summary_agent: Agent[None, str] = Agent(
+        model=build_model(deps.settings, role=ModelRole.COACH),
         output_type=str,
-        system_prompt=build_daily_summary_system_prompt(language),
-        retries=1,
+        system_prompt=build_coach_system_prompt(deps.language),
+        retries=2,
     )
-    result = await formatter.run(
-        f"Format this DailyHealthSummary JSON for {summary.day.isoformat()}:\n{summary.model_dump_json()}"
-    )
-    return result.output.strip()
+    result = await summary_agent.run(prompt)
+    return result.output

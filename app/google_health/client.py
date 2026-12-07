@@ -213,18 +213,21 @@ class GoogleHealthClient:
         self,
         data_type: str,
         *,
-        filter_expr: str,
+        filter_expr: str | None = None,
         page_size: int = 25,
     ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         next_page_token: str | None = None
-        capped_page_size = min(max(page_size, 1), 25) if data_type == "sleep" else page_size
+        capped_page_size = (
+            min(max(page_size, 1), 25) if data_type in ("sleep", "exercise") else page_size
+        )
 
         while True:
             params: dict[str, Any] = {
-                "filter": filter_expr,
                 "pageSize": capped_page_size,
             }
+            if filter_expr:
+                params["filter"] = filter_expr
             if next_page_token:
                 params["pageToken"] = next_page_token
 
@@ -247,17 +250,32 @@ class GoogleHealthClient:
         start_local: datetime,
         end_local: datetime,
         window_size_days: int = 1,
+        page_size: int | None = None,
     ) -> list[dict[str, Any]]:
-        body = {
+        results: list[dict[str, Any]] = []
+        next_page_token: str | None = None
+        base_body: dict[str, Any] = {
             "range": {
                 "start": build_civil_datetime(start_local),
                 "end": build_civil_datetime(end_local),
             },
             "windowSizeDays": window_size_days,
         }
-        data = await self._request(
-            "POST",
-            f"/users/me/dataTypes/{data_type}/dataPoints:dailyRollUp",
-            json_body=body,
-        )
-        return list(data.get("rollupDataPoints", []))
+        if page_size is not None:
+            base_body["pageSize"] = page_size
+
+        while True:
+            body = dict(base_body)
+            if next_page_token:
+                body["pageToken"] = next_page_token
+            data = await self._request(
+                "POST",
+                f"/users/me/dataTypes/{data_type}/dataPoints:dailyRollUp",
+                json_body=body,
+            )
+            results.extend(data.get("rollupDataPoints", []))
+            next_page_token = data.get("nextPageToken") or None
+            if not next_page_token:
+                break
+
+        return results

@@ -79,6 +79,13 @@ class MealAnalysisResult(BaseModel):
         default="",
         description="Short note about assumptions or hard-to-estimate items.",
     )
+    coach_tip: str = Field(
+        default="",
+        description=(
+            "Concise 1-2 sentence practical, non-judgmental tip evaluating this meal against "
+            "the user's profile/goals and today's intake so far. Empty if only plain water is logged."
+        ),
+    )
 
     @property
     def total_calories_kcal(self) -> float:

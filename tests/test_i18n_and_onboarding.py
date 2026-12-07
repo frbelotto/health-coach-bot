@@ -11,20 +11,23 @@ from zoneinfo import ZoneInfo
 
 import httpx2
 import pytest
-from pydantic_ai.models.test import TestModel
 from telegram.ext import ApplicationHandlerStop
 
-from app.ai.coach import format_daily_summary_with_ai
 from app.ai.models import MealAnalysisResult, MealItem
 from app.config import Settings
 from app.db import Database
 from app.google_health.client import GoogleHealthAPIError, GoogleHealthAuthError, GoogleHealthClient
-from app.google_health.models import DailyHealthSummary, ExerciseSummary, MealType
+from app.google_health.models import (
+    DailyHealthSummary,
+    ExerciseSummary,
+    MealType,
+    WeeklyHealthSummary,
+)
 from app.i18n.service import COMMAND_ORDER, I18nService
 from app.i18n.translator import OnboardingParseResult, TranslatedCatalogs, TranslationEntry
 from app.oauth_server import create_oauth_app
 from app.telegram.callbacks import build_draft_keyboard, build_undo_keyboard, handle_callback_query
-from app.telegram.formatters import format_meal_preview
+from app.telegram.formatters import format_daily_summary, format_meal_preview
 from app.telegram.handlers import (
     cmd_auth,
     cmd_authcode,
@@ -438,23 +441,21 @@ async def test_today_ai_formatter_and_profile_deterministic(
     assert "Run 10k" in filled_html
     assert "America/Sao_Paulo" in filled_html
 
-    # /today -> Gemini plain text via reply_text
+    # /today -> deterministic Telegram HTML via reply_html (0 AI calls)
     sample_summary = DailyHealthSummary(
         day=date(2026, 12, 6),
         calories_consumed_kcal=1800,
         exercises=[ExerciseSummary(date_label="2026-12-06", exercise_type="Other", display_name="Padel", duration_minutes=60)],
     )
     monkeypatch.setattr("app.telegram.handlers.get_daily_summary", AsyncMock(return_value=sample_summary))
-    monkeypatch.setattr(
-        "app.telegram.handlers.format_daily_summary_with_ai",
-        AsyncMock(return_value="📅 Resumo de 2026-12-06\n• Padel: 60 min"),
-    )
 
+    reply_html_today = AsyncMock()
     reply_text = AsyncMock()
     today_update = SimpleNamespace(
         effective_user=SimpleNamespace(id=555),
         message=SimpleNamespace(
             chat=SimpleNamespace(send_action=AsyncMock()),
+            reply_html=reply_html_today,
             reply_text=reply_text,
         ),
     )
@@ -463,7 +464,12 @@ async def test_today_ai_formatter_and_profile_deterministic(
         bot_data={"settings": settings, "gh_client": gh_client, "i18n": i18n}
     )
     await cmd_today(today_update, ctx_today)
-    assert "Padel: 60 min" in reply_text.await_args.args[0]
+    rendered_today = reply_html_today.await_args.args[0]
+    assert "[pt-BR]" in rendered_today
+    assert "2026-12-06" in rendered_today
+    assert "1800" in rendered_today
+    assert "Padel" in rendered_today
+    assert "60" in rendered_today
 
     # /today Auth error -> localized auth_errors.not_connected
     monkeypatch.setattr(
@@ -484,12 +490,10 @@ async def test_today_ai_formatter_and_profile_deterministic(
     assert "[pt-BR]" in reply_text.await_args.args[0]
     await gh_client.close()
 
-    # format_daily_summary_with_ai works with TestModel
-    from pydantic_ai import Agent
-
-    test_agent = Agent(model=TestModel(), output_type=str)
-    out = await format_daily_summary_with_ai(settings, sample_summary, language="pt-BR", agent=test_agent)
-    assert isinstance(out, str) and out
+    # format_daily_summary produces valid localized HTML deterministically
+    direct_out = format_daily_summary(sample_summary, i18n=i18n)
+    assert "[pt-BR]" in direct_out
+    assert "Padel" in direct_out
 
 
 @pytest.mark.asyncio
@@ -1091,6 +1095,8 @@ async def test_localized_handlers_and_weekly_summary_job(
     assert (await db.get_user_profile(555)).goal == ""  # type: ignore[union-attr]
 
     # /summary error
+    sample_weekly = WeeklyHealthSummary(start_date=date(2026, 12, 1), end_date=date(2026, 12, 7))
+    monkeypatch.setattr("app.telegram.handlers.get_health_range_summary", AsyncMock(return_value=sample_weekly))
     monkeypatch.setattr("app.telegram.handlers.generate_weekly_summary_text", AsyncMock(side_effect=RuntimeError("429")))
     await cmd_summary(upd, ctx)
     assert "[pt-BR] ⚠️ Could not generate the weekly summary" in reply_text.await_args.args[0]
@@ -1098,6 +1104,7 @@ async def test_localized_handlers_and_weekly_summary_job(
     # weekly_summary_job success & error
     bot_mock = SimpleNamespace(send_message=AsyncMock())
     job_ctx = SimpleNamespace(bot=bot_mock, bot_data=ctx.bot_data)
+    monkeypatch.setattr("app.telegram.jobs.get_health_range_summary", AsyncMock(return_value=sample_weekly))
     monkeypatch.setattr("app.telegram.jobs.generate_weekly_summary_text", AsyncMock(return_value="Ótima semana!"))
     await weekly_summary_job(job_ctx)
     assert "Ótima semana!" in bot_mock.send_message.await_args.kwargs["text"]

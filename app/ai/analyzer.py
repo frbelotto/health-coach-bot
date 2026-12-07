@@ -11,6 +11,8 @@ from app.ai.factory import ModelRole, build_model
 from app.ai.models import MealAnalysisResult
 from app.ai.prompts import build_analyzer_system_prompt
 from app.config import Settings
+from app.db import UserProfileRecord
+from app.google_health.models import DailyHealthSummary
 
 
 def optimize_image_bytes(raw_bytes: bytes, max_side: int = 1280, quality: int = 85) -> bytes:
@@ -25,6 +27,53 @@ def optimize_image_bytes(raw_bytes: bytes, max_side: int = 1280, quality: int = 
         out = io.BytesIO()
         img.save(out, format="JPEG", quality=quality, optimize=True)
         return out.getvalue()
+
+
+def format_meal_coach_context(
+    profile: UserProfileRecord | None,
+    today_summary: DailyHealthSummary | None,
+) -> str:
+    """Build a compact context block with user profile and today's totals for zero-extra-call tips."""
+    lines: list[str] = []
+
+    if profile and any(
+        [
+            profile.goal.strip(),
+            profile.dietary_preferences.strip(),
+            profile.restrictions.strip(),
+            profile.notes.strip(),
+        ]
+    ):
+        lines.append("User profile:")
+        if profile.goal.strip():
+            lines.append(f"- Goal: {profile.goal.strip()}")
+        if profile.dietary_preferences.strip():
+            lines.append(f"- Dietary preferences: {profile.dietary_preferences.strip()}")
+        if profile.restrictions.strip():
+            lines.append(f"- Restrictions: {profile.restrictions.strip()}")
+        if profile.notes.strip():
+            lines.append(f"- Coach notes: {profile.notes.strip()}")
+
+    if today_summary is not None:
+        lines.append(
+            f"Today so far ({today_summary.day.isoformat()}) before this entry: "
+            f"{today_summary.calories_consumed_kcal:.0f} kcal consumed | "
+            f"P:{today_summary.protein_grams:.1f}g C:{today_summary.carbs_grams:.1f}g "
+            f"F:{today_summary.fat_grams:.1f}g Fiber:{today_summary.fiber_grams:.1f}g | "
+            f"Water: {today_summary.hydration_ml:.0f} ml"
+        )
+        if today_summary.total_calories_kcal > 0:
+            lines.append(
+                f"- Total energy burned today so far: {today_summary.total_calories_kcal:.0f} kcal"
+            )
+        if today_summary.exercises:
+            workout_labels = [
+                f"{ex.display_name or ex.exercise_type} ({ex.duration_minutes} min)"
+                for ex in today_summary.exercises
+            ]
+            lines.append(f"- Workouts today: {', '.join(workout_labels)}")
+
+    return "\n".join(lines)
 
 
 def create_analyzer_agent(
@@ -52,6 +101,7 @@ async def analyze_new_meal(
     audio_media_type: str = "audio/ogg",
     language: str = "en-US",
     iana_timezone: str = "UTC",
+    user_profile_context: str | None = None,
     agent: Agent[None, MealAnalysisResult] | None = None,
 ) -> tuple[MealAnalysisResult, str]:
     """Analyze a new meal (photo/audio/text) and return (result, message_history_json)."""
@@ -61,6 +111,8 @@ async def analyze_new_meal(
         f"(timezone: {iana_timezone})."
     )
     parts: list[str | BinaryContent] = [context_header]
+    if user_profile_context and user_profile_context.strip():
+        parts.append(f"User profile & daily coaching context:\n{user_profile_context.strip()}")
     if caption_or_text:
         parts.append(f"User text/caption: {caption_or_text}")
     if image_bytes:
@@ -84,6 +136,7 @@ async def refine_meal(
     audio_media_type: str = "audio/ogg",
     language: str = "en-US",
     iana_timezone: str = "UTC",
+    user_profile_context: str | None = None,
     agent: Agent[None, MealAnalysisResult] | None = None,
 ) -> tuple[MealAnalysisResult, str]:
     """Refine an existing meal draft while preserving conversation history and active media."""
@@ -101,6 +154,8 @@ async def refine_meal(
             "Apply the user's requested adjustment while keeping all other details consistent."
         )
     ]
+    if user_profile_context and user_profile_context.strip():
+        parts.append(f"User profile & daily coaching context:\n{user_profile_context.strip()}")
     if refinement_text:
         parts.append(f"User adjustment: {refinement_text}")
     if audio_bytes:

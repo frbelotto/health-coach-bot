@@ -128,6 +128,33 @@ def build_hydration_log_payload(
     }
 
 
+def parse_protobuf_duration_seconds(value: str | None) -> float | None:
+    """Parse a protobuf Duration string (e.g. '1800s', '3600.5s') into seconds."""
+    if not value or not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned.endswith("s"):
+        return None
+    try:
+        return float(cleaned[:-1])
+    except ValueError:
+        return None
+
+
+class MealLogSummary(BaseModel):
+    time_label: str
+    meal_type: str
+    food_name: str
+    calories_kcal: float = 0.0
+    protein_grams: float = 0.0
+    carbs_grams: float = 0.0
+    fat_grams: float = 0.0
+    fiber_grams: float = 0.0
+    sugar_grams: float = 0.0
+    sodium_mg: float = 0.0
+    saturated_fat_grams: float = 0.0
+
+
 class SleepSummary(BaseModel):
     date_label: str
     total_minutes_asleep: int = 0
@@ -137,6 +164,9 @@ class SleepSummary(BaseModel):
     light_minutes: int = 0
     awake_minutes: int = 0
     main_sleep: bool = True
+    bedtime_local: str | None = None
+    wake_time_local: str | None = None
+    efficiency_pct: int | None = None
 
 
 class ExerciseSummary(BaseModel):
@@ -145,6 +175,25 @@ class ExerciseSummary(BaseModel):
     display_name: str | None = None
     duration_minutes: int
     calories_kcal: float | None = None
+    active_duration_minutes: int | None = None
+    distance_km: float | None = None
+    avg_heart_rate_bpm: int | None = None
+    active_zone_minutes: int | None = None
+    notes: str | None = None
+
+
+class BodyMetricsSnapshot(BaseModel):
+    latest_weight_kg: float | None = None
+    latest_weight_date: str | None = None
+    weight_7d_avg_kg: float | None = None
+    weight_30d_delta_kg: float | None = None
+    latest_body_fat_pct: float | None = None
+    latest_body_fat_date: str | None = None
+    height_cm: float | None = None
+    bmi: float | None = None
+    latest_vo2_max: float | None = None
+    latest_vo2_max_date: str | None = None
+    latest_cardio_fitness_level: str | None = None
 
 
 class DailyHealthSummary(BaseModel):
@@ -154,11 +203,28 @@ class DailyHealthSummary(BaseModel):
     fat_grams: float = 0.0
     protein_grams: float = 0.0
     fiber_grams: float = 0.0
+    sugar_grams: float = 0.0
+    sodium_mg: float = 0.0
+    saturated_fat_grams: float = 0.0
+    meals: list[MealLogSummary] = Field(default_factory=list)
     hydration_ml: float = 0.0
     steps: int = 0
     active_calories_kcal: float = 0.0
+    total_calories_kcal: float = 0.0
+    calorie_balance_kcal: float | None = None
+    active_zone_minutes: int = 0
+    azm_fat_burn: int = 0
+    azm_cardio: int = 0
+    azm_peak: int = 0
+    sedentary_minutes: int = 0
     sleep_sessions: list[SleepSummary] = Field(default_factory=list)
     exercises: list[ExerciseSummary] = Field(default_factory=list)
+    weight_kg: float | None = None
+    body_fat_pct: float | None = None
+    resting_heart_rate_bpm: int | None = None
+    hrv_ms: float | None = None
+    vo2_max: float | None = None
+    body_snapshot: BodyMetricsSnapshot | None = None
 
 
 class WeeklyHealthSummary(BaseModel):
@@ -172,3 +238,10 @@ class WeeklyHealthSummary(BaseModel):
     avg_sleep_minutes: int = 0
     total_exercises: int = 0
     total_exercise_minutes: int = 0
+    avg_total_calories_kcal: float = 0.0
+    avg_calorie_balance_kcal: float | None = None
+    avg_active_zone_minutes: int = 0
+    avg_sedentary_minutes: int = 0
+    avg_resting_heart_rate_bpm: float | None = None
+    avg_hrv_ms: float | None = None
+    body_snapshot: BodyMetricsSnapshot | None = None
