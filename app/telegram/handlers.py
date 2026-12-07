@@ -241,25 +241,18 @@ async def cmd_authcode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(i18n.msg("auth.code_success"))
 
 
-async def _build_meal_context(
-    db: Database,
-    gh_client: GoogleHealthClient | None,
-    user_id: int,
-    i18n: I18nService,
-) -> str | None:
+async def _build_meal_context(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> str | None:
     """Fetch local profile and today's Google Health totals non-blockingly for meal tips."""
+    db: Database = context.bot_data["db"]
+    i18n: I18nService = context.bot_data["i18n"]
+    gh_client: GoogleHealthClient | None = context.bot_data.get("gh_client")
     profile = await db.get_user_profile(user_id)
     today_summary = (
-        await get_today_meal_context(
-            gh_client,
-            target_date=datetime.now(i18n.tz).date(),
-            tz=i18n.tz,
-        )
+        await get_today_meal_context(gh_client, target_date=datetime.now(i18n.tz).date(), tz=i18n.tz)
         if gh_client is not None
         else None
     )
-    formatted = format_meal_coach_context(profile, today_summary)
-    return formatted or None
+    return format_meal_coach_context(profile, today_summary) or None
 
 
 async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -294,48 +287,24 @@ async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     i18n: I18nService = context.bot_data["i18n"]
     gh_client: GoogleHealthClient = context.bot_data["gh_client"]
     await send_typing_safe(update.message.chat)
-    end_d = datetime.now(i18n.tz).date()
-    start_d = end_d - timedelta(days=6)
-    try:
-        weekly_summary = await get_health_range_summary(
-            gh_client,
-            start_date=start_d,
-            end_date=end_d,
-            tz=i18n.tz,
-            include_meal_details=False,
-            include_body_lookback=True,
-        )
-    except GoogleHealthAuthError as exc:
-        await update.message.reply_text(f"🔐 {i18n.msg(f'auth_errors.{exc.error_key}')}")
-        return
-    except (GoogleHealthAPIError, Exception):
-        logger.exception("Error fetching /summary Google Health data")
-        await update.message.reply_text(i18n.msg("summary.error"))
-        return
-
     deps = _get_deps(context, update.effective_user.id)
 
     async def _run_summary(is_retry: bool) -> None:
-        fresh_summary = weekly_summary
-        if is_retry:
-            try:
-                fresh_summary = await get_health_range_summary(
-                    gh_client,
-                    start_date=start_d,
-                    end_date=end_d,
-                    tz=i18n.tz,
-                    include_meal_details=False,
-                    include_body_lookback=True,
-                )
-            except GoogleHealthAuthError as exc:
-                await _reply_text_for_flow(
-                    update,
-                    context,
-                    f"🔐 {i18n.msg(f'auth_errors.{exc.error_key}')}",
-                    is_retry=True,
-                )
-                return
-        text = await generate_weekly_summary_text(deps, preloaded_summary=fresh_summary)
+        end_d = datetime.now(i18n.tz).date()
+        start_d = end_d - timedelta(days=6)
+        try:
+            weekly_summary = await get_health_range_summary(
+                gh_client,
+                start_date=start_d,
+                end_date=end_d,
+                tz=i18n.tz,
+                include_meal_details=False,
+                include_body_lookback=True,
+            )
+        except GoogleHealthAuthError as exc:
+            await _reply_text_for_flow(update, context, f"🔐 {i18n.msg(f'auth_errors.{exc.error_key}')}", is_retry=is_retry)
+            return
+        text = await generate_weekly_summary_text(deps, preloaded_summary=weekly_summary)
         await _reply_text_for_flow(update, context, text, is_retry=is_retry)
 
     await _execute_ai_flow(
@@ -487,12 +456,7 @@ async def _process_barcode_photo(
         user_id = update.effective_user.id
 
         async def _run_barcode_scaling(is_retry: bool) -> None:
-            meal_context = await _build_meal_context(
-                db,
-                context.bot_data.get("gh_client"),
-                user_id,
-                i18n,
-            )
+            meal_context = await _build_meal_context(context, user_id)
             analysis, history_json = await analyze_new_meal(
                 settings,
                 now_local=now_local,
@@ -599,12 +563,7 @@ async def _refine_existing_draft(
         return "draft_inactive"
 
     current = MealAnalysisResult.model_validate_json(draft.draft_json)
-    meal_context = await _build_meal_context(
-        db,
-        context.bot_data.get("gh_client"),
-        update.effective_user.id,
-        i18n,
-    )
+    meal_context = await _build_meal_context(context, update.effective_user.id)
     updated, updated_history_json = await refine_meal(
         settings,
         now_local=now_local or datetime.now(i18n.tz),
@@ -697,12 +656,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     user_id = update.effective_user.id
 
     async def _run_photo(is_retry: bool) -> None:
-        meal_context = await _build_meal_context(
-            db,
-            context.bot_data.get("gh_client"),
-            user_id,
-            i18n,
-        )
+        meal_context = await _build_meal_context(context, user_id)
         analysis, history_json = await analyze_new_meal(
             settings,
             now_local=now_local,
@@ -831,12 +785,7 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
                 user_id,
             )
         if resolved_intent == IntentKind.LOG_ENTRY:
-            meal_context = await _build_meal_context(
-                db,
-                context.bot_data.get("gh_client"),
-                user_id,
-                i18n,
-            )
+            meal_context = await _build_meal_context(context, user_id)
             analysis, history_json = await analyze_new_meal(
                 settings,
                 now_local=now_local,
@@ -929,12 +878,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 user_id,
             )
         if resolved_intent == IntentKind.LOG_ENTRY:
-            meal_context = await _build_meal_context(
-                db,
-                context.bot_data.get("gh_client"),
-                user_id,
-                i18n,
-            )
+            meal_context = await _build_meal_context(context, user_id)
             analysis, history_json = await analyze_new_meal(
                 settings,
                 now_local=now_local,

@@ -265,20 +265,26 @@ def test_telegram_app_registers_expected_commands_and_onboarding_gate(tmp_path: 
     assert len(app.handlers[-1]) == 2
 
 
-def test_format_daily_summary_adaptive_body_and_html_escaping(tmp_path: Path) -> None:
-    """Verify format_daily_summary omits empty Body & Recovery and escapes dynamic text."""
+def _load_en_i18n(tmp_path: Path) -> tuple[Settings, I18nService]:
     settings = Settings(
         _env_file=None,
+        allowed_telegram_user_id=777,
+        database_path=tmp_path / "test.db",
+        media_cache_dir=tmp_path / "cache",
         i18n_config_dir=tmp_path / "i18n",
         i18n_locales_dir=tmp_path / "locales",
     )
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
+    return settings, i18n
 
-    minimal = DailyHealthSummary(day=date(2026, 12, 7), calories_consumed_kcal=1500.0)
-    minimal_out = format_daily_summary(minimal, i18n=i18n)
-    assert "Body and Recovery" not in minimal_out
-    assert "1500 kcal" in minimal_out
+
+def test_format_daily_summary_adaptive_body_and_html_escaping(tmp_path: Path) -> None:
+    """Verify format_daily_summary omits empty Body & Recovery and escapes dynamic text."""
+    _, i18n = _load_en_i18n(tmp_path)
+
+    minimal_out = format_daily_summary(DailyHealthSummary(day=date(2026, 12, 7), calories_consumed_kcal=1500.0), i18n=i18n)
+    assert "Body and Recovery" not in minimal_out and "1500 kcal" in minimal_out
 
     full = DailyHealthSummary(
         day=date(2026, 12, 7),
@@ -297,171 +303,44 @@ def test_format_daily_summary_adaptive_body_and_html_escaping(tmp_path: Path) ->
         calorie_balance_kcal=-400.0,
         active_zone_minutes=38,
         sedentary_minutes=300,
-        sleep_sessions=[
-            SleepSummary(
-                date_label="2026-12-07",
-                total_minutes_asleep=420,
-                minutes_in_bed=480,
-                deep_minutes=80,
-                rem_minutes=90,
-                bedtime_local="23:00",
-                wake_time_local="07:00",
-                efficiency_pct=88,
-            )
-        ],
-        exercises=[
-            ExerciseSummary(
-                date_label="2026-12-07",
-                exercise_type="Run",
-                display_name="<script>Run</script>",
-                duration_minutes=45,
-                calories_kcal=450.0,
-                avg_heart_rate_bpm=155,
-                distance_km=7.2,
-            )
-        ],
+        sleep_sessions=[SleepSummary(date_label="2026-12-07", total_minutes_asleep=420, minutes_in_bed=480, deep_minutes=80, rem_minutes=90, bedtime_local="23:00", wake_time_local="07:00", efficiency_pct=88)],
+        exercises=[ExerciseSummary(date_label="2026-12-07", exercise_type="Run", display_name="<script>Run</script>", duration_minutes=45, calories_kcal=450.0, avg_heart_rate_bpm=155, distance_km=7.2)],
         resting_heart_rate_bpm=56,
         hrv_ms=48.2,
-        body_snapshot=BodyMetricsSnapshot(
-            latest_weight_kg=79.5,
-            weight_7d_avg_kg=79.8,
-            weight_30d_delta_kg=-1.5,
-            latest_body_fat_pct=18.2,
-            bmi=24.5,
-            latest_vo2_max=45.0,
-            latest_cardio_fitness_level="Good",
-        ),
+        body_snapshot=BodyMetricsSnapshot(latest_weight_kg=79.5, weight_7d_avg_kg=79.8, weight_30d_delta_kg=-1.5, latest_body_fat_pct=18.2, bmi=24.5, latest_vo2_max=45.0, latest_cardio_fitness_level="Good"),
     )
     full_out = format_daily_summary(full, i18n=i18n)
-    assert "Body and Recovery" in full_out
     assert "<script>" not in full_out
-    assert "&lt;script&gt;Run&lt;/script&gt;" in full_out
-    assert "2400 kcal" in full_out
-    assert "-400 kcal" in full_out
-    assert "56 bpm" in full_out
-    assert "48.2 ms" in full_out
-    assert "79.5 kg" in full_out
-    assert "24.5" in full_out
-    assert "45.0 (Good)" in full_out
+    for expected in ("Body and Recovery", "&lt;script&gt;Run&lt;/script&gt;", "2400 kcal", "-400 kcal", "56 bpm", "48.2 ms", "79.5 kg", "24.5", "45.0 (Good)"):
+        assert expected in full_out
 
 
 @pytest.mark.asyncio
-async def test_save_callback_appends_post_save_daily_totals_and_ignores_fetch_errors(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
+async def test_save_callback_appends_post_save_daily_totals_and_ignores_fetch_errors(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Verify save callback appends deterministic today totals (0 LLM) and skips cleanly on error."""
-    db = Database(tmp_path / "test.db")
+    settings, i18n = _load_en_i18n(tmp_path)
+    db = Database(settings.database_path)
     await db.init()
-
-    settings = Settings(
-        _env_file=None,
-        allowed_telegram_user_id=777,
-        database_path=tmp_path / "test.db",
-        media_cache_dir=tmp_path / "cache",
-        i18n_config_dir=tmp_path / "i18n",
-        i18n_locales_dir=tmp_path / "locales",
-    )
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
-
     analysis = MealAnalysisResult(
         summary_title="Chicken Bowl",
         meal_type=MealType.LUNCH,
         consumed_at_iso="2026-12-07T12:30:00Z",
         recommended_granularity="grouped",
-        items=[
-            MealItem(
-                name="Chicken Bowl",
-                portion_description="1 bowl",
-                calories_kcal=550.0,
-                carbs_grams=50.0,
-                fat_grams=15.0,
-                protein_grams=48.0,
-            )
-        ],
+        items=[MealItem(name="Chicken Bowl", portion_description="1 bowl", calories_kcal=550.0, carbs_grams=50.0, fat_grams=15.0, protein_grams=48.0)],
     )
-    d1 = await db.create_meal_draft(
-        telegram_user_id=777,
-        chat_id=777,
-        granularity_mode="grouped",
-        draft_json=analysis.model_dump_json(),
-        message_history_json="[]",
-        media_paths=[],
-        ttl_minutes=30,
-    )
+    gh_client = SimpleNamespace(create_nutrition_log=AsyncMock(return_value="users/me/dataTypes/nutrition-log/dataPoints/dp-nutri-1"), create_hydration_log=AsyncMock(), batch_delete=AsyncMock())
+    context = SimpleNamespace(bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n})
 
-    gh_client = SimpleNamespace(
-        create_nutrition_log=AsyncMock(
-            return_value="users/me/dataTypes/nutrition-log/dataPoints/dp-nutri-1"
-        ),
-        create_hydration_log=AsyncMock(),
-        batch_delete=AsyncMock(),
-    )
-    context = SimpleNamespace(
-        bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n},
-    )
-
-    today_totals = DailyHealthSummary(
-        day=date(2026, 12, 7),
-        calories_consumed_kcal=1650.0,
-        protein_grams=120.0,
-        carbs_grams=140.0,
-        fat_grams=50.0,
-        hydration_ml=2000.0,
-        total_calories_kcal=2350.0,
-    )
-    monkeypatch.setattr(
-        "app.telegram.callbacks.get_today_meal_context",
-        AsyncMock(return_value=today_totals),
-    )
-
+    d1 = await db.create_meal_draft(telegram_user_id=777, chat_id=777, granularity_mode="grouped", draft_json=analysis.model_dump_json(), message_history_json="[]", media_paths=[], ttl_minutes=30)
+    monkeypatch.setattr("app.telegram.callbacks.get_today_meal_context", AsyncMock(return_value=DailyHealthSummary(day=date(2026, 12, 7), calories_consumed_kcal=1650.0, protein_grams=120.0, carbs_grams=140.0, fat_grams=50.0, hydration_ml=2000.0, total_calories_kcal=2350.0)))
     edit1 = AsyncMock()
-    await handle_callback_query(
-        SimpleNamespace(
-            callback_query=SimpleNamespace(
-                data=f"save:{d1.id}",
-                answer=AsyncMock(),
-                edit_message_text=edit1,
-                message=SimpleNamespace(reply_text=AsyncMock()),
-            ),
-            effective_user=SimpleNamespace(id=777),
-        ),
-        context,
-    )
+    await handle_callback_query(SimpleNamespace(callback_query=SimpleNamespace(data=f"save:{d1.id}", answer=AsyncMock(), edit_message_text=edit1, message=SimpleNamespace(reply_text=AsyncMock())), effective_user=SimpleNamespace(id=777)), context)
     saved_msg = edit1.await_args.kwargs["text"]
-    assert "Today so far:" in saved_msg
-    assert "1650 kcal" in saved_msg
-    assert "2000 ml" in saved_msg
-    assert "Burned: 2350 kcal" in saved_msg
+    assert all(tok in saved_msg for tok in ("Today so far:", "1650 kcal", "2000 ml", "Burned: 2350 kcal"))
 
-    # Non-blocking fallback when post-save context fetch raises
-    d2 = await db.create_meal_draft(
-        telegram_user_id=777,
-        chat_id=777,
-        granularity_mode="grouped",
-        draft_json=analysis.model_dump_json(),
-        message_history_json="[]",
-        media_paths=[],
-        ttl_minutes=30,
-    )
-    monkeypatch.setattr(
-        "app.telegram.callbacks.get_today_meal_context",
-        AsyncMock(side_effect=RuntimeError("transient failure")),
-    )
+    d2 = await db.create_meal_draft(telegram_user_id=777, chat_id=777, granularity_mode="grouped", draft_json=analysis.model_dump_json(), message_history_json="[]", media_paths=[], ttl_minutes=30)
+    monkeypatch.setattr("app.telegram.callbacks.get_today_meal_context", AsyncMock(side_effect=RuntimeError("transient failure")))
     edit2 = AsyncMock()
-    await handle_callback_query(
-        SimpleNamespace(
-            callback_query=SimpleNamespace(
-                data=f"save:{d2.id}",
-                answer=AsyncMock(),
-                edit_message_text=edit2,
-                message=SimpleNamespace(reply_text=AsyncMock()),
-            ),
-            effective_user=SimpleNamespace(id=777),
-        ),
-        context,
-    )
+    await handle_callback_query(SimpleNamespace(callback_query=SimpleNamespace(data=f"save:{d2.id}", answer=AsyncMock(), edit_message_text=edit2, message=SimpleNamespace(reply_text=AsyncMock())), effective_user=SimpleNamespace(id=777)), context)
     saved_msg2 = edit2.await_args.kwargs["text"]
-    assert "Saved to Google Health!" in saved_msg2
-    assert "Today so far:" not in saved_msg2
+    assert "Saved to Google Health!" in saved_msg2 and "Today so far:" not in saved_msg2
