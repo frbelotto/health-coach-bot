@@ -1,0 +1,579 @@
+from __future__ import annotations
+
+import io
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
+
+import httpx2
+import pytest
+import zxingcpp
+from PIL import Image, ImageOps
+
+from app.ai.models import MealAnalysisResult
+from app.ai.prompts import build_analyzer_system_prompt
+from app.barcode import (
+    BarcodeLookupResult,
+    BarcodeLookupStatus,
+    BarcodeProduct,
+    _parse_openfoodfacts_product,
+    build_meal_analysis_from_product,
+    decode_barcode_async,
+    decode_barcode_from_image,
+    fetch_openfoodfacts_product,
+    format_product_context_for_llm,
+    infer_meal_type,
+)
+from app.config import Settings
+from app.db import Database
+from app.google_health.models import MealType
+from app.i18n.service import I18nService
+from app.telegram.handlers import cmd_barcode, handle_image_document, handle_photo
+
+
+def _make_ean13_png_bytes(code: str = "7891000100103") -> bytes:
+    """Synthesize a real EAN-13 barcode PNG with quiet-zone padding in memory."""
+    bc = zxingcpp.create_barcode(code, zxingcpp.BarcodeFormat.EAN13)
+    raw_img = zxingcpp.write_barcode_to_image(bc, scale=3)
+    pil_img = Image.frombytes("L", (raw_img.shape[1], raw_img.shape[0]), bytes(memoryview(raw_img)))
+    padded = ImageOps.expand(pil_img, border=24, fill=255)
+    buf = io.BytesIO()
+    padded.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_blank_png_bytes() -> bytes:
+    """Create a blank white PNG with no barcode."""
+    buf = io.BytesIO()
+    Image.new("RGB", (200, 100), color=(255, 255, 255)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        _env_file=None,
+        telegram_bot_token="123456:fake-token",
+        allowed_telegram_user_id=555,
+        gemini_api_key="test-key",
+        database_path=tmp_path / "health_coach.db",
+        media_cache_dir=tmp_path / "media_cache",
+        i18n_config_dir=tmp_path / "i18n",
+        i18n_locales_dir=tmp_path / "locales",
+    )
+
+
+def _sample_product(*, is_beverage: bool = False) -> BarcodeProduct:
+    return BarcodeProduct(
+        barcode="7891000100103",
+        product_name="Iogurte Natural" if not is_beverage else "Suco de Laranja Integral",
+        brand="Marca Teste",
+        quantity_label="170 g" if not is_beverage else "300 ml",
+        serving_size_label="170 g" if not is_beverage else "200 ml",
+        serving_quantity=170.0 if not is_beverage else 200.0,
+        base_unit="ml" if is_beverage else "g",
+        is_beverage=is_beverage,
+        kcal_100=60.0 if not is_beverage else 45.0,
+        protein_100=4.0 if not is_beverage else 0.7,
+        carbs_100=5.0 if not is_beverage else 10.0,
+        fat_100=2.5 if not is_beverage else 0.0,
+        saturated_fat_100=1.5 if not is_beverage else 0.0,
+        fiber_100=0.0 if not is_beverage else 0.2,
+        sugar_100=5.0 if not is_beverage else 9.0,
+        sodium_mg_100=50.0 if not is_beverage else 5.0,
+        source_url="https://world.openfoodfacts.org/product/7891000100103",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Local barcode decoding
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_decode_barcode_real_ean13_blank_and_corrupt() -> None:
+    """Decode synthesized EAN-13 PNGs and return None for blank or corrupt bytes."""
+    png_bytes = _make_ean13_png_bytes("7891000100103")
+    assert decode_barcode_from_image(png_bytes) == "7891000100103"
+    assert await decode_barcode_async(png_bytes) == "7891000100103"
+
+    assert decode_barcode_from_image(_make_blank_png_bytes()) is None
+    assert decode_barcode_from_image(b"not-an-image") is None
+
+
+def test_decode_barcode_fallback_autocontrast_and_length_filter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retry with grayscale autocontrast on empty first pass and ignore non-retail lengths."""
+    calls: list[str] = []
+
+    def fake_read_barcodes(img: Image.Image, **_kwargs: Any) -> list[SimpleNamespace]:
+        calls.append(img.mode)
+        if len(calls) == 1:
+            # First pass returns an invalid short numeric string
+            return [SimpleNamespace(text="1234")]
+        # Second pass (grayscale autocontrast) succeeds with valid EAN-13
+        return [SimpleNamespace(text="7891000100103")]
+
+    monkeypatch.setattr("app.barcode.zxingcpp.read_barcodes", fake_read_barcodes)
+    result = decode_barcode_from_image(_make_blank_png_bytes())
+    assert result == "7891000100103"
+    assert calls == ["RGB", "L"]
+
+
+# ---------------------------------------------------------------------------
+# 2. Open Food Facts adapter & HTTP client
+# ---------------------------------------------------------------------------
+
+
+def test_parse_openfoodfacts_product_conversions_units_and_language() -> None:
+    """Verify kJ->kcal, salt->sodium, serving regex, 100ml unit, and language preference."""
+    payload = {
+        "status": 1,
+        "product": {
+            "product_name": "Natural Oat Drink",
+            "product_name_pt": "Bebida de Aveia Natural",
+            "brands": "Oatly, Other Brand",
+            "quantity": "1 L",
+            "serving_size": "0.5 L (1 bottle)",
+            "categories_tags": ["en:beverages", "en:plant-based-beverages"],
+            "nutrition_data_per": "100ml",
+            "nutriments": {
+                "energy-kj_100ml": 209.2,
+                "proteins_100ml": 1.0,
+                "carbohydrates_100ml": 6.5,
+                "fat_100ml": 1.5,
+                "saturated-fat_100ml": 0.2,
+                "fiber_100ml": 0.8,
+                "sugars_100ml": 4.0,
+                "salt_100ml": 0.1,
+            },
+        },
+    }
+
+    pt_res = _parse_openfoodfacts_product("7891000100103", payload, language="pt-BR")
+    assert pt_res.status == BarcodeLookupStatus.FOUND
+    assert pt_res.product is not None
+    assert pt_res.product.product_name == "Bebida de Aveia Natural"
+    assert pt_res.product.brand == "Oatly"
+    assert pt_res.product.is_beverage is True
+    assert pt_res.product.base_unit == "ml"
+    assert pt_res.product.serving_quantity == 500.0
+    assert pt_res.product.kcal_100 == 50.0
+    assert pt_res.product.sodium_mg_100 == 40.0
+
+    en_res = _parse_openfoodfacts_product("7891000100103", payload, language="en-US")
+    assert en_res.product is not None
+    assert en_res.product.product_name == "Natural Oat Drink"
+
+
+def test_parse_openfoodfacts_product_not_found_and_incomplete() -> None:
+    """Return NOT_FOUND for status!=1 and INCOMPLETE_NUTRITION when macros/kcal are missing."""
+    not_found = _parse_openfoodfacts_product("7891000100103", {"status": 0})
+    assert not_found.status == BarcodeLookupStatus.NOT_FOUND
+
+    incomplete = _parse_openfoodfacts_product(
+        "7891000100103",
+        {
+            "status": 1,
+            "product": {
+                "product_name": "Mystery Snack",
+                "nutriments": {"sodium_100g": 0.2},
+            },
+        },
+    )
+    assert incomplete.status == BarcodeLookupStatus.INCOMPLETE_NUTRITION
+    assert incomplete.product_name == "Mystery Snack"
+
+
+@pytest.mark.asyncio
+async def test_fetch_openfoodfacts_product_http_outcomes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify User-Agent/fields headers, 404, 500, invalid JSON, network error, and bad barcode."""
+    captured_requests: list[httpx2.Request] = []
+    real_async_client = httpx2.AsyncClient
+
+    def make_client_factory(handler: Any) -> Any:
+        transport = httpx2.MockTransport(handler)
+
+        def _factory(*_args: Any, **kwargs: Any) -> httpx2.AsyncClient:
+            kwargs["transport"] = transport
+            return real_async_client(**kwargs)
+
+        return _factory
+
+    # 1. Invalid barcode skips HTTP completely
+    called = False
+
+    def fail_if_called(request: httpx2.Request) -> httpx2.Response:
+        nonlocal called
+        called = True
+        return httpx2.Response(200, json={})
+
+    monkeypatch.setattr("app.barcode.httpx2.AsyncClient", make_client_factory(fail_if_called))
+    bad_res = await fetch_openfoodfacts_product("abc-12", user_agent="TestAgent/1.0")
+    assert bad_res.status == BarcodeLookupStatus.NOT_FOUND
+    assert called is False
+
+    # 2. Successful lookup checks User-Agent & fields query param
+    def ok_handler(request: httpx2.Request) -> httpx2.Response:
+        captured_requests.append(request)
+        return httpx2.Response(
+            200,
+            json={
+                "status": 1,
+                "product": {
+                    "product_name": "Whey Protein",
+                    "serving_size": "30 g (2 scoops)",
+                    "nutriments": {
+                        "energy-kcal_100g": 400,
+                        "proteins_100g": 80,
+                        "carbohydrates_100g": 10,
+                        "fat_100g": 4,
+                    },
+                },
+            },
+        )
+
+    monkeypatch.setattr("app.barcode.httpx2.AsyncClient", make_client_factory(ok_handler))
+    ok_res = await fetch_openfoodfacts_product("7891000100103", user_agent="TestCoach/1.0")
+    assert ok_res.status == BarcodeLookupStatus.FOUND
+    assert ok_res.product is not None
+    assert ok_res.product.serving_quantity == 30.0
+    assert captured_requests[0].headers["user-agent"] == "TestCoach/1.0"
+    assert "nutriments" in str(captured_requests[0].url)
+
+    # 3. 404 -> NOT_FOUND
+    monkeypatch.setattr(
+        "app.barcode.httpx2.AsyncClient",
+        make_client_factory(lambda _req: httpx2.Response(404)),
+    )
+    res_404 = await fetch_openfoodfacts_product("7891000100103", user_agent="TestCoach/1.0")
+    assert res_404.status == BarcodeLookupStatus.NOT_FOUND
+
+    # 4. 500 -> API_ERROR
+    monkeypatch.setattr(
+        "app.barcode.httpx2.AsyncClient",
+        make_client_factory(lambda _req: httpx2.Response(500)),
+    )
+    res_500 = await fetch_openfoodfacts_product("7891000100103", user_agent="TestCoach/1.0")
+    assert res_500.status == BarcodeLookupStatus.API_ERROR
+
+    # 5. Malformed JSON -> API_ERROR
+    monkeypatch.setattr(
+        "app.barcode.httpx2.AsyncClient",
+        make_client_factory(lambda _req: httpx2.Response(200, text="not-json")),
+    )
+    res_bad_json = await fetch_openfoodfacts_product("7891000100103", user_agent="TestCoach/1.0")
+    assert res_bad_json.status == BarcodeLookupStatus.API_ERROR
+
+    # 6. Network error -> API_ERROR
+    def raise_connect(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("network down", request=request)
+
+    monkeypatch.setattr("app.barcode.httpx2.AsyncClient", make_client_factory(raise_connect))
+    res_net = await fetch_openfoodfacts_product("7891000100103", user_agent="TestCoach/1.0")
+    assert res_net.status == BarcodeLookupStatus.API_ERROR
+
+
+# ---------------------------------------------------------------------------
+# 3. Deterministic meal builder & LLM context formatter
+# ---------------------------------------------------------------------------
+
+
+def test_infer_meal_type_and_deterministic_builder() -> None:
+    """Verify deterministic MealType inference, serving scaling, beverage hydration, and LLM context."""
+    tz = ZoneInfo("America/Sao_Paulo")
+    assert infer_meal_type(datetime(2026, 12, 7, 8, 0, tzinfo=tz)) == MealType.BREAKFAST
+    assert infer_meal_type(datetime(2026, 12, 7, 12, 30, tzinfo=tz)) == MealType.LUNCH
+    assert infer_meal_type(datetime(2026, 12, 7, 16, 0, tzinfo=tz)) == MealType.SNACK
+    assert infer_meal_type(datetime(2026, 12, 7, 20, 0, tzinfo=tz)) == MealType.DINNER
+    assert infer_meal_type(datetime(2026, 12, 7, 2, 0, tzinfo=tz)) == MealType.SNACK
+
+    yogurt = _sample_product(is_beverage=False)
+    meal = build_meal_analysis_from_product(yogurt, now_local=datetime(2026, 12, 7, 9, 0, tzinfo=tz))
+    assert meal.meal_type == MealType.BREAKFAST
+    assert meal.recommended_granularity == "grouped"
+    assert meal.items[0].calories_kcal == 102.0  # 60 * 1.7
+    assert meal.items[0].protein_grams == 6.8  # 4 * 1.7
+    assert meal.hydration == []
+    assert "EAN 7891000100103" in meal.confidence_note
+
+    juice = _sample_product(is_beverage=True)
+    juice.serving_quantity = None
+    juice_meal = build_meal_analysis_from_product(
+        juice, now_local=datetime(2026, 12, 7, 13, 0, tzinfo=tz)
+    )
+    assert juice_meal.items[0].portion_description == "100 ml"
+    assert juice_meal.items[0].calories_kcal == 45.0
+    assert len(juice_meal.hydration) == 1
+    assert juice_meal.hydration[0].milliliters == 100.0
+
+    ctx_text = format_product_context_for_llm(yogurt, "ate half the pot")
+    assert "7891000100103" in ctx_text
+    assert "60.0 kcal" in ctx_text
+    assert "ate half the pot" in ctx_text
+
+
+# ---------------------------------------------------------------------------
+# 4. Telegram /barcode handlers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_barcode_handlers_unauthorized_and_zero_llm_caption_flow(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Photo with /barcode caption decodes locally, skips LLM and disk cache, and opens draft."""
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path)
+    await db.init()
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    i18n.load()
+
+    bot_data: dict[str, Any] = {"settings": settings, "db": db, "i18n": i18n}
+    ctx = SimpleNamespace(bot_data=bot_data, args=[])
+
+    # Unauthorized user is ignored
+    unauth_reply = AsyncMock()
+    unauth_update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=999),
+        message=SimpleNamespace(reply_text=unauth_reply),
+    )
+    await cmd_barcode(unauth_update, ctx)
+    unauth_reply.assert_not_awaited()
+
+    # Authorized photo with /barcode caption -> 0 LLM calls, 0 files written to media_cache_dir
+    png_bytes = _make_ean13_png_bytes("7891000100103")
+    analyze_spy = AsyncMock()
+    monkeypatch.setattr("app.telegram.handlers.analyze_new_meal", analyze_spy)
+    monkeypatch.setattr(
+        "app.telegram.handlers.fetch_openfoodfacts_product",
+        AsyncMock(
+            return_value=BarcodeLookupResult(
+                status=BarcodeLookupStatus.FOUND,
+                barcode="7891000100103",
+                product=_sample_product(),
+                product_name="Iogurte Natural",
+                product_url="https://world.openfoodfacts.org/product/7891000100103",
+            )
+        ),
+    )
+
+    tg_file = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(png_bytes)))
+    reply_html = AsyncMock(return_value=SimpleNamespace(message_id=42))
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=555),
+        effective_chat=SimpleNamespace(id=555),
+        message=SimpleNamespace(
+            photo=[SimpleNamespace(get_file=AsyncMock(return_value=tg_file))],
+            caption="/barcode",
+            chat=SimpleNamespace(send_action=AsyncMock()),
+            reply_html=reply_html,
+            reply_text=AsyncMock(),
+        ),
+    )
+
+    await handle_photo(update, ctx)
+
+    analyze_spy.assert_not_awaited()
+    reply_html.assert_awaited_once()
+    assert not settings.media_cache_dir.exists()
+    draft = await db.get_active_meal_draft(555)
+    assert draft is not None
+    assert draft.media_paths == []
+    parsed = MealAnalysisResult.model_validate_json(draft.draft_json)
+    assert parsed.items[0].calories_kcal == 102.0
+
+
+@pytest.mark.asyncio
+async def test_barcode_two_step_with_consumption_text_and_image_document(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Two-step /barcode + text passes text-only context (image_bytes=None) and clears pending."""
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path)
+    await db.init()
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    i18n.load()
+
+    bot_data: dict[str, Any] = {"settings": settings, "db": db, "i18n": i18n}
+    ctx = SimpleNamespace(bot_data=bot_data, args=["ate", "half"])
+
+    await cmd_barcode(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=555),
+            message=SimpleNamespace(reply_text=AsyncMock()),
+        ),
+        ctx,
+    )
+    assert 555 in bot_data["barcode_pending"]
+
+    png_bytes = _make_ean13_png_bytes("7891000100103")
+    monkeypatch.setattr(
+        "app.telegram.handlers.fetch_openfoodfacts_product",
+        AsyncMock(
+            return_value=BarcodeLookupResult(
+                status=BarcodeLookupStatus.FOUND,
+                barcode="7891000100103",
+                product=_sample_product(),
+                product_name="Iogurte Natural",
+                product_url="https://world.openfoodfacts.org/product/7891000100103",
+            )
+        ),
+    )
+
+    scaled_result = MealAnalysisResult(
+        summary_title="Iogurte Natural (Marca Teste)",
+        meal_type=MealType.SNACK,
+        consumed_at_iso="2026-12-07T15:00:00+00:00",
+        recommended_granularity="grouped",
+        items=[],
+    )
+    analyze_mock = AsyncMock(return_value=(scaled_result, "[]"))
+    monkeypatch.setattr("app.telegram.handlers.analyze_new_meal", analyze_mock)
+
+    tg_file = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(png_bytes)))
+    doc_update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=555),
+        effective_chat=SimpleNamespace(id=555),
+        message=SimpleNamespace(
+            document=SimpleNamespace(get_file=AsyncMock(return_value=tg_file)),
+            caption="of the pot",
+            chat=SimpleNamespace(send_action=AsyncMock()),
+            reply_html=AsyncMock(return_value=SimpleNamespace(message_id=77)),
+            reply_text=AsyncMock(),
+        ),
+    )
+
+    await handle_image_document(doc_update, ctx)
+
+    assert 555 not in bot_data["barcode_pending"]
+    analyze_mock.assert_awaited_once()
+    call_kwargs = analyze_mock.call_args.kwargs
+    assert call_kwargs["image_bytes"] is None
+    assert "ate half of the pot" in call_kwargs["caption_or_text"]
+    assert "7891000100103" in call_kwargs["caption_or_text"]
+
+
+@pytest.mark.asyncio
+async def test_barcode_error_branches_and_expired_pending_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify decode_failed, not_found, incomplete_nutrition, api_error, and expired pending fallback."""
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path)
+    await db.init()
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    i18n.load()
+
+    bot_data: dict[str, Any] = {"settings": settings, "db": db, "i18n": i18n}
+    ctx = SimpleNamespace(bot_data=bot_data)
+
+    # 1. Decode failure on blank PNG -> 0 LLM calls
+    analyze_spy = AsyncMock(return_value=(
+        MealAnalysisResult(
+            summary_title="Normal meal",
+            meal_type=MealType.LUNCH,
+            consumed_at_iso="2026-12-07T12:00:00+00:00",
+        ),
+        "[]",
+    ))
+    monkeypatch.setattr("app.telegram.handlers.analyze_new_meal", analyze_spy)
+
+    blank_file = SimpleNamespace(
+        download_as_bytearray=AsyncMock(return_value=bytearray(_make_blank_png_bytes()))
+    )
+    reply_text = AsyncMock()
+    reply_html = AsyncMock(return_value=SimpleNamespace(message_id=90))
+    blank_update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=555),
+        effective_chat=SimpleNamespace(id=555),
+        message=SimpleNamespace(
+            photo=[SimpleNamespace(get_file=AsyncMock(return_value=blank_file))],
+            caption="/barcode",
+            chat=SimpleNamespace(send_action=AsyncMock()),
+            reply_text=reply_text,
+            reply_html=reply_html,
+        ),
+    )
+    await handle_photo(blank_update, ctx)
+    reply_text.assert_awaited_once()
+    assert "Could not read a barcode" in reply_text.call_args.args[0]
+    analyze_spy.assert_not_awaited()
+
+    # 2. NOT_FOUND / INCOMPLETE_NUTRITION / API_ERROR
+    png_file = SimpleNamespace(
+        download_as_bytearray=AsyncMock(return_value=bytearray(_make_ean13_png_bytes()))
+    )
+    for status, expect_html in (
+        (BarcodeLookupStatus.NOT_FOUND, True),
+        (BarcodeLookupStatus.INCOMPLETE_NUTRITION, True),
+        (BarcodeLookupStatus.API_ERROR, False),
+    ):
+        monkeypatch.setattr(
+            "app.telegram.handlers.fetch_openfoodfacts_product",
+            AsyncMock(
+                return_value=BarcodeLookupResult(
+                    status=status,
+                    barcode="7891000100103",
+                    product_name="Test Product",
+                    product_url="https://world.openfoodfacts.org/product/7891000100103",
+                )
+            ),
+        )
+        r_text = AsyncMock()
+        r_html = AsyncMock()
+        u = SimpleNamespace(
+            effective_user=SimpleNamespace(id=555),
+            effective_chat=SimpleNamespace(id=555),
+            message=SimpleNamespace(
+                photo=[SimpleNamespace(get_file=AsyncMock(return_value=png_file))],
+                caption="/barcode",
+                chat=SimpleNamespace(send_action=AsyncMock()),
+                reply_text=r_text,
+                reply_html=r_html,
+            ),
+        )
+        await handle_photo(u, ctx)
+        if expect_html:
+            r_html.assert_awaited_once()
+            assert "world.openfoodfacts.org" in r_html.call_args.args[0]
+        else:
+            r_text.assert_awaited_once()
+
+    # 3. Expired pending entry falls back to normal meal-photo flow
+    bot_data["barcode_pending"] = {555: (datetime.now(UTC) - timedelta(minutes=1), "")}
+    normal_update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=555),
+        effective_chat=SimpleNamespace(id=555),
+        message=SimpleNamespace(
+            photo=[SimpleNamespace(get_file=AsyncMock(return_value=blank_file))],
+            caption="my lunch",
+            chat=SimpleNamespace(send_action=AsyncMock()),
+            reply_text=AsyncMock(),
+            reply_html=reply_html,
+        ),
+    )
+    await handle_photo(normal_update, ctx)
+    analyze_spy.assert_awaited_once()
+    assert analyze_spy.call_args.kwargs["image_bytes"] is not None
+
+
+# ---------------------------------------------------------------------------
+# 5. Analyzer prompt verification
+# ---------------------------------------------------------------------------
+
+
+def test_analyzer_prompt_includes_nutrition_label_and_reference_rules() -> None:
+    """Verify ANALYZER_SYSTEM_PROMPT instructs faithful label reading and portion scaling."""
+    prompt = build_analyzer_system_prompt("pt-BR")
+    assert "Nutrition facts labels" in prompt
+    assert "Authoritative reference data" in prompt
+    assert "100g/100ml" in prompt

@@ -1,7 +1,7 @@
 {
   "start.status_connected": "✅ Connected to Google Health",
   "start.status_disconnected": "⚠️ Not connected yet (use /auth)",
-  "start.welcome": "👋 <b>Mini Health Coach is active!</b>\n\nStatus: {status}\n\n<b>How to use:</b>\n• 📸 Send a <b>meal photo</b> (with or without caption) to estimate calories and macros.\n• 🎙️ Or send <b>text/voice</b> describing what you ate or drank.\n• 💬 Ask anything about your health, sleep, workouts, or nutrition.\n\n<b>Useful commands:</b>\n/today — {cmd_today}\n/summary — {cmd_summary}\n/profile — {cmd_profile}\n/auth — {cmd_auth}",
+  "start.welcome": "👋 <b>Mini Health Coach is active!</b>\n\nStatus: {status}\n\n<b>How to use:</b>\n• 📸 Send a <b>meal or nutrition-label photo</b> (with or without caption) to estimate calories and macros.\n• 🏷️ Use <code>/barcode</code> + a <b>barcode photo</b> to fetch exact data from Open Food Facts.\n• 🎙️ Or send <b>text/voice</b> describing what you ate or drank.\n• 💬 Ask anything about your health, sleep, workouts, or nutrition.\n\n<b>Useful commands:</b>\n/barcode — {cmd_barcode}\n/today — {cmd_today}\n/summary — {cmd_summary}\n/profile — {cmd_profile}\n/auth — {cmd_auth}",
   "auth.instructions": "🔐 <b>Connect / Renew Google Health</b>\n\n1️⃣ If you are using Tailscale Serve, tap here:\n<a href=\"{tailscale_url}\">Authorize via Tailscale</a>\n\n2️⃣ Or open the Google link directly:\n<a href=\"{google_url}\">Authorize with Google</a>\n\n<i>If your browser cannot reach the local callback after authorizing, copy the <code>code=...</code> parameter from the URL and send it here with:</i>\n<code>/authcode YOUR_CODE</code>",
   "auth.code_usage": "Usage: /authcode <oauth_code>",
   "auth.code_failed": "❌ Failed to exchange OAuth authorization code. Check /auth and try again.",
@@ -64,5 +64,10 @@
   "oauth_page.error_exchange_failed_body": "Google rejected the authorization code or did not return the required tokens. Return to Telegram and run <code>/auth</code> to try again.",
   "oauth_page.success_heading": "✅ Google Health connected!",
   "oauth_page.success_body_stored": "Your tokens have been securely stored on your server.",
-  "oauth_page.success_body_close": "You can now close this tab and return to Telegram."
+  "oauth_page.success_body_close": "You can now close this tab and return to Telegram.",
+  "barcode.awaiting_photo": "🏷️ Send a photo of the product barcode now (you can include how much you ate in the photo caption, e.g., 'half the package' or '150g').",
+  "barcode.decode_failed": "🔍 Could not read a barcode from this image. Try taking a clearer photo (or send it as a File/Document without compression), or send a photo of the nutrition facts table instead.",
+  "barcode.not_found": "🔎 Barcode <code>{barcode}</code> was not found in Open Food Facts.\n\n• You can add it via the Open Food Facts app or here:\n<a href=\"{product_url}\">Open product page</a> • <a href=\"{contribute_url}\">How to contribute</a>\n\n💡 <i>Meanwhile, send a photo of the nutrition facts table (with how much you consumed) to log it via AI.</i>",
+  "barcode.incomplete_nutrition": "⚠️ Product <b>{product_name}</b> (<code>{barcode}</code>) exists in Open Food Facts, but lacks complete nutrition facts.\n\n• You can complete it here:\n<a href=\"{product_url}\">Edit on Open Food Facts</a> • <a href=\"{contribute_url}\">How to contribute</a>\n\n💡 <i>Meanwhile, send a photo of the nutrition facts table (with how much you consumed) to log it via AI.</i>",
+  "barcode.api_error": "⚠️ Could not reach Open Food Facts right now. Please try again or send a photo of the nutrition facts table instead."
 }

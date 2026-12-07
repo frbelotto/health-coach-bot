@@ -3,8 +3,9 @@ from __future__ import annotations
 import html
 import logging
 import os
+import re
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from telegram import Update
@@ -20,6 +21,13 @@ from app.ai.coach import (
 )
 from app.ai.models import IntentKind, MealAnalysisResult
 from app.ai.router import classify_intent
+from app.barcode import (
+    BarcodeLookupStatus,
+    build_meal_analysis_from_product,
+    decode_barcode_async,
+    fetch_openfoodfacts_product,
+    format_product_context_for_llm,
+)
 from app.config import Settings
 from app.db import Database
 from app.google_health.client import GoogleHealthAPIError, GoogleHealthAuthError, GoogleHealthClient
@@ -70,6 +78,7 @@ async def build_start_welcome_html(db: Database, i18n: I18nService) -> str:
     return i18n.msg(
         "start.welcome",
         status=status,
+        cmd_barcode=html.escape(i18n.command("barcode")),
         cmd_today=html.escape(i18n.command("today")),
         cmd_summary=html.escape(i18n.command("summary")),
         cmd_profile=html.escape(i18n.command("profile")),
@@ -205,6 +214,125 @@ async def cmd_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await update.message.reply_html(format_profile(profile, i18n=i18n))
 
 
+_BARCODE_CAPTION_RE = re.compile(r"^/barcode(?:@\w+)?(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_BARCODE_PENDING_TTL = timedelta(minutes=5)
+
+
+def _extract_barcode_caption(caption: str | None) -> tuple[bool, str]:
+    """Return (is_barcode_command, trailing_consumption_text) for photo/document captions."""
+    if not caption:
+        return False, ""
+    match = _BARCODE_CAPTION_RE.match(caption.strip())
+    if not match:
+        return False, caption.strip()
+    return True, (match.group(1) or "").strip()
+
+
+def _pop_active_barcode_pending(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> str | None:
+    """Pop and return pending /barcode consumption text if it has not expired."""
+    pending: dict[int, tuple[datetime, str]] = context.bot_data.setdefault("barcode_pending", {})
+    entry = pending.pop(user_id, None)
+    if not entry:
+        return None
+    expires_at, consumption_text = entry
+    if datetime.now(UTC) > expires_at:
+        return None
+    return consumption_text
+
+
+async def cmd_barcode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /barcode by placing the user in a short-lived awaiting-photo state."""
+    settings: Settings = context.bot_data["settings"]
+    if not _is_authorized(update, settings) or not update.message or not update.effective_user:
+        return
+
+    i18n: I18nService = context.bot_data["i18n"]
+    consumption_text = " ".join(context.args).strip() if context.args else ""
+    pending: dict[int, tuple[datetime, str]] = context.bot_data.setdefault("barcode_pending", {})
+    pending[update.effective_user.id] = (datetime.now(UTC) + _BARCODE_PENDING_TTL, consumption_text)
+    await update.message.reply_text(i18n.msg("barcode.awaiting_photo"))
+
+
+async def _process_barcode_photo(
+    *,
+    update: Update,
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
+    raw_bytes: bytes,
+    consumption_text: str,
+) -> None:
+    """Decode barcode locally, query Open Food Facts, and open a meal draft or contribution hint."""
+    assert update.message
+    barcode = await decode_barcode_async(raw_bytes)
+    if not barcode:
+        await update.message.reply_text(i18n.msg("barcode.decode_failed"))
+        return
+
+    lookup = await fetch_openfoodfacts_product(
+        barcode,
+        user_agent=settings.openfoodfacts_user_agent,
+        language=i18n.language_code,
+    )
+    if lookup.status == BarcodeLookupStatus.NOT_FOUND:
+        await update.message.reply_html(
+            i18n.msg(
+                "barcode.not_found",
+                barcode=html.escape(barcode),
+                product_url=html.escape(lookup.product_url),
+                contribute_url=html.escape(lookup.contribute_url),
+            ),
+            disable_web_page_preview=True,
+        )
+        return
+
+    if lookup.status == BarcodeLookupStatus.INCOMPLETE_NUTRITION:
+        await update.message.reply_html(
+            i18n.msg(
+                "barcode.incomplete_nutrition",
+                barcode=html.escape(barcode),
+                product_name=html.escape(lookup.product_name or barcode),
+                product_url=html.escape(lookup.product_url),
+                contribute_url=html.escape(lookup.contribute_url),
+            ),
+            disable_web_page_preview=True,
+        )
+        return
+
+    if lookup.status != BarcodeLookupStatus.FOUND or not lookup.product:
+        await update.message.reply_text(i18n.msg("barcode.api_error"))
+        return
+
+    now_local = datetime.now(i18n.tz)
+    if consumption_text.strip():
+        try:
+            analysis, history_json = await analyze_new_meal(
+                settings,
+                now_local=now_local,
+                caption_or_text=format_product_context_for_llm(lookup.product, consumption_text),
+                image_bytes=None,
+                language=i18n.language_code,
+                iana_timezone=i18n.iana_timezone,
+            )
+        except Exception:
+            logger.exception("Error scaling barcode product %s with consumption note", barcode)
+            await update.message.reply_text(i18n.msg("errors.process_text"))
+            return
+    else:
+        analysis = build_meal_analysis_from_product(lookup.product, now_local=now_local)
+        history_json = ""
+
+    await _send_new_draft_preview(
+        update=update,
+        settings=settings,
+        db=db,
+        i18n=i18n,
+        analysis=analysis,
+        history_json=history_json,
+        media_paths=[],
+    )
+
+
 async def _send_new_draft_preview(
     *,
     update: Update,
@@ -306,6 +434,21 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     photo = update.message.photo[-1]
     tg_file = await photo.get_file()
     raw_bytes = bytes(await tg_file.download_as_bytearray())
+
+    is_barcode_cmd, caption_text = _extract_barcode_caption(update.message.caption)
+    pending_text = _pop_active_barcode_pending(context, update.effective_user.id)
+    if is_barcode_cmd or pending_text is not None:
+        combined_consumption = " ".join(part for part in (pending_text, caption_text) if part).strip()
+        await _process_barcode_photo(
+            update=update,
+            settings=settings,
+            db=db,
+            i18n=i18n,
+            raw_bytes=raw_bytes,
+            consumption_text=combined_consumption,
+        )
+        return
+
     optimized = optimize_image_bytes(raw_bytes)
 
     settings.media_cache_dir.mkdir(parents=True, exist_ok=True)
@@ -337,6 +480,39 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         analysis=analysis,
         history_json=history_json,
         media_paths=[str(temp_path)],
+    )
+
+
+async def handle_image_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle uncompressed image documents when sent for /barcode scanning."""
+    settings: Settings = context.bot_data["settings"]
+    if (
+        not _is_authorized(update, settings)
+        or not update.message
+        or not update.message.document
+        or not update.effective_user
+    ):
+        return
+
+    is_barcode_cmd, caption_text = _extract_barcode_caption(update.message.caption)
+    pending_text = _pop_active_barcode_pending(context, update.effective_user.id)
+    if not is_barcode_cmd and pending_text is None:
+        return
+
+    db: Database = context.bot_data["db"]
+    i18n: I18nService = context.bot_data["i18n"]
+    await update.message.chat.send_action(ChatAction.TYPING)
+
+    tg_file = await update.message.document.get_file()
+    raw_bytes = bytes(await tg_file.download_as_bytearray())
+    combined_consumption = " ".join(part for part in (pending_text, caption_text) if part).strip()
+    await _process_barcode_photo(
+        update=update,
+        settings=settings,
+        db=db,
+        i18n=i18n,
+        raw_bytes=raw_bytes,
+        consumption_text=combined_consumption,
     )
 
 

@@ -23,10 +23,12 @@ from app.telegram.callbacks import handle_callback_query
 from app.telegram.handlers import (
     cmd_auth,
     cmd_authcode,
+    cmd_barcode,
     cmd_profile,
     cmd_start,
     cmd_summary,
     cmd_today,
+    handle_image_document,
     handle_photo,
     handle_text,
     handle_voice_or_audio,
@@ -67,6 +69,7 @@ def build_telegram_application(
     app.add_handler(CallbackQueryHandler(handle_onboarding_callback), group=-1)
 
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("barcode", cmd_barcode))
     app.add_handler(CommandHandler("auth", cmd_auth))
     app.add_handler(CommandHandler("authcode", cmd_authcode))
     app.add_handler(CommandHandler("today", cmd_today))
@@ -75,6 +78,7 @@ def build_telegram_application(
 
     app.add_handler(CallbackQueryHandler(handle_callback_query))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(MessageHandler(filters.Document.IMAGE, handle_image_document))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice_or_audio))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 

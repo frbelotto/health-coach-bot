@@ -325,6 +325,7 @@ erDiagram
 | `app/ai/analyzer.py` | Multimodal meal analysis (`analyze_new_meal`, `refine_meal`) and Pillow EXIF/resize optimization. |
 | `app/ai/coach.py` | Conversational Health Coach (`run_coach_chat`, `generate_weekly_summary_text`), history trimming, and audio sanitization. |
 | `app/ai/prompts.py` | Dynamic prompt builders (`build_analyzer_system_prompt`, `build_coach_system_prompt`) with language injection. |
+| `app/barcode.py` | Local EAN/UPC decoding with `zxing-cpp` + Pillow, async Open Food Facts API v2 adapter, deterministic `MealAnalysisResult` builder, and text-only reference formatter for consumption scaling. |
 | `app/google_health/client.py` | Async `httpx2` client with automatic OAuth token refresh, 401 retry, `:batchDelete`, `reconcile`, and `dailyRollup`. |
 | `app/google_health/queries.py` | Parallel `asyncio.gather` aggregation across nutrition, hydration, steps, active energy, sleep, and exercise. |
 | `app/telegram/` | `onboarding.py` (group `-1` onboarding & regen gate), `handlers.py` (commands & media intake), `callbacks.py` (save, toggle, cancel, undo + rollback), `formatters.py` (HTML meal preview & profile), and `jobs.py` (scheduled tasks). |
@@ -336,6 +337,7 @@ erDiagram
 3. **Repository (`Database` in `app/db.py`):** Centralizes all SQL queries, `PRAGMA journal_mode=WAL`, foreign keys, and Fernet encryption/decryption behind typed async methods and dataclasses. *Why:* keeps SQL and encryption details out of Telegram and AI layers.
 4. **Strategy / Fallback (`ModelRole`, `FallbackModel`, & `IntentRoute`):** Agents select a `ModelRole` tier (`FAST` for intent routing, `/today` formatting, and onboarding parsing; `DEFAULT` for meal analysis/refinement and catalog translation; `COACH` for tool-calling Q&A and weekly summaries) while `FallbackModel` transparently retries ordered fallback models on quota/rate-limit/API errors; `classify_intent()` routes ambiguous messages to the appropriate downstream strategy (`log_entry`, `profile_update`, or `coach_chat`). *Why:* optimizes Free Tier quota usage across task complexity, preserves reliability, and keeps each AI agent focused on a single responsibility.
 5. **Draft State Machine (`meal_drafts`):** Drafts transition strictly through `active` → `saved` | `cancelled` | `expired`, with `granularity_mode` (`separated` | `grouped`) controlling how multi-item meals are written to Google Health. *Why:* ensures user confirmation before any external write and supports iterative refinement without duplicating entries.
+6. **Adapter (`app/barcode.py`):** Isolates `zxing-cpp` local image decoding and Open Food Facts API v2 JSON normalization (`BarcodeProduct` / `BarcodeLookupResult`) from Telegram handlers and Pydantic AI agents, converting external product payloads directly into `MealAnalysisResult` or text-only LLM reference context. *Why:* keeps the `/barcode` workflow stateless, zero-LLM for image decoding, and decoupled from external API schema quirks.
 
 ---
 
