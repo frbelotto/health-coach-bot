@@ -328,7 +328,7 @@ def test_agents_use_expected_model_roles(clean_provider_env: None) -> None:
     assert _model_name_of(router_agent.model) == "gpt-4o-mini"
     assert _model_name_of(onboarding_agent.model) == "gpt-4o-mini"
     assert _model_name_of(analyzer_agent.model) == "gpt-4.1-mini"
-    assert _model_name_of(translator_agent.model) == "gpt-4.1-mini"
+    assert _model_name_of(translator_agent.model) == "gpt-4o-mini"
     assert _model_name_of(coach_agent.model) == "gpt-4o"
 
 

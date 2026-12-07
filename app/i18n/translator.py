@@ -128,7 +128,7 @@ async def parse_onboarding_input(
 def create_catalog_translator_agent(settings: Settings) -> Agent[None, TranslatedCatalogs]:
     """Create the Pydantic AI agent that translates all UI catalogs in a single call."""
     return Agent(
-        model=build_model(settings, role=ModelRole.DEFAULT),
+        model=build_model(settings, role=ModelRole.FAST),
         output_type=TranslatedCatalogs,
         system_prompt=CATALOG_TRANSLATOR_SYSTEM_PROMPT,
         retries=2,

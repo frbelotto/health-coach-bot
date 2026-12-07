@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     )
     llm_fast_model: str = Field(
         default="",
-        description="Optional fast-tier model for routing, daily formatting, and onboarding parsing (reuses llm_model when empty)",
+        description="Optional fast-tier model for routing, daily formatting, onboarding parsing, and catalog translation (reuses llm_model when empty)",
     )
     llm_coach_model: str = Field(
         default="",

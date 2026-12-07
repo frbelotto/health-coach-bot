@@ -100,8 +100,8 @@ This guide walks through setting up **Mini Health Coach** from scratch on a VPS 
 
 Mini Health Coach routes AI tasks across **three logical model tiers** (`ModelRole`) to balance speed, reasoning quality, and Free Tier quota usage:
 
-- **`LLM_MODEL` (`DEFAULT` tier):** Meal analysis/refinement (`analyze_new_meal`, `refine_meal`) and one-time onboarding catalog translation.
-- **`LLM_FAST_MODEL` (`FAST` tier, optional):** High-frequency lightweight tasks (intent routing, `/today` summary formatting, and onboarding language/timezone parsing). Inherits `LLM_MODEL` if left empty.
+- **`LLM_MODEL` (`DEFAULT` tier):** Meal analysis/refinement (`analyze_new_meal`, `refine_meal`).
+- **`LLM_FAST_MODEL` (`FAST` tier, optional):** High-frequency lightweight tasks (intent routing, `/today` summary formatting, onboarding language/timezone parsing, and one-time onboarding catalog translation). Inherits `LLM_MODEL` if left empty.
 - **`LLM_COACH_MODEL` (`COACH` tier, optional):** Health Coach Q&A and `/summary` tool-calling agent. Inherits `LLM_MODEL` if left empty.
 - **`LLM_FALLBACK_MODELS`:** Ordered comma-separated list of fallback models tried automatically on `429` rate limits, quota exhaustion, or transient provider API errors.
 

@@ -44,7 +44,7 @@ Because Mini Health Coach is provider-agnostic, you can pair any supported provi
 
 | Capability | Used By (Tiers & Agents) | Requirement | Notes |
 | --- | --- | --- | --- |
-| **Structured Output** | `FAST` (`IntentRoute`, `OnboardingParseResult`), `DEFAULT` (`MealAnalysisResult`, `TranslatedCatalogs`) | **Required** | Needed for intent routing, meal parsing/refinement, and onboarding UI translation. |
+| **Structured Output** | `FAST` (`IntentRoute`, `OnboardingParseResult`, `TranslatedCatalogs`), `DEFAULT` (`MealAnalysisResult`) | **Required** | Needed for intent routing, meal parsing/refinement, and onboarding UI translation. |
 | **Tool Calling** | `COACH` (`fetch_daily_health_data`, `fetch_range_health_data`, `get_user_profile_context`, `update_user_profile_context`) | **Required** | Needed for `/summary`, Coach Q&A, and reading/updating your profile context. |
 | **Vision (`image/jpeg`)** | `DEFAULT` (`analyze_new_meal`) | **Required for meal photos** | Incoming Telegram photos are EXIF-normalized and resized (`<= 1280px` JPEG) before analysis. |
 | **Native Audio (`audio/ogg`)** | `FAST` (intent router), `DEFAULT` (meal analyzer/refiner), `COACH` (voice chat) | **Required for voice notes** | Telegram voice/audio notes are forwarded natively as `audio/ogg` without a separate transcription step. |
