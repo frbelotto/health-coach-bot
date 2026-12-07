@@ -7,14 +7,14 @@ from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ChatAction
 from telegram.ext import ApplicationHandlerStop, ContextTypes
 
 from app.config import Settings
 from app.db import Database
 from app.i18n.service import CatalogTranslatorFn, I18nService
 from app.i18n.translator import parse_onboarding_input
-from app.telegram.handlers import build_start_welcome_html
+from app.telegram.callbacks import answer_callback_safe
+from app.telegram.handlers import build_start_welcome_html, send_typing_safe
 from app.telegram.jobs import schedule_weekly_summary_job
 
 logger = logging.getLogger(__name__)
@@ -112,7 +112,7 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
             await update.message.reply_html(i18n.onboarding("non_text_reminder"))
             raise ApplicationHandlerStop
 
-        await update.message.chat.send_action(ChatAction.TYPING)
+        await send_typing_safe(update.message.chat)
         try:
             parsed = await parse_onboarding_input(
                 settings,
@@ -202,7 +202,7 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
     if not query:
         raise ApplicationHandlerStop
 
-    await query.answer()
+    await answer_callback_safe(query)
 
     # Configured instance waiting for background locale regeneration
     if i18n.is_configured:

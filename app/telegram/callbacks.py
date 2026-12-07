@@ -4,9 +4,10 @@ import html
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from app.ai.models import MealAnalysisResult
@@ -24,6 +25,22 @@ if TYPE_CHECKING:
     from app.telegram.retry_queue import RetryQueueService
 
 logger = logging.getLogger(__name__)
+
+
+async def answer_callback_safe(
+    query: Any,
+    text: str | None = None,
+    *,
+    show_alert: bool = False,
+) -> None:
+    """Acknowledge a callback query without aborting the handler on expiry or transient network errors."""
+    try:
+        if text is not None:
+            await query.answer(text, show_alert=show_alert)
+        else:
+            await query.answer()
+    except TelegramError as exc:
+        logger.warning("Failed to answer callback query: %s", exc)
 
 
 def build_draft_keyboard(
@@ -102,10 +119,10 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     user = update.effective_user
     if not user or settings.allowed_telegram_user_id <= 0 or user.id != settings.allowed_telegram_user_id:
-        await query.answer(i18n.msg("callbacks.unauthorized"), show_alert=True)
+        await answer_callback_safe(query, i18n.msg("callbacks.unauthorized"), show_alert=True)
         return
 
-    await query.answer()
+    await answer_callback_safe(query)
     action, _, target = query.data.partition(":")
 
     if action == "toggle":

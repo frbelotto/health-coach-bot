@@ -11,7 +11,7 @@ from typing import Any
 
 from telegram import Update
 from telegram.constants import ChatAction
-from telegram.error import BadRequest
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
 from app.ai.analyzer import analyze_new_meal, optimize_image_bytes, refine_meal
@@ -47,6 +47,14 @@ from app.telegram.retry_queue import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+async def send_typing_safe(chat: Any) -> None:
+    """Send a typing indicator on a best-effort basis without aborting message handling."""
+    try:
+        await chat.send_action(ChatAction.TYPING)
+    except TelegramError as exc:
+        logger.warning("Failed to send typing action: %s", exc)
 
 
 def _is_authorized(update: Update, settings: Settings) -> bool:
@@ -216,7 +224,7 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     gh_client: GoogleHealthClient = context.bot_data["gh_client"]
     i18n: I18nService = context.bot_data["i18n"]
-    await update.message.chat.send_action(ChatAction.TYPING)
+    await send_typing_safe(update.message.chat)
     today = datetime.now(i18n.tz).date()
     try:
         summary = await get_daily_summary(gh_client, target_date=today, tz=i18n.tz)
@@ -254,7 +262,7 @@ async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not _is_authorized(update, settings) or not update.message or not update.effective_user:
         return
 
-    await update.message.chat.send_action(ChatAction.TYPING)
+    await send_typing_safe(update.message.chat)
     deps = _get_deps(context, update.effective_user.id)
 
     async def _run_summary(is_retry: bool) -> None:
@@ -577,7 +585,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     db: Database = context.bot_data["db"]
     i18n: I18nService = context.bot_data["i18n"]
-    await update.message.chat.send_action(ChatAction.TYPING)
+    await send_typing_safe(update.message.chat)
 
     photo = update.message.photo[-1]
     tg_file = await photo.get_file()
@@ -656,7 +664,7 @@ async def handle_image_document(update: Update, context: ContextTypes.DEFAULT_TY
 
     db: Database = context.bot_data["db"]
     i18n: I18nService = context.bot_data["i18n"]
-    await update.message.chat.send_action(ChatAction.TYPING)
+    await send_typing_safe(update.message.chat)
 
     tg_file = await update.message.document.get_file()
     raw_bytes = bytes(await tg_file.download_as_bytearray())
@@ -684,7 +692,7 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
 
     db: Database = context.bot_data["db"]
     i18n: I18nService = context.bot_data["i18n"]
-    await update.message.chat.send_action(ChatAction.TYPING)
+    await send_typing_safe(update.message.chat)
 
     tg_file = await voice.get_file()
     audio_bytes = bytes(await tg_file.download_as_bytearray())
@@ -776,7 +784,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     db: Database = context.bot_data["db"]
     i18n: I18nService = context.bot_data["i18n"]
-    await update.message.chat.send_action(ChatAction.TYPING)
+    await send_typing_safe(update.message.chat)
     now_local = datetime.now(i18n.tz)
 
     active_draft = await db.get_active_meal_draft(update.effective_user.id)

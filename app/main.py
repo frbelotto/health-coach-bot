@@ -5,10 +5,12 @@ import contextlib
 import logging
 
 import uvicorn
+from telegram.error import NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
+    ContextTypes,
     MessageHandler,
     filters,
 )
@@ -52,6 +54,15 @@ logging.getLogger("httpx2").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
+async def _handle_telegram_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log unhandled Telegram update errors cleanly, keeping transient network blips concise."""
+    err = context.error
+    if isinstance(err, (NetworkError, TimedOut)):
+        logger.warning("Transient Telegram network error while processing update: %s", err)
+        return
+    logger.error("Unhandled exception while processing Telegram update %r", update, exc_info=err)
+
+
 def build_telegram_application(
     settings: Settings,
     db: Database,
@@ -84,6 +95,7 @@ def build_telegram_application(
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice_or_audio))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
+    app.add_error_handler(_handle_telegram_error)
     register_jobs(app, settings, i18n)
     return app
 
