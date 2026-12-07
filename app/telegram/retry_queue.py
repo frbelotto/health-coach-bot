@@ -30,13 +30,16 @@ AI_RETRY_MAX_CONCURRENCY: int = 3
 
 RetryOperation = Callable[[bool], Awaitable[str | None]]
 
-_A_TAG_RE = re.compile(r'<a\s+href="([^"]+)"[^>]*>(.*?)</a>', re.IGNORECASE | re.DOTALL)
+_A_TAG_RE = re.compile(
+    r"""<a\s+href=(["'])([^"']+)\1[^>]*>(.*?)</a>""",
+    re.IGNORECASE | re.DOTALL,
+)
 _ANY_TAG_RE = re.compile(r"<[^>]+>")
 
 
 def html_to_plain_text(html_text: str) -> str:
     """Convert Telegram HTML into readable plain text while preserving link URLs."""
-    return html.unescape(_ANY_TAG_RE.sub("", _A_TAG_RE.sub(r"\2 (\1)", html_text)))
+    return html.unescape(_ANY_TAG_RE.sub("", _A_TAG_RE.sub(r"\3 (\2)", html_text)))
 
 
 async def send_message_safe(

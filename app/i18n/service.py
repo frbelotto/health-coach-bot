@@ -17,8 +17,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel, field_validator
 from telegram import BotCommand
 
+from app.ai.factory import ModelRole
 from app.config import Settings
 from app.i18n.translator import translate_all_catalogs
+
+_DEFAULT_TRANSLATE_ALL_CATALOGS = translate_all_catalogs
 
 logger = logging.getLogger(__name__)
 
@@ -81,11 +84,14 @@ def is_english_code(language_code: str) -> bool:
 def _extract_format_fields(text: str) -> set[str] | None:
     """Extract `.format(...)` placeholder field names, returning None on syntax errors."""
     try:
-        return {
-            field_name
-            for _, field_name, _, _ in Formatter().parse(text)
-            if field_name is not None
-        }
+        fields: set[str] = set()
+        for _, field_name, format_spec, conversion in Formatter().parse(text):
+            if field_name is None:
+                continue
+            if not field_name or format_spec or conversion:
+                return None
+            fields.add(field_name)
+        return fields
     except ValueError:
         return None
 
@@ -93,13 +99,55 @@ def _extract_format_fields(text: str) -> set[str] | None:
 _TELEGRAM_HTML_TAGS = frozenset(
     {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "blockquote"}
 )
-_TAG_TOKEN_RE = re.compile(r"<(/?)([a-z]+)(\s+[^<>]*)?>")
-_A_HREF_ATTR_RE = re.compile(r'^\s+href="[^"<>]+"$')
+_TAG_TOKEN_RE = re.compile(r"<(/?)([a-zA-Z]+)(\s+[^<>]*)?>")
+_A_HREF_ATTR_RE = re.compile(
+    r"""^\s+href\s*=\s*(?:"[^"<>]+"|'[^'<>]+')\s*$""",
+    re.IGNORECASE,
+)
+
+_UNTRANSLATED_STOPWORDS = frozenset(
+    {
+        "kcal",
+        "ml",
+        "mg",
+        "kg",
+        "km",
+        "min",
+        "bpm",
+        "hrv",
+        "bmi",
+        "vo",
+        "oauth",
+        "google",
+        "health",
+        "mini",
+        "coach",
+        "tailscale",
+        "ean",
+        "ref",
+    }
+)
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_PLACEHOLDER_STRIP_RE = re.compile(r"\{[^}]+\}")
+_SLASH_CMD_STRIP_RE = re.compile(r"/[a-zA-Z_]+")
+_ASCII_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 
 
 def _contains_telegram_html(text: str) -> bool:
     """Return True when the template contains at least one Telegram HTML tag."""
-    return any(match.group(2) in _TELEGRAM_HTML_TAGS for match in _TAG_TOKEN_RE.finditer(text))
+    return any(
+        match.group(2).lower() in _TELEGRAM_HTML_TAGS
+        for match in _TAG_TOKEN_RE.finditer(text)
+    )
+
+
+def _count_anchor_tags(text: str) -> int:
+    """Count opening `<a>` tags in a template or candidate string."""
+    return sum(
+        1
+        for match in _TAG_TOKEN_RE.finditer(text)
+        if not match.group(1) and match.group(2).lower() == "a"
+    )
 
 
 def _is_valid_telegram_html(text: str) -> bool:
@@ -113,7 +161,8 @@ def _is_valid_telegram_html(text: str) -> bool:
         match = _TAG_TOKEN_RE.match(text, idx)
         if not match:
             return False
-        closing, tag, attrs = match.groups()
+        closing, raw_tag, attrs = match.groups()
+        tag = raw_tag.lower()
         if tag not in _TELEGRAM_HTML_TAGS:
             return False
         if closing == "/":
@@ -131,6 +180,44 @@ def _is_valid_telegram_html(text: str) -> bool:
     return len(stack) == 0
 
 
+def _diagnose_translation_issue(candidate: Any, base_text: str) -> str | None:
+    """Return a concise failure reason when candidate is invalid, or None if valid."""
+    if not isinstance(candidate, str) or not candidate.strip():
+        return "missing or empty"
+    expected_fields = _extract_format_fields(base_text)
+    candidate_fields = _extract_format_fields(candidate)
+    if candidate_fields is None:
+        return "invalid .format() syntax"
+    if candidate_fields != expected_fields:
+        return (
+            f"placeholder mismatch (expected {sorted(expected_fields or ())}, "
+            f"got {sorted(candidate_fields)})"
+        )
+    if _contains_telegram_html(base_text):
+        if not _is_valid_telegram_html(candidate):
+            return "invalid Telegram HTML tags"
+        expected_anchors = _count_anchor_tags(base_text)
+        if expected_anchors > 0 and _count_anchor_tags(candidate) != expected_anchors:
+            return f"anchor tag count mismatch (expected {expected_anchors})"
+    return None
+
+
+def _looks_untranslated(candidate: str, base_text: str) -> bool:
+    """Detect non-English catalog entries returned verbatim in English."""
+    if candidate.strip() != base_text.strip():
+        return False
+    stripped = _HTML_TAG_STRIP_RE.sub(" ", base_text)
+    stripped = _PLACEHOLDER_STRIP_RE.sub(" ", stripped)
+    stripped = _SLASH_CMD_STRIP_RE.sub(" ", stripped)
+    stripped = re.sub(r"\bOpen Food Facts\b", " ", stripped)
+    prose_words = [
+        word
+        for word in _ASCII_WORD_RE.findall(stripped)
+        if word.lower() not in _UNTRANSLATED_STOPWORDS
+    ]
+    return len(prose_words) >= 2
+
+
 def _validate_catalog(
     translated: dict[str, str],
     template: dict[str, str],
@@ -140,28 +227,60 @@ def _validate_catalog(
     validated: dict[str, str] = {}
     for key, base_text in template.items():
         candidate = translated.get(key)
-        expected_fields = _extract_format_fields(base_text)
-        candidate_fields = _extract_format_fields(candidate) if isinstance(candidate, str) else None
-        html_ok = (
-            isinstance(candidate, str)
-            and ((not _contains_telegram_html(base_text)) or _is_valid_telegram_html(candidate))
-        )
-        if (
-            isinstance(candidate, str)
-            and candidate.strip()
-            and candidate_fields is not None
-            and candidate_fields == expected_fields
-            and html_ok
-        ):
+        issue = _diagnose_translation_issue(candidate, base_text)
+        if issue is None:
+            assert isinstance(candidate, str)
             validated[key] = candidate
         else:
             logger.warning(
-                "Invalid or missing translation for %s.%s; falling back to English template.",
+                "Invalid or missing translation for %s.%s (%s); falling back to English template.",
                 catalog_name,
                 key,
+                issue,
             )
             validated[key] = base_text
     return validated
+
+
+def _has_invalid_entries(translated: dict[str, str], template: dict[str, str]) -> bool:
+    """Return True if any entry in a catalog fails hard validation."""
+    return any(
+        _diagnose_translation_issue(translated.get(key), base_text) is not None
+        for key, base_text in template.items()
+    )
+
+
+def _collect_repair_entries(
+    translated: dict[str, str],
+    template: dict[str, str],
+    catalog_name: str,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Collect failed or seemingly untranslated entries and diagnostic hints for targeted retry."""
+    subset: dict[str, str] = {}
+    hints: dict[str, str] = {}
+    for key, base_text in template.items():
+        candidate = translated.get(key)
+        issue = _diagnose_translation_issue(candidate, base_text)
+        if issue is not None:
+            subset[key] = base_text
+            hints[f"{catalog_name}.{key}"] = issue
+        elif isinstance(candidate, str) and _looks_untranslated(candidate, base_text):
+            subset[key] = base_text
+            hints[f"{catalog_name}.{key}"] = "appears untranslated (identical to English)"
+    return subset, hints
+
+
+def _merge_repaired(
+    original: dict[str, str],
+    repaired: dict[str, str],
+    retry_subset: dict[str, str],
+) -> dict[str, str]:
+    """Merge valid repaired entries into the original catalog without clobbering good entries."""
+    merged = dict(original)
+    for key, base_text in retry_subset.items():
+        if key in repaired and _diagnose_translation_issue(repaired[key], base_text) is None:
+            merged[key] = repaired[key]
+    return merged
 
 
 def _restrict_path_permissions(path: Path, mode: int) -> None:
@@ -302,6 +421,17 @@ class I18nService:
         ):
             return False
 
+        if not is_english_code(language_code) and (
+            _has_invalid_entries(loaded_buttons, self._base_buttons)
+            or _has_invalid_entries(loaded_commands, self._base_commands)
+            or _has_invalid_entries(loaded_messages, self._base_messages)
+        ):
+            logger.warning(
+                "Persisted locale %s contains invalid HTML or placeholder entries; scheduling regeneration.",
+                language_code,
+            )
+            return False
+
         self._buttons = _validate_catalog(loaded_buttons, self._base_buttons, "buttons")
         self._commands = _validate_catalog(loaded_commands, self._base_commands, "commands")
         self._messages = _validate_catalog(loaded_messages, self._base_messages, "messages")
@@ -371,6 +501,53 @@ class I18nService:
                 commands=self._base_commands,
                 messages=self._base_messages,
             )
+            retry_buttons, button_hints = _collect_repair_entries(
+                raw_buttons, self._base_buttons, "buttons"
+            )
+            retry_commands, command_hints = _collect_repair_entries(
+                raw_commands, self._base_commands, "commands"
+            )
+            retry_messages, message_hints = _collect_repair_entries(
+                raw_messages, self._base_messages, "messages"
+            )
+            repair_hints = {**button_hints, **command_hints, **message_hints}
+            if repair_hints:
+                logger.warning(
+                    "Targeted i18n repair retry triggered for %s keys: %s",
+                    language_code,
+                    ", ".join(sorted(repair_hints)),
+                )
+                try:
+                    if translator is None and translate_fn is _DEFAULT_TRANSLATE_ALL_CATALOGS:
+                        rep_buttons, rep_commands, rep_messages = await translate_all_catalogs(
+                            settings,
+                            language_code=language_code,
+                            language_name=language_name,
+                            buttons=retry_buttons,
+                            commands=retry_commands,
+                            messages=retry_messages,
+                            repair_hints=repair_hints,
+                            role=ModelRole.DEFAULT,
+                        )
+                    else:
+                        rep_buttons, rep_commands, rep_messages = await translate_fn(
+                            settings,
+                            language_code=language_code,
+                            language_name=language_name,
+                            buttons=retry_buttons,
+                            commands=retry_commands,
+                            messages=retry_messages,
+                        )
+                    raw_buttons = _merge_repaired(raw_buttons, rep_buttons, retry_buttons)
+                    raw_commands = _merge_repaired(raw_commands, rep_commands, retry_commands)
+                    raw_messages = _merge_repaired(raw_messages, rep_messages, retry_messages)
+                except Exception as exc:
+                    logger.warning(
+                        "Targeted i18n repair retry failed for %s (%s); keeping valid partial translations.",
+                        language_code,
+                        exc,
+                    )
+
             buttons = _validate_catalog(raw_buttons, self._base_buttons, "buttons")
             commands = _validate_catalog(raw_commands, self._base_commands, "commands")
             messages = _validate_catalog(raw_messages, self._base_messages, "messages")

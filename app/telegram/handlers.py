@@ -396,6 +396,11 @@ async def _reply_html_safe(message: Any, html_text: str, **kwargs: Any) -> Any:
         return await message.reply_text(_html_to_plain_text(html_text), **kwargs)
 
 
+def _build_html_link(url: str, label: str) -> str:
+    """Build an escaped Telegram HTML anchor tag without exposing markup to translation."""
+    return f'<a href="{html.escape(url, quote=True)}">{html.escape(label)}</a>'
+
+
 async def _process_barcode_photo(
     *,
     update: Update,
@@ -417,6 +422,7 @@ async def _process_barcode_photo(
         barcode,
         user_agent=settings.openfoodfacts_user_agent,
         language=i18n.language_code,
+        fallback_product_name=i18n.msg("barcode.unknown_product", barcode=barcode),
     )
     if lookup.status == BarcodeLookupStatus.NOT_FOUND:
         await _reply_html_safe(
@@ -424,8 +430,14 @@ async def _process_barcode_photo(
             i18n.msg(
                 "barcode.not_found",
                 barcode=html.escape(barcode),
-                product_url=html.escape(lookup.product_url),
-                contribute_url=html.escape(lookup.contribute_url),
+                product_link=_build_html_link(
+                    lookup.product_url,
+                    i18n.msg("barcode.link_open_product"),
+                ),
+                contribute_link=_build_html_link(
+                    lookup.contribute_url,
+                    i18n.msg("barcode.link_how_to_contribute"),
+                ),
             ),
             disable_web_page_preview=True,
         )
@@ -438,8 +450,14 @@ async def _process_barcode_photo(
                 "barcode.incomplete_nutrition",
                 barcode=html.escape(barcode),
                 product_name=html.escape(lookup.product_name or barcode),
-                product_url=html.escape(lookup.product_url),
-                contribute_url=html.escape(lookup.contribute_url),
+                product_link=_build_html_link(
+                    lookup.product_url,
+                    i18n.msg("barcode.link_edit_product"),
+                ),
+                contribute_link=_build_html_link(
+                    lookup.contribute_url,
+                    i18n.msg("barcode.link_how_to_contribute"),
+                ),
             ),
             disable_web_page_preview=True,
         )
@@ -488,7 +506,7 @@ async def _process_barcode_photo(
         )
         return
 
-    analysis = build_meal_analysis_from_product(lookup.product, now_local=now_local)
+    analysis = build_meal_analysis_from_product(lookup.product, now_local=now_local, i18n=i18n)
     await _send_new_draft_preview(
         update=update,
         context=context,

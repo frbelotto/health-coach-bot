@@ -33,6 +33,7 @@ from app.db import Database
 from app.google_health.models import MealType
 from app.i18n.service import I18nService, _is_valid_telegram_html, _validate_catalog
 from app.telegram.handlers import cmd_barcode, handle_image_document, handle_photo
+from app.telegram.retry_queue import html_to_plain_text
 
 
 def _make_ean13_png_bytes(code: str = "7891000100103") -> bytes:
@@ -593,6 +594,8 @@ def test_telegram_html_validation_and_catalog_fallback(tmp_path: Path) -> None:
             continue  # Plain-text placeholder <oauth_code>
         assert _is_valid_telegram_html(base_text), f"Base template {key} has invalid Telegram HTML"
 
+    assert _is_valid_telegram_html("<a href='https://example.com'>Link</a>") is True
+    assert _is_valid_telegram_html("<B>ok</B>") is True
     assert _is_valid_telegram_html('<a href="{product_url}"') is False
     assert _is_valid_telegram_html("<i>unclosed") is False
     assert _is_valid_telegram_html("<b><i>mismatched</b></i>") is False
@@ -600,18 +603,47 @@ def test_telegram_html_validation_and_catalog_fallback(tmp_path: Path) -> None:
 
     base_catalog = {
         "barcode.not_found": i18n._base_messages["barcode.not_found"],  # noqa: SLF001
+        "auth.instructions": i18n._base_messages["auth.instructions"],  # noqa: SLF001
         "auth.code_usage": i18n._base_messages["auth.code_usage"],  # noqa: SLF001
     }
     corrupted_translated = {
         "barcode.not_found": (
-            '🔎 Código <code>{barcode}</code> não encontrado.\n'
-            '<a href="{product_url}"Página</a> • <a href="{contribute_url}">Contribuir</a>'
+            "🔎 Código <code>{barcode}</code> não encontrado.\n"
+            "• {product_link}\n• {contribute_link}\n<i>sem fechar"
+        ),
+        "auth.instructions": (
+            "🔐 <b>Conectar</b>\n\n"
+            '[Autorizar via Tailscale]({tailscale_url})\n'
+            '<a href="{google_url}">Autorizar com Google</a>\n'
+            "<code>/authcode SEU_CODIGO</code>"
         ),
         "auth.code_usage": "Uso: /authcode <codigo_oauth>",
     }
     validated = _validate_catalog(corrupted_translated, base_catalog, "messages")
     assert validated["barcode.not_found"] == base_catalog["barcode.not_found"]
+    assert validated["auth.instructions"] == base_catalog["auth.instructions"]
     assert validated["auth.code_usage"] == "Uso: /authcode <codigo_oauth>"
+
+    broken_href_catalog = {
+        "auth.instructions": i18n._base_messages["auth.instructions"],  # noqa: SLF001
+    }
+    broken_href_translated = {
+        "auth.instructions": (
+            "🔐 <b>Conectar</b>\n"
+            '<a href="{tailscale_url}"Tailscale</a>\n'
+            '<a href="{google_url}">Google</a>\n'
+            "<i>info</i> <code>/authcode SEU_CODIGO</code>"
+        ),
+    }
+    assert (
+        _validate_catalog(broken_href_translated, broken_href_catalog, "messages")["auth.instructions"]
+        == broken_href_catalog["auth.instructions"]
+    )
+
+    assert (
+        html_to_plain_text("<a href='https://example.com'>Abrir</a> e <a href=\"https://x.test\">Ver</a>")
+        == "Abrir (https://example.com) e Ver (https://x.test)"
+    )
 
 
 @pytest.mark.asyncio
@@ -665,3 +697,138 @@ async def test_barcode_reply_html_safe_falls_back_to_plain_text_on_bad_request(
     assert "7891000100103" in plain_msg
     assert "https://world.openfoodfacts.org/product/7891000100103" in plain_msg
     assert "https://world.openfoodfacts.org/contribute" in plain_msg
+
+
+@pytest.mark.asyncio
+async def test_localized_barcode_pt_br_replies_and_found_preview(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify pt-BR localized /barcode replies for NOT_FOUND, INCOMPLETE_NUTRITION, and FOUND."""
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path)
+    await db.init()
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+
+    pt_buttons = {k: f"[pt-BR] {v}" for k, v in i18n._base_buttons.items()}  # noqa: SLF001
+    pt_commands = {k: f"[pt-BR] {v}" for k, v in i18n._base_commands.items()}  # noqa: SLF001
+    pt_messages = {k: f"[pt-BR] {v}" for k, v in i18n._base_messages.items()}  # noqa: SLF001
+    pt_messages.update(
+        {
+            "barcode.link_open_product": "Abrir página do produto",
+            "barcode.link_edit_product": "Editar no Open Food Facts",
+            "barcode.link_how_to_contribute": "Como contribuir",
+            "barcode.unknown_product": "Produto {barcode}",
+            "barcode.ref_note": (
+                "Open Food Facts (EAN {barcode}) | "
+                "Ref./100{unit}: {calories} kcal, P:{protein}g C:{carbs}g G:{fat}g"
+            ),
+            "barcode.pkg_note": "Emb.: {quantity}",
+            "barcode.not_found": (
+                "🔎 Código de barras <code>{barcode}</code> não foi encontrado no Open Food Facts.\n\n"
+                "Você pode adicioná-lo pelo app Open Food Facts ou aqui:\n"
+                "• {product_link}\n"
+                "• {contribute_link}\n\n"
+                "💡 <i>Enquanto isso, envie uma foto da tabela nutricional "
+                "(com quanto consumiu) para registrar via IA.</i>"
+            ),
+            "barcode.incomplete_nutrition": (
+                "⚠️ O produto <b>{product_name}</b> (<code>{barcode}</code>) existe no Open Food Facts, "
+                "mas não possui tabela nutricional completa.\n\n"
+                "Você pode completá-lo aqui:\n"
+                "• {product_link}\n"
+                "• {contribute_link}\n\n"
+                "💡 <i>Enquanto isso, envie uma foto da tabela nutricional "
+                "(com quanto consumiu) para registrar via IA.</i>"
+            ),
+        }
+    )
+    await i18n.complete_onboarding(
+        settings,
+        language_code="pt-BR",
+        language_name="Português (Brasil)",
+        iana_timezone="America/Sao_Paulo",
+        translator=AsyncMock(return_value=(pt_buttons, pt_commands, pt_messages)),
+    )
+
+    png_file = SimpleNamespace(
+        download_as_bytearray=AsyncMock(return_value=bytearray(_make_ean13_png_bytes("7891000100103")))
+    )
+    ctx = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
+
+    # 1. NOT_FOUND in pt-BR
+    not_found_fetch = AsyncMock(
+        return_value=BarcodeLookupResult(
+            status=BarcodeLookupStatus.NOT_FOUND,
+            barcode="7891000100103",
+            product_url="https://world.openfoodfacts.org/product/7891000100103",
+        )
+    )
+    monkeypatch.setattr("app.telegram.handlers.fetch_openfoodfacts_product", not_found_fetch)
+    reply_html = AsyncMock(return_value=SimpleNamespace(message_id=10))
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=555),
+        effective_chat=SimpleNamespace(id=555),
+        message=SimpleNamespace(
+            photo=[SimpleNamespace(get_file=AsyncMock(return_value=png_file))],
+            caption="/barcode",
+            chat=SimpleNamespace(send_action=AsyncMock()),
+            reply_html=reply_html,
+            reply_text=AsyncMock(),
+        ),
+    )
+    await handle_photo(update, ctx)
+    assert not_found_fetch.await_args.kwargs["fallback_product_name"] == "Produto 7891000100103"
+    nf_html = reply_html.await_args.args[0]
+    assert _is_valid_telegram_html(nf_html)
+    assert "não foi encontrado no Open Food Facts" in nf_html
+    assert (
+        '<a href="https://world.openfoodfacts.org/product/7891000100103">Abrir página do produto</a>'
+        in nf_html
+    )
+    assert '<a href="https://world.openfoodfacts.org/contribute">Como contribuir</a>' in nf_html
+
+    # 2. INCOMPLETE_NUTRITION in pt-BR
+    monkeypatch.setattr(
+        "app.telegram.handlers.fetch_openfoodfacts_product",
+        AsyncMock(
+            return_value=BarcodeLookupResult(
+                status=BarcodeLookupStatus.INCOMPLETE_NUTRITION,
+                barcode="7891000100103",
+                product_name="Produto 7891000100103",
+                product_url="https://world.openfoodfacts.org/product/7891000100103",
+            )
+        ),
+    )
+    reply_html.reset_mock()
+    await handle_photo(update, ctx)
+    inc_html = reply_html.await_args.args[0]
+    assert _is_valid_telegram_html(inc_html)
+    assert "Produto 7891000100103" in inc_html
+    assert "não possui tabela nutricional completa" in inc_html
+    assert (
+        '<a href="https://world.openfoodfacts.org/product/7891000100103">Editar no Open Food Facts</a>'
+        in inc_html
+    )
+
+    # 3. FOUND in pt-BR -> localized confidence_note in deterministic draft
+    monkeypatch.setattr(
+        "app.telegram.handlers.fetch_openfoodfacts_product",
+        AsyncMock(
+            return_value=BarcodeLookupResult(
+                status=BarcodeLookupStatus.FOUND,
+                barcode="7891000100103",
+                product=_sample_product(),
+                product_name="Iogurte Natural",
+                product_url="https://world.openfoodfacts.org/product/7891000100103",
+            )
+        ),
+    )
+    reply_html.reset_mock()
+    await handle_photo(update, ctx)
+    draft = await db.get_active_meal_draft(555)
+    assert draft is not None
+    parsed = MealAnalysisResult.model_validate_json(draft.draft_json)
+    assert "Ref./100g:" in parsed.confidence_note
+    assert "Emb.: 170 g" in parsed.confidence_note
+    assert "Emb.: 170 g" in reply_html.await_args.args[0]
