@@ -22,7 +22,7 @@ from app.i18n.translator import translate_all_catalogs
 logger = logging.getLogger(__name__)
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
-COMMAND_ORDER = ("start", "auth", "authcode", "today", "summary", "profile")
+COMMAND_ORDER = ("start", "barcode", "auth", "authcode", "today", "summary", "profile")
 
 CatalogTranslatorFn = Callable[..., Awaitable[tuple[dict[str, str], dict[str, str], dict[str, str]]]]
 

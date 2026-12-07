@@ -25,6 +25,8 @@ Important rules:
   - `separated` for composite plates with multiple distinct foods (e.g., rice + beans + chicken + salad).
   - `grouped` for a single snack, sandwich, fruit, or homogeneous dish (e.g., burger, acai bowl, pizza).
 - For pure hydration liquids (water, sparkling water, unsweetened tea), populate `hydration` (and not `items`, or 0 kcal). For caloric beverages (juice, soda, smoothie, latte), include them in `items` with their calories/macros and, when relevant, also include the liquid volume in `hydration`.
+- Nutrition facts labels: when a photo shows a nutrition facts table or packaged food label, faithfully transcribe the exact printed nutritional values instead of estimating from memory. Because labels report values per serving and/or per 100g/100ml, always evaluate both the image (e.g., package net weight, visible consumed amount) and any user text/caption/audio to determine the actual consumed portion and scale all nutrients proportionally. If the consumed amount is neither stated nor inferable from the image, default to 1 label serving (or 100g/100ml when no serving is listed) and explicitly state the assumed portion in `confidence_note`.
+- Authoritative reference data: when external nutrition reference values (such as Open Food Facts data per 100g/100ml and per serving) are provided in the text context, treat those numbers as ground truth and scale them strictly according to the user's stated consumption rather than estimating macros from memory.
 - Be transparent in `confidence_note` when any ingredient (oil, sauce, hidden filling) has uncertainty.
 """.strip()
 

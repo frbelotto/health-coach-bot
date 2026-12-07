@@ -79,6 +79,12 @@ class Settings(BaseSettings):
     draft_ttl_minutes: int = Field(default=30, ge=5, le=180)
     coach_history_limit: int = Field(default=14, ge=2, le=40)
 
+    # Barcode & Open Food Facts
+    openfoodfacts_user_agent: str = Field(
+        default="MiniHealthCoach/0.1 (https://github.com/frbelotto/health-coach-bot)",
+        description="User-Agent header sent to Open Food Facts API v2",
+    )
+
     @model_validator(mode="before")
     @classmethod
     def _capture_provider_env(cls, data: Any) -> Any:

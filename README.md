@@ -4,7 +4,8 @@ A private, single-user personal health assistant on **Telegram**, integrated wit
 
 ## Highlights
 
-- **Multimodal Meal & Hydration Logging:** Send a meal photo, voice message, or text description to estimate calories, macronutrients, and hydration. Photos are automatically EXIF-normalized and resized (`1280px` max side) to reduce token usage.
+- **Multimodal Meal & Hydration Logging:** Send a meal or nutrition-label photo, voice message, or text description to estimate calories, macronutrients, and hydration. Photos are automatically EXIF-normalized and resized (`1280px` max side) to reduce token usage.
+- **Stateless Barcode Lookup (`/barcode`):** Send `/barcode` with a product barcode photo (or uncompressed image document) to decode EAN/UPC locally via `zxing-cpp` + `Pillow` (zero image tokens sent to the LLM) and fetch official nutrition facts from **Open Food Facts API v2**. Optionally include how much you consumed so the LLM scales only the official numbers.
 - **Interactive Preview & Conversational Refinement:** Every AI-parsed entry creates a draft with inline buttons (**Save to Google Health**, **Toggle Split/Merge**, **Cancel**) and supports follow-up text or voice refinements (portions, ingredients, timestamp, meal type).
 - **Atomic Rollback & Post-Save Undo:** If a multi-entry save partially fails, already-created Google Health records are automatically rolled back via `:batchDelete`. Saved entries also include an inline **Undo** button.
 - **Data-Backed Health Coach:** Ask questions about your nutrition, hydration, steps, active energy, workouts, and sleep. The Coach queries Google Health API v4 in parallel and maintains a sanitized short-term conversation window in SQLite alongside an optional user profile (`/profile`).
@@ -21,15 +22,16 @@ A private, single-user personal health assistant on **Telegram**, integrated wit
 | **Bot Interface** | `python-telegram-bot` (long polling + `JobQueue`) |
 | **AI Orchestration** | `pydantic-ai-slim` (multi-provider clients, 3-tier `ModelRole` routing, `FallbackModel`, structured outputs, async tools) |
 | **OAuth Server** | FastAPI + Uvicorn (bound to loopback `127.0.0.1:8080`) |
-| **HTTP Client** | `httpx2` (async Google Health API v4 & OAuth2 client) |
+| **HTTP Client** | `httpx2` (async Google Health API v4, OAuth2, & Open Food Facts API v2 client) |
 | **Persistence & Security** | SQLite (WAL mode via `aiosqlite`), `cryptography` (Fernet), Pydantic `SecretStr` |
-| **Image Processing** | Pillow (EXIF transpose & JPEG optimization) |
+| **Image & Barcode** | Pillow (EXIF transpose & JPEG optimization), `zxing-cpp` (local EAN/UPC decoding) |
 
 ## Telegram Commands
 
 | Command | Description | AI Consumed |
 | --- | --- | --- |
 | `/start` | Display welcome message and available commands | No |
+| `/barcode` | Decode a product barcode photo locally and fetch nutrition facts from Open Food Facts | Optional (only if consumption text is provided) |
 | `/auth` | Generate Google Health OAuth 2.0 authorization links | No |
 | `/authcode <code>` | Exchange a manual OAuth authorization code (headless fallback) | No |
 | `/today` | Show today's AI-formatted nutrition, hydration, steps, active energy, sleep, and exercise summary | Yes |

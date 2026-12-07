@@ -226,6 +226,6 @@ def test_telegram_app_registers_expected_commands_and_onboarding_gate(tmp_path: 
         if isinstance(handler, CommandHandler)
         for cmd in handler.commands
     }
-    assert {"start", "auth", "authcode", "today", "summary", "profile"} == registered_commands
+    assert {"start", "barcode", "auth", "authcode", "today", "summary", "profile"} == registered_commands
     assert -1 in app.handlers
     assert len(app.handlers[-1]) == 2
