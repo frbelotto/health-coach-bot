@@ -4,8 +4,10 @@ import html
 import logging
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from app.ai.models import MealAnalysisResult
@@ -19,7 +21,26 @@ from app.google_health.models import (
 from app.i18n.service import I18nService
 from app.telegram.formatters import format_meal_preview
 
+if TYPE_CHECKING:
+    from app.telegram.retry_queue import RetryQueueService
+
 logger = logging.getLogger(__name__)
+
+
+async def answer_callback_safe(
+    query: Any,
+    text: str | None = None,
+    *,
+    show_alert: bool = False,
+) -> None:
+    """Acknowledge a callback query without aborting the handler on expiry or transient network errors."""
+    try:
+        if text is not None:
+            await query.answer(text, show_alert=show_alert)
+        else:
+            await query.answer()
+    except TelegramError as exc:
+        logger.warning("Failed to answer callback query: %s", exc)
 
 
 def build_draft_keyboard(
@@ -98,11 +119,12 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     user = update.effective_user
     if not user or settings.allowed_telegram_user_id <= 0 or user.id != settings.allowed_telegram_user_id:
-        await query.answer(i18n.msg("callbacks.unauthorized"), show_alert=True)
+        await answer_callback_safe(query, i18n.msg("callbacks.unauthorized"), show_alert=True)
         return
 
-    await query.answer()
+    await answer_callback_safe(query)
     action, _, target = query.data.partition(":")
+    logger.info("Callback action=%s target=%s (user=%s)", action, target, user.id)
 
     if action == "toggle":
         try:
@@ -287,3 +309,28 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             return
 
         await query.edit_message_text(i18n.msg("callbacks.undo_success"))
+        return
+
+    if action == "cancel_retry":
+        retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
+        cancelled = await retry_queue.cancel_task(target, user.id) if retry_queue else False
+        if cancelled:
+            await query.edit_message_text(i18n.msg("ai_retry.cancelled"))
+        else:
+            await query.edit_message_text(i18n.msg("ai_retry.already_finished"))
+        return
+
+    if action == "retry_now":
+        retry_queue = context.bot_data.get("retry_queue")
+        if not retry_queue or not retry_queue.can_trigger_manual(target, user.id):
+            await query.edit_message_text(i18n.msg("ai_retry.already_finished"))
+            return
+        await query.edit_message_text(i18n.msg("ai_retry.retrying_now"), reply_markup=None)
+        await retry_queue.execute_task(
+            target,
+            bot=context.bot,
+            job_queue=context.job_queue,
+            i18n=i18n,
+            manual_trigger=True,
+        )
+        return

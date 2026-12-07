@@ -69,5 +69,21 @@
   "barcode.decode_failed": "🔍 Could not read a barcode from this image. Try taking a clearer photo (or send it as a File/Document without compression), or send a photo of the nutrition facts table instead.",
   "barcode.not_found": "🔎 Barcode <code>{barcode}</code> was not found in Open Food Facts.\n\nYou can add it via the Open Food Facts app or here:\n• <a href=\"{product_url}\">Open product page</a>\n• <a href=\"{contribute_url}\">How to contribute</a>\n\n💡 <i>Meanwhile, send a photo of the nutrition facts table (with how much you consumed) to log it via AI.</i>",
   "barcode.incomplete_nutrition": "⚠️ Product <b>{product_name}</b> (<code>{barcode}</code>) exists in Open Food Facts, but lacks complete nutrition facts.\n\nYou can complete it here:\n• <a href=\"{product_url}\">Edit on Open Food Facts</a>\n• <a href=\"{contribute_url}\">How to contribute</a>\n\n💡 <i>Meanwhile, send a photo of the nutrition facts table (with how much you consumed) to log it via AI.</i>",
-  "barcode.api_error": "⚠️ Could not reach Open Food Facts right now. Please try again or send a photo of the nutrition facts table instead."
+  "barcode.api_error": "⚠️ Could not reach Open Food Facts right now. Please try again or send a photo of the nutrition facts table instead.",
+  "ai_retry.reason.high_demand": "The AI service is currently experiencing high demand (temporary 503).",
+  "ai_retry.reason.rate_limit": "The AI service temporarily reached its request rate limit (429).",
+  "ai_retry.reason.quota_exceeded": "The configured AI provider reached its usage quota.",
+  "ai_retry.reason.server_error": "The AI provider is experiencing a temporary server issue.",
+  "ai_retry.reason.connection": "Could not reach the AI service right now (connection or timeout issue).",
+  "ai_retry.scheduled": "⏳ <b>Temporary AI issue</b>\n{reason}\n\nI saved your request and will retry automatically (starting in {first_delay}, up to {max_attempts} automatic attempts). I'll reply here as soon as the service recovers.",
+  "ai_retry.quota_exceeded": "⚠️ <b>AI quota reached</b>\n{reason}\n\nAutomatic retries are paused to avoid repeated quota errors. You can tap below to try again manually later or cancel this request.",
+  "ai_retry.retrying_now": "⏳ Retrying your request now...",
+  "ai_retry.resolved": "✅ Request processed after the AI service recovered.",
+  "ai_retry.cancelled": "❌ Automatic retry cancelled.",
+  "ai_retry.already_finished": "ℹ️ This retry has already finished, expired, or was cancelled.",
+  "ai_retry.already_queued": "⏳ A similar command is already queued for automatic retry. I'll send the result as soon as the AI service recovers.",
+  "ai_retry.draft_no_longer_active": "ℹ️ The meal draft was already saved, cancelled, or expired before the retry ran.",
+  "ai_retry.exhausted_manual": "⚠️ The AI service remained unavailable after {max_attempts} automatic retry attempts. You can tap below to try again manually later or cancel this request.",
+  "ai_retry.permanent_failed": "⚠️ Could not complete the queued request due to a non-temporary error. Please try again.",
+  "ai_retry.queue_full": "⚠️ The AI service is temporarily unavailable and there are already too many requests waiting in the retry queue. Please wait a moment or cancel a pending retry."
 }

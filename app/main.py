@@ -5,10 +5,12 @@ import contextlib
 import logging
 
 import uvicorn
+from telegram.error import NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
+    ContextTypes,
     MessageHandler,
     filters,
 )
@@ -39,16 +41,27 @@ from app.telegram.onboarding import (
     handle_onboarding_message,
     run_startup_locale_regeneration,
 )
+from app.telegram.retry_queue import RetryQueueService
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-# Prevent Telegram Bot API URLs containing TELEGRAM_BOT_TOKEN from appearing in logs
+# Prevent Telegram Bot API URLs containing TELEGRAM_BOT_TOKEN and noisy periodic jobs from appearing in logs
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logging.getLogger("httpx2").setLevel(logging.WARNING)
+logging.getLogger("apscheduler").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
+
+
+async def _handle_telegram_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log unhandled Telegram update errors cleanly, keeping transient network blips concise."""
+    err = context.error
+    if isinstance(err, (NetworkError, TimedOut)):
+        logger.warning("Transient Telegram network error while processing update: %s", err)
+        return
+    logger.error("Unhandled exception while processing Telegram update %r", update, exc_info=err)
 
 
 def build_telegram_application(
@@ -63,6 +76,7 @@ def build_telegram_application(
     app.bot_data["db"] = db
     app.bot_data["gh_client"] = gh_client
     app.bot_data["i18n"] = i18n
+    app.bot_data["retry_queue"] = RetryQueueService()
 
     # Group -1: blocking initial onboarding and post-rebuild locale regeneration gate
     app.add_handler(MessageHandler(filters.ALL, handle_onboarding_message), group=-1)
@@ -82,6 +96,7 @@ def build_telegram_application(
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice_or_audio))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
+    app.add_error_handler(_handle_telegram_error)
     register_jobs(app, settings, i18n)
     return app
 
@@ -94,6 +109,13 @@ async def run() -> None:
     if settings.allowed_telegram_user_id <= 0:
         raise RuntimeError("ALLOWED_TELEGRAM_USER_ID must be set to a positive Telegram user ID.")
     validate_configured_models(settings)
+    logger.info(
+        "Configured AI tiers — DEFAULT=%s | FAST=%s | COACH=%s | FALLBACKS=%s",
+        settings.llm_model,
+        settings.llm_fast_model or settings.llm_model,
+        settings.llm_coach_model or settings.llm_model,
+        settings.fallback_model_list,
+    )
 
     encryption_key = settings.token_encryption_key.get_secret_value()
     if not encryption_key:

@@ -3,5 +3,7 @@
   "group": "📦 Group into 1 entry",
   "split": "🧩 Split items",
   "cancel": "❌ Cancel",
-  "undo": "↩️ Undo"
+  "undo": "↩️ Undo",
+  "retry_now": "🔄 Try again now",
+  "cancel_retry": "❌ Cancel retry"
 }
