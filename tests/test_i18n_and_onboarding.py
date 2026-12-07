@@ -1368,3 +1368,75 @@ async def test_translate_all_catalogs_forwards_repair_hints_and_default_role(
     assert len(recorded_prompts) == 1
     assert "messages.barcode.not_found: missing or empty" in recorded_prompts[0]
     assert msgs == {"barcode.not_found": "Corrigido {barcode}"}
+
+
+@pytest.mark.asyncio
+async def test_catalog_normalizes_double_escaped_newlines_and_quotes(tmp_path: Path) -> None:
+    """Double-escaped \\n and \\" from LLMs are normalized deterministically without extra calls."""
+    settings = _make_settings(tmp_path)
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    pt_buttons, pt_commands, pt_messages = _make_pt_br_catalogs(i18n)
+
+    escaped_messages = dict(pt_messages)
+    escaped_messages["barcode.not_found"] = (
+        "🔎 O código de barras <code>{barcode}</code> não foi encontrado no Open Food Facts.\\n\\n"
+        "Você pode adicioná-lo aqui:\\n• {product_link}\\n• {contribute_link}\\n\\n"
+        "💡 <i>Enquanto isso, envie a tabela nutricional.</i>"
+    )
+    escaped_messages["auth.instructions"] = (
+        "🔐 <b>Conectar Google Health</b>\\n\\n"
+        '1️⃣ <a href=\\"{tailscale_url}\\">Via Tailscale</a>\\n'
+        '2️⃣ <a href=\\"{google_url}\\">Via Google</a>\\n'
+        "<i>Use</i> <code>/authcode CODIGO</code>"
+    )
+
+    translator_mock = AsyncMock(return_value=(pt_buttons, pt_commands, escaped_messages))
+    await i18n.complete_onboarding(
+        settings,
+        language_code="pt-BR",
+        language_name="Português (Brasil)",
+        iana_timezone="America/Sao_Paulo",
+        translator=translator_mock,
+    )
+
+    # Normalized deterministically in 1 call without triggering a repair call
+    assert translator_mock.await_count == 1
+    rendered_nf = i18n.msg(
+        "barcode.not_found",
+        barcode="7897660301218",
+        product_link='<a href="https://p">Abrir</a>',
+        contribute_link='<a href="https://c">Contribuir</a>',
+    )
+    assert "\\n" not in rendered_nf
+    assert "\n\nVocê pode adicioná-lo aqui:\n• " in rendered_nf
+
+    rendered_auth = i18n.msg(
+        "auth.instructions",
+        tailscale_url="https://ts.net",
+        google_url="https://accounts.google.com",
+    )
+    assert '\\"' not in rendered_auth
+    assert '<a href="https://ts.net">Via Tailscale</a>' in rendered_auth
+
+    msg_path = i18n.locale_dir_for("pt-BR") / "messages.json"
+    persisted = json.loads(msg_path.read_text(encoding="utf-8"))
+    assert "\\n" not in persisted["barcode.not_found"]
+    assert '\\"' not in persisted["auth.instructions"]
+
+    # Pre-existing persisted JSON on disk containing literal \\n is also normalized on load()
+    persisted["barcode.not_found"] = (
+        "🔎 Código <code>{barcode}</code> não encontrado.\\n• {product_link}\\n• {contribute_link}"
+    )
+    msg_path.write_text(json.dumps(persisted, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    reloaded = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    reloaded.load()
+    assert reloaded.is_ready
+    reloaded_nf = reloaded.msg(
+        "barcode.not_found",
+        barcode="7897660301218",
+        product_link="P",
+        contribute_link="C",
+    )
+    assert "\\n" not in reloaded_nf
+    assert "\n• P\n• C" in reloaded_nf

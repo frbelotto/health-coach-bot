@@ -37,6 +37,7 @@ Strict rules:
 - Preserve ALL literal Telegram slash commands (`/start`, `/barcode`, `/auth`, `/authcode`, `/today`, `/summary`, `/profile`, `/profile clear`) verbatim.
 - Preserve ALL Telegram HTML tags (`<b>`, `</b>`, `<i>`, `</i>`, `<code>`, `</code>`, `<a href="...">`, `</a>`) and emojis intact.
 - NEVER convert HTML `<a href="...">...</a>` tags into Markdown `[label](url)` links, and ensure every opening HTML tag is properly closed with matching `>` and `</tag>`.
+- Use actual newline characters for line breaks — NEVER double-escape newlines or quotes as literal `\\n` or `\\"`.
 - NEVER leave English UI prose untranslated when translating into a non-English target language (keep brand/product names such as `Open Food Facts`, `Google Health`, `Tailscale`, and `Mini Health Coach` intact, while translating all surrounding UI prose).
 - Keep standard metric units (`kcal`, `g`, `ml`) natural for the target language.
 """.strip()

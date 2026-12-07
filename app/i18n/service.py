@@ -218,6 +218,16 @@ def _looks_untranslated(candidate: str, base_text: str) -> bool:
     return len(prose_words) >= 2
 
 
+def _normalize_translation(candidate: str, base_text: str) -> str:
+    """Unescape common LLM double-escaped sequences (literal `\\n`, `\\"`) absent from base."""
+    normalized = candidate.replace("\r\n", "\n")
+    if "\\n" not in base_text:
+        normalized = normalized.replace("\\r\\n", "\n").replace("\\n", "\n")
+    if '\\"' not in base_text:
+        normalized = normalized.replace('\\"', '"')
+    return normalized
+
+
 def _validate_catalog(
     translated: dict[str, str],
     template: dict[str, str],
@@ -226,7 +236,12 @@ def _validate_catalog(
     """Validate non-empty strings, `.format(...)` placeholders, and Telegram HTML with EN fallback."""
     validated: dict[str, str] = {}
     for key, base_text in template.items():
-        candidate = translated.get(key)
+        raw_candidate = translated.get(key)
+        candidate = (
+            _normalize_translation(raw_candidate, base_text)
+            if isinstance(raw_candidate, str)
+            else raw_candidate
+        )
         issue = _diagnose_translation_issue(candidate, base_text)
         if issue is None:
             assert isinstance(candidate, str)
@@ -259,7 +274,12 @@ def _collect_repair_entries(
     subset: dict[str, str] = {}
     hints: dict[str, str] = {}
     for key, base_text in template.items():
-        candidate = translated.get(key)
+        raw_candidate = translated.get(key)
+        candidate = (
+            _normalize_translation(raw_candidate, base_text)
+            if isinstance(raw_candidate, str)
+            else raw_candidate
+        )
         issue = _diagnose_translation_issue(candidate, base_text)
         if issue is not None:
             subset[key] = base_text
@@ -278,8 +298,10 @@ def _merge_repaired(
     """Merge valid repaired entries into the original catalog without clobbering good entries."""
     merged = dict(original)
     for key, base_text in retry_subset.items():
-        if key in repaired and _diagnose_translation_issue(repaired[key], base_text) is None:
-            merged[key] = repaired[key]
+        if key in repaired and isinstance(repaired[key], str):
+            candidate = _normalize_translation(repaired[key], base_text)
+            if _diagnose_translation_issue(candidate, base_text) is None:
+                merged[key] = candidate
     return merged
 
 
