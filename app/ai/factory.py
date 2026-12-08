@@ -57,12 +57,12 @@ def ensure_provider_env(settings: Settings) -> None:
 
 
 def _resolve_primary_model(settings: Settings, role: ModelRole) -> str:
-    """Resolve the primary model identifier for a given role, falling back to llm_model."""
-    if role == ModelRole.FAST and settings.llm_fast_model.strip():
-        return settings.llm_fast_model.strip()
-    if role == ModelRole.COACH and settings.llm_coach_model.strip():
-        return settings.llm_coach_model.strip()
-    return settings.llm_model.strip()
+    """Resolve the primary model identifier for a given role."""
+    if role == ModelRole.FAST:
+        return settings.llm_fast_model
+    if role == ModelRole.COACH:
+        return settings.llm_coach_model
+    return settings.llm_model
 
 
 def build_model(settings: Settings, *, role: ModelRole = ModelRole.DEFAULT) -> Model | str:
@@ -83,17 +83,12 @@ def build_model(settings: Settings, *, role: ModelRole = ModelRole.DEFAULT) -> M
 def validate_configured_models(settings: Settings) -> None:
     """Export provider env vars and fail fast if any configured model lacks a valid SDK or credentials."""
     ensure_provider_env(settings)
-    primary_default = settings.llm_model.strip()
-    if not primary_default:
-        raise RuntimeError(
-            "LLM_MODEL must be set in <provider>:<model> format (e.g., 'google:gemini-3.8-flash')."
-        )
-
-    candidates: list[str] = [primary_default]
-    for raw in (settings.llm_fast_model, settings.llm_coach_model, *settings.fallback_model_list):
-        model_id = raw.strip()
-        if model_id:
-            candidates.append(model_id)
+    candidates = (
+        settings.llm_model,
+        settings.llm_fast_model,
+        settings.llm_coach_model,
+        *settings.fallback_model_list,
+    )
 
     seen: set[str] = set()
     unique_models: list[str] = []

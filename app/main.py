@@ -112,8 +112,8 @@ async def run() -> None:
     logger.info(
         "Configured AI tiers — DEFAULT=%s | FAST=%s | COACH=%s | FALLBACKS=%s",
         settings.llm_model,
-        settings.llm_fast_model or settings.llm_model,
-        settings.llm_coach_model or settings.llm_model,
+        settings.llm_fast_model,
+        settings.llm_coach_model,
         settings.fallback_model_list,
     )
 

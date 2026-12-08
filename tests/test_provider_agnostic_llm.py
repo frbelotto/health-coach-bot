@@ -120,13 +120,38 @@ def test_settings_default_model_tiers(clean_provider_env: None) -> None:
     settings = Settings(_env_file=None)
 
     assert settings.llm_model == "google:gemini-3.8-flash"
-    assert settings.llm_fast_model == ""
-    assert settings.llm_coach_model == ""
+    assert settings.llm_fast_model == "google:gemini-3.8-flash"
+    assert settings.llm_coach_model == "google:gemini-3.8-flash"
     assert settings.fallback_model_list == [
         "google:gemini-3.8-flash",
         "google:gemini-3.5-flash-lite",
         "google:gemini-4-hydrogen",
     ]
+
+
+def test_settings_normalizes_and_inherits_optional_llm_models(
+    clean_provider_env: None,
+) -> None:
+    """Trim LLM model IDs and inherit llm_model when optional tier fields are empty or whitespace."""
+    inherited = Settings(
+        _env_file=None,
+        llm_model="  openai:gpt-4o-mini  ",
+        llm_fast_model="",
+        llm_coach_model="   ",
+    )
+    assert inherited.llm_model == "openai:gpt-4o-mini"
+    assert inherited.llm_fast_model == "openai:gpt-4o-mini"
+    assert inherited.llm_coach_model == "openai:gpt-4o-mini"
+
+    mixed = Settings(
+        _env_file=None,
+        llm_model="  openai:gpt-4o-mini  ",
+        llm_fast_model="  groq:llama-3.1-8b-instant  ",
+        llm_coach_model="  ",
+    )
+    assert mixed.llm_model == "openai:gpt-4o-mini"
+    assert mixed.llm_fast_model == "groq:llama-3.1-8b-instant"
+    assert mixed.llm_coach_model == "openai:gpt-4o-mini"
 
 
 def test_ensure_provider_env_exports_without_overwriting_existing(
@@ -266,14 +291,27 @@ def test_validate_configured_models_deduplicates_and_succeeds(
     assert seen_calls == ["openai:gpt-4o-mini", "openai:gpt-4o"]
 
 
-def test_validate_configured_models_fails_fast_on_empty_llm_model(
+def test_settings_fails_fast_on_empty_llm_model(
     clean_provider_env: None,
+    tmp_path: Path,
 ) -> None:
-    """Fail fast with a clear RuntimeError when LLM_MODEL is empty."""
-    settings = Settings(_env_file=None, llm_model="   ", llm_fallback_models="")
+    """Fail fast with ValidationError when LLM_MODEL is empty or whitespace without leaking secrets."""
+    with pytest.raises(ValidationError, match="LLM_MODEL"):
+        Settings(_env_file=None, llm_model="", llm_fallback_models="")
 
-    with pytest.raises(RuntimeError, match="LLM_MODEL"):
-        validate_configured_models(settings)
+    with pytest.raises(ValidationError, match="LLM_MODEL"):
+        Settings(_env_file=None, llm_model="   ", llm_fallback_models="")
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "OPENAI_API_KEY=sk-secret-value\nLLM_MODEL=   \n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValidationError, match="LLM_MODEL") as exc_info:
+        Settings(_env_file=env_file)
+
+    assert "sk-secret-value" not in str(exc_info.value)
 
 
 def test_validate_configured_models_fails_fast_on_missing_credentials(

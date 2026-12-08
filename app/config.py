@@ -144,6 +144,18 @@ class Settings(BaseSettings):
 
         return cleaned
 
+    @model_validator(mode="after")
+    def _normalize_and_resolve_llm_models(self) -> Settings:
+        """Trim configured LLM model IDs and inherit llm_model for empty optional tiers."""
+        self.llm_model = self.llm_model.strip()
+        if not self.llm_model:
+            raise ValueError(
+                "LLM_MODEL must be set in <provider>:<model> format (e.g., 'google:gemini-3.8-flash')."
+            )
+        self.llm_fast_model = self.llm_fast_model.strip() or self.llm_model
+        self.llm_coach_model = self.llm_coach_model.strip() or self.llm_model
+        return self
+
     @property
     def fallback_model_list(self) -> list[str]:
         return [m.strip() for m in self.llm_fallback_models.split(",") if m.strip()]
