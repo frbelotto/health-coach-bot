@@ -2,10 +2,22 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_PROVIDER_ENV_FIELDS: tuple[str, ...] = (
+    "gemini_api_key",
+    "google_api_key",
+    "openai_api_key",
+    "openai_base_url",
+    "anthropic_api_key",
+    "openrouter_api_key",
+    "groq_api_key",
+    "mistral_api_key",
+    "deepseek_api_key",
+    "ollama_base_url",
+)
 
 
 class Settings(BaseSettings):
@@ -45,11 +57,17 @@ class Settings(BaseSettings):
         default="google:gemini-3.8-flash,google:gemini-3.5-flash-lite,google:gemini-4-hydrogen",
         description="Comma-separated list of fallback models for 429/quota errors",
     )
-    provider_env: dict[str, SecretStr] = Field(
-        default_factory=dict,
-        repr=False,
-        description="Extra provider environment variables loaded from .env without python-dotenv",
-    )
+    # LLM Provider credentials & endpoints (explicit SecretStr fields exported on demand)
+    gemini_api_key: SecretStr = Field(default=SecretStr(""), repr=False)
+    google_api_key: SecretStr = Field(default=SecretStr(""), repr=False)
+    openai_api_key: SecretStr = Field(default=SecretStr(""), repr=False)
+    openai_base_url: SecretStr = Field(default=SecretStr(""), repr=False)
+    anthropic_api_key: SecretStr = Field(default=SecretStr(""), repr=False)
+    openrouter_api_key: SecretStr = Field(default=SecretStr(""), repr=False)
+    groq_api_key: SecretStr = Field(default=SecretStr(""), repr=False)
+    mistral_api_key: SecretStr = Field(default=SecretStr(""), repr=False)
+    deepseek_api_key: SecretStr = Field(default=SecretStr(""), repr=False)
+    ollama_base_url: SecretStr = Field(default=SecretStr(""), repr=False)
 
     # Google Cloud OAuth 2.0 (Google Health API v4)
     google_client_id: str = Field(default="")
@@ -85,65 +103,6 @@ class Settings(BaseSettings):
         description="User-Agent header sent to Open Food Facts API v2",
     )
 
-    @model_validator(mode="before")
-    @classmethod
-    def _capture_provider_env(cls, data: Any) -> Any:
-        """Capture extra provider environment variables into SecretStr map."""
-        if not isinstance(data, dict):
-            return data
-
-        known_lower: set[str] = set()
-        for field_name, field_info in cls.model_fields.items():
-            known_lower.add(field_name.lower())
-            if isinstance(field_info.alias, str):
-                known_lower.add(field_info.alias.lower())
-            if isinstance(field_info.validation_alias, str):
-                known_lower.add(field_info.validation_alias.lower())
-
-        cleaned = dict(data)
-        captured: dict[str, SecretStr] = {}
-
-        for raw_key, raw_val in list(cleaned.items()):
-            if not isinstance(raw_key, str) or raw_key.strip().lower() in known_lower:
-                continue
-            cleaned.pop(raw_key, None)
-            if raw_val is None:
-                continue
-            val_str = raw_val.get_secret_value() if isinstance(raw_val, SecretStr) else str(raw_val)
-            if not val_str.strip():
-                continue
-            env_key = raw_key.strip().upper()
-            if not env_key:
-                continue
-            captured[env_key] = (
-                raw_val if isinstance(raw_val, SecretStr) else SecretStr(val_str.strip())
-            )
-
-        explicit_key = next(
-            (k for k in cleaned if isinstance(k, str) and k.strip().lower() == "provider_env"),
-            None,
-        )
-        if explicit_key is not None:
-            explicit_raw = cleaned.pop(explicit_key)
-            if isinstance(explicit_raw, dict):
-                for p_key, p_val in explicit_raw.items():
-                    if not isinstance(p_key, str) or p_val is None:
-                        continue
-                    val_str = p_val.get_secret_value() if isinstance(p_val, SecretStr) else str(p_val)
-                    if not val_str.strip():
-                        continue
-                    env_key = p_key.strip().upper()
-                    if not env_key:
-                        continue
-                    captured[env_key] = (
-                        p_val if isinstance(p_val, SecretStr) else SecretStr(val_str.strip())
-                    )
-
-        if captured or explicit_key is not None:
-            cleaned["provider_env"] = captured
-
-        return cleaned
-
     @model_validator(mode="after")
     def _normalize_and_resolve_llm_models(self) -> Settings:
         """Trim configured LLM model IDs and inherit llm_model for empty optional tiers."""
@@ -159,6 +118,17 @@ class Settings(BaseSettings):
     @property
     def fallback_model_list(self) -> list[str]:
         return [m.strip() for m in self.llm_fallback_models.split(",") if m.strip()]
+
+    @property
+    def provider_env(self) -> dict[str, SecretStr]:
+        """Return non-empty configured provider environment variables as a SecretStr map."""
+        env: dict[str, SecretStr] = {}
+        for field_name in _PROVIDER_ENV_FIELDS:
+            secret: SecretStr = getattr(self, field_name)
+            value = secret.get_secret_value().strip()
+            if value:
+                env[field_name.upper()] = SecretStr(value)
+        return env
 
 
 @lru_cache(maxsize=1)
