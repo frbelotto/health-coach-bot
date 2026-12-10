@@ -171,6 +171,8 @@ async def translate_all_catalogs(
             "Fix every listed issue carefully while preserving placeholders and valid Telegram HTML:\n"
             f"{hint_lines}"
         )
-    prompt_parts.append(f"Input catalogs JSON:\n{json.dumps(payload, ensure_ascii=False, indent=2)}")
+    prompt_parts.append(
+        f"Input catalogs JSON:\n{json.dumps(payload, ensure_ascii=False, indent=2)}"
+    )
     result = await translator.run("\n\n".join(prompt_parts))
     return result.output.to_dicts()

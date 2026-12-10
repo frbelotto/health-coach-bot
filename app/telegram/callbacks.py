@@ -56,9 +56,13 @@ def build_draft_keyboard(
     ]
     second_row: list[InlineKeyboardButton] = []
     if has_multiple_items:
-        toggle_label = i18n.button("group") if granularity_mode == "separated" else i18n.button("split")
+        toggle_label = (
+            i18n.button("group") if granularity_mode == "separated" else i18n.button("split")
+        )
         second_row.append(InlineKeyboardButton(toggle_label, callback_data=f"toggle:{draft_id}"))
-    second_row.append(InlineKeyboardButton(i18n.button("cancel"), callback_data=f"cancel:{draft_id}"))
+    second_row.append(
+        InlineKeyboardButton(i18n.button("cancel"), callback_data=f"cancel:{draft_id}")
+    )
     buttons.append(second_row)
     return InlineKeyboardMarkup(buttons)
 
@@ -96,13 +100,17 @@ async def _rollback_created_entries(
         try:
             await gh_client.batch_delete("nutrition-log", nutrition_names)
         except Exception:
-            logger.exception("Failed to roll back nutrition-log entries during partial save failure")
+            logger.exception(
+                "Failed to roll back nutrition-log entries during partial save failure"
+            )
             rollback_ok = False
     if hydration_names:
         try:
             await gh_client.batch_delete("hydration-log", hydration_names)
         except Exception:
-            logger.exception("Failed to roll back hydration-log entries during partial save failure")
+            logger.exception(
+                "Failed to roll back hydration-log entries during partial save failure"
+            )
             rollback_ok = False
     return rollback_ok
 
@@ -119,7 +127,11 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     i18n: I18nService = context.bot_data["i18n"]
 
     user = update.effective_user
-    if not user or settings.allowed_telegram_user_id <= 0 or user.id != settings.allowed_telegram_user_id:
+    if (
+        not user
+        or settings.allowed_telegram_user_id <= 0
+        or user.id != settings.allowed_telegram_user_id
+    ):
         await answer_callback_safe(query, i18n.msg("callbacks.unauthorized"), show_alert=True)
         return
 
@@ -230,7 +242,9 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             logger.exception("Failed to save meal draft %s to Google Health", draft_id)
             rollback_note = ""
             if nutrition_names or hydration_names:
-                rollback_ok = await _rollback_created_entries(gh_client, nutrition_names, hydration_names)
+                rollback_ok = await _rollback_created_entries(
+                    gh_client, nutrition_names, hydration_names
+                )
                 rollback_note = (
                     i18n.msg("callbacks.rollback_success")
                     if rollback_ok
@@ -240,7 +254,11 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             if isinstance(exc, GoogleHealthAuthError):
                 auth_error = i18n.msg(f"auth_errors.{exc.error_key}")
                 await query.message.reply_text(
-                    i18n.msg("callbacks.save_auth_failed", auth_error=auth_error, rollback_note=rollback_note)
+                    i18n.msg(
+                        "callbacks.save_auth_failed",
+                        auth_error=auth_error,
+                        rollback_note=rollback_note,
+                    )
                 )
             else:
                 await query.message.reply_text(

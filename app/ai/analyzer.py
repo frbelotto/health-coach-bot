@@ -107,8 +107,7 @@ async def analyze_new_meal(
     """Analyze a new meal (photo/audio/text) and return (result, message_history_json)."""
     analyzer = agent or create_analyzer_agent(settings, language=language)
     context_header = (
-        f"User current local time: {now_local.isoformat()} "
-        f"(timezone: {iana_timezone})."
+        f"User current local time: {now_local.isoformat()} (timezone: {iana_timezone})."
     )
     parts: list[str | BinaryContent] = [context_header]
     if user_profile_context and user_profile_context.strip():

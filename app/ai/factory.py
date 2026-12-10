@@ -103,6 +103,4 @@ def validate_configured_models(settings: Settings) -> None:
                 "Install the matching pydantic-ai-slim extra or update LLM_* settings."
             ) from exc
         except (UserError, ValueError) as exc:
-            raise RuntimeError(
-                f"Invalid or unconfigured model '{model_id}': {exc}"
-            ) from exc
+            raise RuntimeError(f"Invalid or unconfigured model '{model_id}': {exc}") from exc

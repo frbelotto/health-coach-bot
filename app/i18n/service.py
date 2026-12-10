@@ -28,7 +28,9 @@ logger = logging.getLogger(__name__)
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 COMMAND_ORDER = ("start", "barcode", "auth", "authcode", "today", "summary", "profile")
 
-CatalogTranslatorFn = Callable[..., Awaitable[tuple[dict[str, str], dict[str, str], dict[str, str]]]]
+CatalogTranslatorFn = Callable[
+    ..., Awaitable[tuple[dict[str, str], dict[str, str], dict[str, str]]]
+]
 
 
 class InstanceI18nConfig(BaseModel):
@@ -136,8 +138,7 @@ _ASCII_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 def _contains_telegram_html(text: str) -> bool:
     """Return True when the template contains at least one Telegram HTML tag."""
     return any(
-        match.group(2).lower() in _TELEGRAM_HTML_TAGS
-        for match in _TAG_TOKEN_RE.finditer(text)
+        match.group(2).lower() in _TELEGRAM_HTML_TAGS for match in _TAG_TOKEN_RE.finditer(text)
     )
 
 
@@ -315,7 +316,9 @@ def _restrict_path_permissions(path: Path, mode: int) -> None:
         logger.warning("Could not set permissions %o on %s: %s", mode, path, exc)
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any], *, restrict_permissions: bool = False) -> None:
+def _atomic_write_json(
+    path: Path, data: dict[str, Any], *, restrict_permissions: bool = False
+) -> None:
     """Atomically write a UTF-8 JSON file using a same-directory temp file and os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if restrict_permissions:
@@ -472,7 +475,9 @@ class I18nService:
             raw = self.config_path.read_text(encoding="utf-8")
             self._config = InstanceI18nConfig.model_validate_json(raw)
         except Exception as exc:
-            logger.warning("Invalid i18n config at %s (%s); onboarding required.", self.config_path, exc)
+            logger.warning(
+                "Invalid i18n config at %s (%s); onboarding required.", self.config_path, exc
+            )
             self._config = None
             self._locales_ready = False
             self._set_english_fallback_catalogs()
@@ -667,6 +672,5 @@ class I18nService:
     def bot_commands(self) -> list[BotCommand]:
         """Build Telegram BotCommand entries using localized descriptions."""
         return [
-            BotCommand(command=cmd, description=self.command(cmd)[:256])
-            for cmd in COMMAND_ORDER
+            BotCommand(command=cmd, description=self.command(cmd)[:256]) for cmd in COMMAND_ORDER
         ]

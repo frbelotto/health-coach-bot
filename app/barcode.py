@@ -43,6 +43,7 @@ def _openfoodfacts_fields_for(language: str) -> str:
         return f"{OPENFOODFACTS_FIELDS},product_name_{short}"
     return OPENFOODFACTS_FIELDS
 
+
 _RETAIL_FORMATS = (
     zxingcpp.BarcodeFormat.EAN13,
     zxingcpp.BarcodeFormat.EAN8,
@@ -238,7 +239,9 @@ def _parse_openfoodfacts_product(
     serving_quantity = _parse_serving_quantity(raw.get("serving_quantity"), serving_size_label)
 
     categories_raw = raw.get("categories_tags")
-    categories_tags = [str(t).lower() for t in categories_raw] if isinstance(categories_raw, list) else []
+    categories_tags = (
+        [str(t).lower() for t in categories_raw] if isinstance(categories_raw, list) else []
+    )
     is_beverage, base_unit = _detect_beverage_and_unit(
         categories_tags,
         serving_size_label,
@@ -268,7 +271,9 @@ def _parse_openfoodfacts_product(
             product_url=product_url,
         )
 
-    saturated_fat_100 = _first_nutriment(nutriments, "saturated-fat_100g", "saturated-fat_100ml") or 0.0
+    saturated_fat_100 = (
+        _first_nutriment(nutriments, "saturated-fat_100g", "saturated-fat_100ml") or 0.0
+    )
     fiber_100 = _first_nutriment(nutriments, "fiber_100g", "fiber_100ml") or 0.0
     sugar_100 = _first_nutriment(nutriments, "sugars_100g", "sugars_100ml") or 0.0
 

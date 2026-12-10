@@ -296,7 +296,9 @@ def test_infer_meal_type_and_deterministic_builder() -> None:
     assert infer_meal_type(datetime(2026, 12, 7, 2, 0, tzinfo=tz)) == MealType.SNACK
 
     yogurt = _sample_product(is_beverage=False)
-    meal = build_meal_analysis_from_product(yogurt, now_local=datetime(2026, 12, 7, 9, 0, tzinfo=tz))
+    meal = build_meal_analysis_from_product(
+        yogurt, now_local=datetime(2026, 12, 7, 9, 0, tzinfo=tz)
+    )
     assert meal.meal_type == MealType.BREAKFAST
     assert meal.recommended_granularity == "grouped"
     assert meal.items[0].calories_kcal == 102.0  # 60 * 1.7
@@ -479,14 +481,16 @@ async def test_barcode_error_branches_and_expired_pending_fallback(
     ctx = SimpleNamespace(bot_data=bot_data)
 
     # 1. Decode failure on blank PNG -> 0 LLM calls
-    analyze_spy = AsyncMock(return_value=(
-        MealAnalysisResult(
-            summary_title="Normal meal",
-            meal_type=MealType.LUNCH,
-            consumed_at_iso="2026-12-07T12:00:00+00:00",
-        ),
-        "[]",
-    ))
+    analyze_spy = AsyncMock(
+        return_value=(
+            MealAnalysisResult(
+                summary_title="Normal meal",
+                meal_type=MealType.LUNCH,
+                consumed_at_iso="2026-12-07T12:00:00+00:00",
+            ),
+            "[]",
+        )
+    )
     monkeypatch.setattr("app.telegram.handlers.analyze_new_meal", analyze_spy)
 
     blank_file = SimpleNamespace(
@@ -613,7 +617,7 @@ def test_telegram_html_validation_and_catalog_fallback(tmp_path: Path) -> None:
         ),
         "auth.instructions": (
             "🔐 <b>Conectar</b>\n\n"
-            '[Autorizar via Tailscale]({tailscale_url})\n'
+            "[Autorizar via Tailscale]({tailscale_url})\n"
             '<a href="{google_url}">Autorizar com Google</a>\n'
             "<code>/authcode SEU_CODIGO</code>"
         ),
@@ -636,12 +640,16 @@ def test_telegram_html_validation_and_catalog_fallback(tmp_path: Path) -> None:
         ),
     }
     assert (
-        _validate_catalog(broken_href_translated, broken_href_catalog, "messages")["auth.instructions"]
+        _validate_catalog(broken_href_translated, broken_href_catalog, "messages")[
+            "auth.instructions"
+        ]
         == broken_href_catalog["auth.instructions"]
     )
 
     assert (
-        html_to_plain_text("<a href='https://example.com'>Abrir</a> e <a href=\"https://x.test\">Ver</a>")
+        html_to_plain_text(
+            "<a href='https://example.com'>Abrir</a> e <a href=\"https://x.test\">Ver</a>"
+        )
         == "Abrir (https://example.com) e Ver (https://x.test)"
     )
 
@@ -752,7 +760,9 @@ async def test_localized_barcode_pt_br_replies_and_found_preview(
     )
 
     png_file = SimpleNamespace(
-        download_as_bytearray=AsyncMock(return_value=bytearray(_make_ean13_png_bytes("7891000100103")))
+        download_as_bytearray=AsyncMock(
+            return_value=bytearray(_make_ean13_png_bytes("7891000100103"))
+        )
     )
     ctx = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
 

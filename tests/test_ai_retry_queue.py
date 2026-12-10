@@ -132,11 +132,23 @@ async def env_bundle(tmp_path: Path):
     i18n.load()
     bot, job_queue, gh_client = FakeBot(), FakeJobQueue(), SimpleNamespace()
     retry_queue = RetryQueueService(rng=random.Random(42))
-    bot_data = {"settings": settings, "db": db, "i18n": i18n, "gh_client": gh_client, "retry_queue": retry_queue}
+    bot_data = {
+        "settings": settings,
+        "db": db,
+        "i18n": i18n,
+        "gh_client": gh_client,
+        "retry_queue": retry_queue,
+    }
     ctx = SimpleNamespace(bot_data=bot_data, bot=bot, job_queue=job_queue, args=[])
     return SimpleNamespace(
-        settings=settings, db=db, i18n=i18n, bot=bot, job_queue=job_queue,
-        gh_client=gh_client, retry_queue=retry_queue, ctx=ctx,
+        settings=settings,
+        db=db,
+        i18n=i18n,
+        bot=bot,
+        job_queue=job_queue,
+        gh_client=gh_client,
+        retry_queue=retry_queue,
+        ctx=ctx,
     )
 
 
@@ -156,13 +168,19 @@ def _text_update(text: str, user_id: int = 555, message_id: int = 10) -> SimpleN
 
 def test_classify_ai_error_and_delay_labels() -> None:
     """Verify transient, manual-quota, permanent, and mixed FallbackExceptionGroup classification."""
-    assert classify_ai_error(ModelUnavailableError("gemini-3.8-flash", "503")).kind == AIErrorKind.HIGH_DEMAND
+    assert (
+        classify_ai_error(ModelUnavailableError("gemini-3.8-flash", "503")).kind
+        == AIErrorKind.HIGH_DEMAND
+    )
     assert classify_ai_error(ModelOverloadedError("m", "503")).kind == AIErrorKind.HIGH_DEMAND
     assert classify_ai_error(ModelRateLimitError("m", "429")).kind == AIErrorKind.RATE_LIMIT
     assert classify_ai_error(ModelServerError("m", "500")).kind == AIErrorKind.SERVER_ERROR
     assert classify_ai_error(ModelConnectionError("m", "conn")).kind == AIErrorKind.CONNECTION
     assert classify_ai_error(ModelTimeoutError("m", "timeout")).kind == AIErrorKind.CONNECTION
-    assert classify_ai_error(ModelQuotaExceededError("m", "quota")).action == AIErrorAction.MANUAL_RETRY
+    assert (
+        classify_ai_error(ModelQuotaExceededError("m", "quota")).action
+        == AIErrorAction.MANUAL_RETRY
+    )
 
     assert classify_ai_error(ModelHTTPError(503, "m")).action == AIErrorAction.AUTO_RETRY
     assert classify_ai_error(ModelHTTPError(429, "m")).kind == AIErrorKind.RATE_LIMIT
@@ -172,33 +190,51 @@ def test_classify_ai_error_and_delay_labels() -> None:
     assert classify_ai_error(ModelAuthenticationError("m", "401")).action == AIErrorAction.NONE
     assert classify_ai_error(ModelNotFoundError("m", "404")).action == AIErrorAction.NONE
 
-    mixed_auto = FallbackExceptionGroup("x", [ModelQuotaExceededError("m1", "q"), ModelUnavailableError("m2", "503")])
+    mixed_auto = FallbackExceptionGroup(
+        "x", [ModelQuotaExceededError("m1", "q"), ModelUnavailableError("m2", "503")]
+    )
     assert classify_ai_error(mixed_auto).action == AIErrorAction.AUTO_RETRY
-    assert "m1=" in classify_ai_error(mixed_auto).log_summary and "m2=" in classify_ai_error(mixed_auto).log_summary
+    assert (
+        "m1=" in classify_ai_error(mixed_auto).log_summary
+        and "m2=" in classify_ai_error(mixed_auto).log_summary
+    )
 
-    mixed_manual = FallbackExceptionGroup("x", [ModelQuotaExceededError("m1", "q"), ModelNotFoundError("m2", "404")])
+    mixed_manual = FallbackExceptionGroup(
+        "x", [ModelQuotaExceededError("m1", "q"), ModelNotFoundError("m2", "404")]
+    )
     assert classify_ai_error(mixed_manual).action == AIErrorAction.MANUAL_RETRY
 
-    mixed_perm = FallbackExceptionGroup("x", [ModelAuthenticationError("m1", "401"), ModelNotFoundError("m2", "404")])
+    mixed_perm = FallbackExceptionGroup(
+        "x", [ModelAuthenticationError("m1", "401"), ModelNotFoundError("m2", "404")]
+    )
     assert classify_ai_error(mixed_perm).action == AIErrorAction.NONE
 
-    assert (format_delay_label(45), format_delay_label(120), format_delay_label(3600)) == ("45s", "2 min", "1h")
+    assert (format_delay_label(45), format_delay_label(120), format_delay_label(3600)) == (
+        "45s",
+        "2 min",
+        "1h",
+    )
 
 
 @pytest.mark.asyncio
 async def test_text_auto_retry_backoff_no_spam_and_resolved_reply(
-    monkeypatch: pytest.MonkeyPatch, env_bundle: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    env_bundle: SimpleNamespace,
 ) -> None:
     """503 schedules progressive backoff without intermediate spam and replies to original message on recovery."""
     monkeypatch.setattr(
         "app.telegram.handlers.classify_intent",
-        AsyncMock(side_effect=[
-            ModelUnavailableError("gemini-3.5-flash-lite", "503"),
-            ModelUnavailableError("gemini-3.5-flash-lite", "503"),
-            IntentRoute(intent=IntentKind.COACH_CHAT),
-        ]),
+        AsyncMock(
+            side_effect=[
+                ModelUnavailableError("gemini-3.5-flash-lite", "503"),
+                ModelUnavailableError("gemini-3.5-flash-lite", "503"),
+                IntentRoute(intent=IntentKind.COACH_CHAT),
+            ]
+        ),
     )
-    monkeypatch.setattr("app.telegram.handlers.run_coach_chat", AsyncMock(return_value="Drink more water!"))
+    monkeypatch.setattr(
+        "app.telegram.handlers.run_coach_chat", AsyncMock(return_value="Drink more water!")
+    )
 
     await handle_text(_text_update("How much water?", message_id=77), env_bundle.ctx)
     assert len(env_bundle.bot.sent_messages) == 1
@@ -222,7 +258,8 @@ async def test_text_auto_retry_backoff_no_spam_and_resolved_reply(
 
 @pytest.mark.asyncio
 async def test_two_step_resolved_intent_and_original_timestamp_preserved(
-    monkeypatch: pytest.MonkeyPatch, env_bundle: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    env_bundle: SimpleNamespace,
 ) -> None:
     """Step-1 classify_intent is skipped on retry and original now_local timestamp is preserved."""
     router_spy = AsyncMock(return_value=IntentRoute(intent=IntentKind.LOG_ENTRY))
@@ -248,17 +285,20 @@ async def test_two_step_resolved_intent_and_original_timestamp_preserved(
 
 @pytest.mark.asyncio
 async def test_photo_expire_previous_false_and_barcode_scaling_retry(
-    monkeypatch: pytest.MonkeyPatch, env_bundle: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    env_bundle: SimpleNamespace,
 ) -> None:
     """Photo retry avoids disk leaks on 503, keeps newer drafts active, and /barcode retries scaling directly."""
     jpeg_bytes = _make_jpeg_bytes()
     tg_file = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(jpeg_bytes)))
-    analyze_mock = AsyncMock(side_effect=[
-        ModelUnavailableError("m", "503"),
-        (_sample_meal("Recovered Lunch"), "[]"),
-        ModelUnavailableError("m", "503"),
-        (_sample_meal("Scaled Yogurt"), "[]"),
-    ])
+    analyze_mock = AsyncMock(
+        side_effect=[
+            ModelUnavailableError("m", "503"),
+            (_sample_meal("Recovered Lunch"), "[]"),
+            ModelUnavailableError("m", "503"),
+            (_sample_meal("Scaled Yogurt"), "[]"),
+        ]
+    )
     monkeypatch.setattr("app.telegram.handlers.analyze_new_meal", analyze_mock)
 
     photo_update = SimpleNamespace(
@@ -277,25 +317,37 @@ async def test_photo_expire_previous_false_and_barcode_scaling_retry(
     assert not env_bundle.settings.media_cache_dir.exists()
 
     newer_draft = await env_bundle.db.create_meal_draft(
-        telegram_user_id=555, chat_id=555, granularity_mode="separated",
-        draft_json=_sample_meal("Snack").model_dump_json(), message_history_json="[]", media_paths=[],
+        telegram_user_id=555,
+        chat_id=555,
+        granularity_mode="separated",
+        draft_json=_sample_meal("Snack").model_dump_json(),
+        message_history_json="[]",
+        media_paths=[],
     )
     await env_bundle.job_queue.jobs[0].callback(env_bundle.ctx)
     refreshed = await env_bundle.db.get_meal_draft(newer_draft.id)
     assert refreshed is not None and refreshed.status == "active"
     assert len(list(env_bundle.settings.media_cache_dir.glob("*.jpg"))) == 1
 
-    off_spy = AsyncMock(return_value=BarcodeLookupResult(
-        status=BarcodeLookupStatus.FOUND,
-        barcode="7891000100103",
-        product_url="https://world.openfoodfacts.org/product/7891000100103",
-        product=BarcodeProduct(
-            barcode="7891000100103", product_name="Yogurt", kcal_100=60.0,
-            protein_100=4.0, carbs_100=5.0, fat_100=2.5,
-            source_url="https://world.openfoodfacts.org/product/7891000100103",
-        ),
-    ))
-    monkeypatch.setattr("app.telegram.handlers.decode_barcode_async", AsyncMock(return_value="7891000100103"))
+    off_spy = AsyncMock(
+        return_value=BarcodeLookupResult(
+            status=BarcodeLookupStatus.FOUND,
+            barcode="7891000100103",
+            product_url="https://world.openfoodfacts.org/product/7891000100103",
+            product=BarcodeProduct(
+                barcode="7891000100103",
+                product_name="Yogurt",
+                kcal_100=60.0,
+                protein_100=4.0,
+                carbs_100=5.0,
+                fat_100=2.5,
+                source_url="https://world.openfoodfacts.org/product/7891000100103",
+            ),
+        )
+    )
+    monkeypatch.setattr(
+        "app.telegram.handlers.decode_barcode_async", AsyncMock(return_value="7891000100103")
+    )
     monkeypatch.setattr("app.telegram.handlers.fetch_openfoodfacts_product", off_spy)
 
     barcode_update = SimpleNamespace(
@@ -317,14 +369,23 @@ async def test_photo_expire_previous_false_and_barcode_scaling_retry(
 
 @pytest.mark.asyncio
 async def test_refine_draft_protection_and_inactive_draft_cleanup(
-    monkeypatch: pytest.MonkeyPatch, env_bundle: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    env_bundle: SimpleNamespace,
 ) -> None:
     """Active drafts with queued refinements resist TTL expiration; cancelled drafts close cleanly."""
     draft = await env_bundle.db.create_meal_draft(
-        telegram_user_id=555, chat_id=555, granularity_mode="separated",
-        draft_json=_sample_meal("Initial").model_dump_json(), message_history_json="[]", media_paths=[], ttl_minutes=30,
+        telegram_user_id=555,
+        chat_id=555,
+        granularity_mode="separated",
+        draft_json=_sample_meal("Initial").model_dump_json(),
+        message_history_json="[]",
+        media_paths=[],
+        ttl_minutes=30,
     )
-    monkeypatch.setattr("app.telegram.handlers.refine_meal", AsyncMock(side_effect=ModelUnavailableError("m", "503")))
+    monkeypatch.setattr(
+        "app.telegram.handlers.refine_meal",
+        AsyncMock(side_effect=ModelUnavailableError("m", "503")),
+    )
     await handle_text(_text_update("only ate half", message_id=101), env_bundle.ctx)
 
     await env_bundle.db.update_meal_draft(draft.id, ttl_minutes=-1)
@@ -334,18 +395,23 @@ async def test_refine_draft_protection_and_inactive_draft_cleanup(
 
     await env_bundle.db.update_meal_draft(draft.id, status="cancelled")
     await env_bundle.job_queue.jobs[0].callback(env_bundle.ctx)
-    assert env_bundle.bot.edited_messages[-1]["text"] == env_bundle.i18n.msg("ai_retry.draft_no_longer_active")
+    assert env_bundle.bot.edited_messages[-1]["text"] == env_bundle.i18n.msg(
+        "ai_retry.draft_no_longer_active"
+    )
 
 
 @pytest.mark.asyncio
 async def test_quota_manual_retry_callback_and_exhaustion(
-    monkeypatch: pytest.MonkeyPatch, env_bundle: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    env_bundle: SimpleNamespace,
 ) -> None:
     """Quota error enters awaiting_manual; retry_now re-enters auto-retry on 503; exhaustion pauses to manual."""
-    classify_mock = AsyncMock(side_effect=[
-        ModelQuotaExceededError("m", "quota"),
-        *[ModelUnavailableError("m", "503")] * 6,
-    ])
+    classify_mock = AsyncMock(
+        side_effect=[
+            ModelQuotaExceededError("m", "quota"),
+            *[ModelUnavailableError("m", "503")] * 6,
+        ]
+    )
     monkeypatch.setattr("app.telegram.handlers.classify_intent", classify_mock)
 
     await handle_text(_text_update("Analyze my sleep", message_id=201), env_bundle.ctx)
@@ -355,8 +421,16 @@ async def test_quota_manual_retry_callback_and_exhaustion(
     task = env_bundle.retry_queue.get_task(task_id)
     assert task is not None and task.status == RetryTaskStatus.AWAITING_MANUAL
 
-    cb_query = SimpleNamespace(data=retry_cb, answer=AsyncMock(), edit_message_text=AsyncMock(), message=SimpleNamespace(reply_text=AsyncMock()))
-    await handle_callback_query(SimpleNamespace(callback_query=cb_query, effective_user=SimpleNamespace(id=555)), env_bundle.ctx)
+    cb_query = SimpleNamespace(
+        data=retry_cb,
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(),
+        message=SimpleNamespace(reply_text=AsyncMock()),
+    )
+    await handle_callback_query(
+        SimpleNamespace(callback_query=cb_query, effective_user=SimpleNamespace(id=555)),
+        env_bundle.ctx,
+    )
     assert task.status == RetryTaskStatus.PENDING
 
     for _ in range(5):
@@ -365,60 +439,101 @@ async def test_quota_manual_retry_callback_and_exhaustion(
         await env_bundle.job_queue.jobs[-1].callback(env_bundle.ctx)
     assert task.status == RetryTaskStatus.AWAITING_MANUAL
 
-    cancel_q = SimpleNamespace(data=f"cancel_retry:{task_id}", answer=AsyncMock(), edit_message_text=AsyncMock(), message=SimpleNamespace(reply_text=AsyncMock()))
-    await handle_callback_query(SimpleNamespace(callback_query=cancel_q, effective_user=SimpleNamespace(id=555)), env_bundle.ctx)
+    cancel_q = SimpleNamespace(
+        data=f"cancel_retry:{task_id}",
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(),
+        message=SimpleNamespace(reply_text=AsyncMock()),
+    )
+    await handle_callback_query(
+        SimpleNamespace(callback_query=cancel_q, effective_user=SimpleNamespace(id=555)),
+        env_bundle.ctx,
+    )
     cancel_q.edit_message_text.assert_awaited_once_with(env_bundle.i18n.msg("ai_retry.cancelled"))
     assert env_bundle.retry_queue.get_task(task_id) is None
 
 
 @pytest.mark.asyncio
 async def test_multi_user_limits_deduplication_ttl_and_cancel_all(
-    monkeypatch: pytest.MonkeyPatch, env_bundle: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    env_bundle: SimpleNamespace,
 ) -> None:
     """Verify per-user command deduplication, cap eviction, 24h TTL purge, and cancel_all_for_user."""
     sample_weekly = WeeklyHealthSummary(start_date=date(2026, 12, 1), end_date=date(2026, 12, 7))
-    monkeypatch.setattr("app.telegram.handlers.get_health_range_summary", AsyncMock(return_value=sample_weekly))
-    monkeypatch.setattr("app.telegram.jobs.get_health_range_summary", AsyncMock(return_value=sample_weekly))
-    monkeypatch.setattr("app.telegram.handlers.generate_weekly_summary_text", AsyncMock(side_effect=ModelUnavailableError("m", "503")))
-    monkeypatch.setattr("app.telegram.jobs.generate_weekly_summary_text", AsyncMock(side_effect=ModelUnavailableError("m", "503")))
+    monkeypatch.setattr(
+        "app.telegram.handlers.get_health_range_summary", AsyncMock(return_value=sample_weekly)
+    )
+    monkeypatch.setattr(
+        "app.telegram.jobs.get_health_range_summary", AsyncMock(return_value=sample_weekly)
+    )
+    monkeypatch.setattr(
+        "app.telegram.handlers.generate_weekly_summary_text",
+        AsyncMock(side_effect=ModelUnavailableError("m", "503")),
+    )
+    monkeypatch.setattr(
+        "app.telegram.jobs.generate_weekly_summary_text",
+        AsyncMock(side_effect=ModelUnavailableError("m", "503")),
+    )
 
     await cmd_summary(_text_update("/summary", message_id=1), env_bundle.ctx)
     await cmd_summary(_text_update("/summary", message_id=2), env_bundle.ctx)
     assert env_bundle.retry_queue.active_count_for_user(555) == 1
-    assert env_bundle.bot.sent_messages[-1]["text"] == env_bundle.i18n.msg("ai_retry.already_queued")
+    assert env_bundle.bot.sent_messages[-1]["text"] == env_bundle.i18n.msg(
+        "ai_retry.already_queued"
+    )
 
     await weekly_summary_job(env_bundle.ctx)
     await env_bundle.retry_queue.run_with_retry(
         operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
-        bot=env_bundle.bot, job_queue=env_bundle.job_queue, i18n=env_bundle.i18n,
-        telegram_user_id=555, chat_id=555, task_label="extra_auto",
+        bot=env_bundle.bot,
+        job_queue=env_bundle.job_queue,
+        i18n=env_bundle.i18n,
+        telegram_user_id=555,
+        chat_id=555,
+        task_label="extra_auto",
     )
 
     for idx in range(2):
         await env_bundle.retry_queue.run_with_retry(
             operation=AsyncMock(side_effect=ModelQuotaExceededError("m", "quota")),
-            bot=env_bundle.bot, job_queue=env_bundle.job_queue, i18n=env_bundle.i18n,
-            telegram_user_id=555, chat_id=555, task_label=f"manual_{idx}",
+            bot=env_bundle.bot,
+            job_queue=env_bundle.job_queue,
+            i18n=env_bundle.i18n,
+            telegram_user_id=555,
+            chat_id=555,
+            task_label=f"manual_{idx}",
         )
     assert env_bundle.retry_queue.active_count_for_user(555) == 5
 
     # 6th task evicts oldest AWAITING_MANUAL rather than rejecting
     await env_bundle.retry_queue.run_with_retry(
         operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
-        bot=env_bundle.bot, job_queue=env_bundle.job_queue, i18n=env_bundle.i18n,
-        telegram_user_id=555, chat_id=555, task_label="text_6",
+        bot=env_bundle.bot,
+        job_queue=env_bundle.job_queue,
+        i18n=env_bundle.i18n,
+        telegram_user_id=555,
+        chat_id=555,
+        task_label="text_6",
     )
     assert env_bundle.retry_queue.active_count_for_user(555) == 5
 
-    manual_tasks = [t for t in env_bundle.retry_queue._tasks.values() if t.status == RetryTaskStatus.AWAITING_MANUAL]
+    manual_tasks = [
+        t
+        for t in env_bundle.retry_queue._tasks.values()
+        if t.status == RetryTaskStatus.AWAITING_MANUAL
+    ]
     assert len(manual_tasks) == 1
     manual_tasks[0].updated_at = datetime.now(UTC) - timedelta(hours=25)
     assert len(env_bundle.retry_queue.purge_expired_manual_tasks()) == 1
 
     await env_bundle.retry_queue.run_with_retry(
         operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
-        bot=env_bundle.bot, job_queue=env_bundle.job_queue, i18n=env_bundle.i18n,
-        telegram_user_id=777, chat_id=777, task_label="other_user",
+        bot=env_bundle.bot,
+        job_queue=env_bundle.job_queue,
+        i18n=env_bundle.i18n,
+        telegram_user_id=777,
+        chat_id=777,
+        task_label="other_user",
     )
     assert env_bundle.retry_queue.cancel_all_for_user(555) == 4
     assert env_bundle.retry_queue.active_count_for_user(555) == 0
@@ -446,7 +561,9 @@ async def test_fallback_model_continues_on_unsupported_media_and_preserves_503()
     assert _should_fallback_on_exception(ModelUnavailableError("m", "503")) is True
     assert _should_fallback_on_exception(NotImplementedError("Only images are supported")) is True
     assert _should_fallback_on_exception(UserError("Unsupported audio format: audio/ogg")) is True
-    assert _should_fallback_on_exception(RuntimeError("Unsupported binary content media type")) is True
+    assert (
+        _should_fallback_on_exception(RuntimeError("Unsupported binary content media type")) is True
+    )
     assert _should_fallback_on_exception(RuntimeError("database locked")) is False
     assert _should_fallback_on_exception(ValueError("bad value")) is False
 
@@ -454,7 +571,9 @@ async def test_fallback_model_continues_on_unsupported_media_and_preserves_503()
         raise ModelUnavailableError("google:gemini-3.8-flash", "503 unavailable")
 
     def fail_audio(_messages: Any, _info: Any) -> Any:
-        raise NotImplementedError("Only images are supported for BinaryContent in Groq user prompts")
+        raise NotImplementedError(
+            "Only images are supported for BinaryContent in Groq user prompts"
+        )
 
     fb = FallbackModel(
         FunctionModel(fail_503),
