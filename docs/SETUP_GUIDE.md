@@ -130,7 +130,7 @@ Mini Health Coach routes AI tasks across **three logical model tiers** (`ModelRo
 
 ### Alternative Supported Providers
 
-Because `Settings` captures extra provider variables from `.env` automatically (without `python-dotenv`), simply set the standard environment variable for your chosen provider and update `LLM_*` using `<provider>:<model>` syntax:
+Because `Settings` loads the documented provider credentials and endpoints from `.env` via explicit `SecretStr` fields (without `python-dotenv`) and exports them on demand, simply set the standard environment variable for your chosen provider and update `LLM_*` using `<provider>:<model>` syntax:
 
 - **OpenAI:**
   ```env

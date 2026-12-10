@@ -49,11 +49,8 @@ class ModelRole(StrEnum):
 
 def ensure_provider_env(settings: Settings) -> None:
     """Export configured provider env vars without overwriting existing environment variables."""
-    for raw_name, secret in settings.provider_env.items():
-        env_name = raw_name.strip().upper()
-        value = secret.get_secret_value().strip()
-        if env_name and value:
-            os.environ.setdefault(env_name, value)
+    for env_name, secret in settings.provider_env.items():
+        os.environ.setdefault(env_name, secret.get_secret_value())
 
 
 def _resolve_primary_model(settings: Settings, role: ModelRole) -> str:
