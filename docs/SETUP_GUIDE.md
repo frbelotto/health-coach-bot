@@ -130,7 +130,7 @@ Mini Health Coach routes AI tasks across **three logical model tiers** (`ModelRo
 
 ### Alternative Supported Providers
 
-Because `Settings` loads the documented provider credentials and endpoints from `.env` via explicit `SecretStr` fields (without `python-dotenv`) and exports them on demand, simply set the standard environment variable for your chosen provider and update `LLM_*` using `<provider>:<model>` syntax:
+Because `Settings` loads the documented provider credentials and endpoints from `.env` via explicit typed `Settings` fields (`SecretStr` for API keys and `str` for base URLs, without `python-dotenv`) and exports them on demand, simply set the standard environment variable for your chosen provider and update `LLM_*` using `<provider>:<model>` syntax:
 
 - **OpenAI:**
   ```env
@@ -247,7 +247,7 @@ Official reference: https://developers.google.com/health/setup
    - Install the **Tailscale** app and sign in with the **same Tailscale account** used in Step 1.
    - Open your bot in Telegram and send any first message (e.g., `/start`). The bot will reply in English asking for your preferred language and city/timezone (for example, `"Portuguese (Brazil), São Paulo"`).
    - Confirm the detected language, IANA timezone, and local time. Once setup finishes, run `/auth`, tap **Authorize via Tailscale**, sign in with your Google account, and grant permissions.
-   - *(Need to reset language or timezone later? Stop the container, delete `./data/i18n/config.json`, and restart — the bot will run onboarding again without losing your SQLite data or OAuth tokens.)*
+   - *(Need to reset language or timezone later? Run `docker compose exec health-coach rm /app/data/i18n/config.json && docker compose restart` — the bot will run onboarding again without losing your SQLite data or OAuth tokens.)*
 
 4. While your Google Cloud app remains in *Testing* mode, the bot proactively sends a 1-tap renewal reminder on the **6th day** before the 7-day OAuth refresh token expires.
 

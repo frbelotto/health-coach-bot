@@ -31,24 +31,11 @@ from app.i18n.translator import (
     create_onboarding_parser_agent,
 )
 
-PROVIDER_ENV_KEYS: tuple[str, ...] = (
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "OPENAI_API_KEY",
-    "OPENAI_BASE_URL",
-    "ANTHROPIC_API_KEY",
-    "OPENROUTER_API_KEY",
-    "GROQ_API_KEY",
-    "MISTRAL_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "OLLAMA_BASE_URL",
-)
-
 
 @pytest.fixture
 def clean_provider_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ensure no provider API keys or base URLs leak from the host environment."""
-    for key in PROVIDER_ENV_KEYS:
+    for key in Settings.provider_env_keys():
         monkeypatch.delenv(key, raising=False)
 
 
@@ -64,7 +51,20 @@ def test_settings_captures_provider_env_from_dotenv_without_leaking_secrets(
     clean_provider_env: None,
     tmp_path: Path,
 ) -> None:
-    """Load explicit .env provider fields as SecretStr and expose provider_env without leaking secrets."""
+    """Load explicit .env provider fields and expose provider_env without leaking API secrets."""
+    assert Settings.provider_env_keys() == (
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GROQ_API_KEY",
+        "MISTRAL_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "OLLAMA_BASE_URL",
+    )
+
     env_file = tmp_path / ".env"
     env_file.write_text(
         "\n".join(
@@ -93,10 +93,12 @@ def test_settings_captures_provider_env_from_dotenv_without_leaking_secrets(
     assert settings.gemini_api_key.get_secret_value() == "sk-gemini-secret-111"
     assert settings.google_api_key.get_secret_value() == "sk-google-secret-222"
     assert settings.openai_api_key.get_secret_value() == "sk-openai-secret-123"
-    assert settings.openai_base_url.get_secret_value() == "http://127.0.0.1:8000/v1"
+    assert isinstance(settings.openai_base_url, str)
+    assert settings.openai_base_url == "http://127.0.0.1:8000/v1"
     assert settings.anthropic_api_key.get_secret_value() == "sk-ant-secret-456"
     assert settings.openrouter_api_key.get_secret_value() == "sk-openrouter-secret-333"
-    assert settings.ollama_base_url.get_secret_value() == "http://127.0.0.1:11434/v1"
+    assert isinstance(settings.ollama_base_url, str)
+    assert settings.ollama_base_url == "http://127.0.0.1:11434/v1"
     assert settings.deepseek_api_key.get_secret_value() == "sk-deepseek-789"
 
     assert set(settings.provider_env.keys()) == {
@@ -110,16 +112,19 @@ def test_settings_captures_provider_env_from_dotenv_without_leaking_secrets(
         "DEEPSEEK_API_KEY",
     }
     assert isinstance(settings.provider_env["OPENAI_API_KEY"], SecretStr)
+    assert isinstance(settings.provider_env["OPENAI_BASE_URL"], SecretStr)
+    assert isinstance(settings.provider_env["OLLAMA_BASE_URL"], SecretStr)
     assert settings.provider_env["GEMINI_API_KEY"].get_secret_value() == "sk-gemini-secret-111"
     assert settings.provider_env["GOOGLE_API_KEY"].get_secret_value() == "sk-google-secret-222"
     assert settings.provider_env["OPENAI_API_KEY"].get_secret_value() == "sk-openai-secret-123"
     assert settings.provider_env["OPENAI_BASE_URL"].get_secret_value() == "http://127.0.0.1:8000/v1"
     assert settings.provider_env["ANTHROPIC_API_KEY"].get_secret_value() == "sk-ant-secret-456"
     assert (
-        settings.provider_env["OPENROUTER_API_KEY"].get_secret_value()
-        == "sk-openrouter-secret-333"
+        settings.provider_env["OPENROUTER_API_KEY"].get_secret_value() == "sk-openrouter-secret-333"
     )
-    assert settings.provider_env["OLLAMA_BASE_URL"].get_secret_value() == "http://127.0.0.1:11434/v1"
+    assert (
+        settings.provider_env["OLLAMA_BASE_URL"].get_secret_value() == "http://127.0.0.1:11434/v1"
+    )
     assert settings.provider_env["DEEPSEEK_API_KEY"].get_secret_value() == "sk-deepseek-789"
     assert "GROQ_API_KEY" not in settings.provider_env
     assert "MISTRAL_API_KEY" not in settings.provider_env
@@ -130,28 +135,32 @@ def test_settings_captures_provider_env_from_dotenv_without_leaking_secrets(
         "sk-gemini-secret-111",
         "sk-google-secret-222",
         "sk-openai-secret-123",
-        "http://127.0.0.1:8000/v1",
         "sk-ant-secret-456",
         "sk-openrouter-secret-333",
-        "http://127.0.0.1:11434/v1",
         "sk-deepseek-789",
     ):
         assert leaked not in serialized
+
+    assert "http://127.0.0.1:8000/v1" in repr(settings)
+    assert "http://127.0.0.1:11434/v1" in repr(settings)
 
     trimmed = Settings(
         _env_file=None,
         openai_api_key="  sk-trimmed  ",
         groq_api_key="  gsk-trimmed  ",
         mistral_api_key="  msk-trimmed  ",
+        ollama_base_url="  http://127.0.0.1:11434/v1  ",
     )
     assert set(trimmed.provider_env.keys()) == {
         "OPENAI_API_KEY",
         "GROQ_API_KEY",
         "MISTRAL_API_KEY",
+        "OLLAMA_BASE_URL",
     }
     assert trimmed.provider_env["OPENAI_API_KEY"].get_secret_value() == "sk-trimmed"
     assert trimmed.provider_env["GROQ_API_KEY"].get_secret_value() == "gsk-trimmed"
     assert trimmed.provider_env["MISTRAL_API_KEY"].get_secret_value() == "msk-trimmed"
+    assert trimmed.provider_env["OLLAMA_BASE_URL"].get_secret_value() == "http://127.0.0.1:11434/v1"
 
     trimmed_serialized = f"{repr(trimmed)} {str(trimmed)}"
     assert "sk-trimmed" not in trimmed_serialized
