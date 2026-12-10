@@ -24,6 +24,7 @@ Because this is a private single-tenant service, the primary threats are:
 - **POSIX File Permissions:** On POSIX systems, the SQLite parent directory is restricted to `0o700` and the database file (plus `-wal` and `-shm` files when present) to `0o600`.
 - **Ephemeral Media & Draft Scrubbing:** Downloaded photos and audio are stored temporarily in `MEDIA_CACHE_DIR` and deleted when drafts are saved, cancelled, or expired. Periodic cleanup also scrubs `message_history_json` (which can contain base64-encoded media) on non-active drafts.
 - **Sanitized Logs & Errors:** Sensitive configuration fields use `pydantic.SecretStr` so they are masked in `repr()`/debug output. OAuth token exchange and refresh failures log only HTTP status codes and safe OAuth `error` codes, never raw response bodies or tokens.
+- **Hardened Non-Root Container:** The Docker container runs as unprivileged `USER appuser` (`10001:10001`), keeps application code and `.venv` read-only (owned by `root`), restricts writable ownership to `/app/data` (`health-coach-data` named volume) and `/app/locales`, and runs with `cap_drop: [ALL]` and `security_opt: [no-new-privileges:true]`.
 - **Docker Build Isolation:** `.dockerignore` excludes `.env`, `data/`, `*.db*`, `media_cache/`, `.git/`, and local caches from Docker build contexts.
 
 ## Operator Checklist Before Deploying

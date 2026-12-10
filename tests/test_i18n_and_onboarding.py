@@ -70,7 +70,9 @@ def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
     return Settings(**defaults)  # type: ignore[arg-type]
 
 
-def _make_pt_br_catalogs(i18n: I18nService) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+def _make_pt_br_catalogs(
+    i18n: I18nService,
+) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     buttons = {k: f"[pt-BR] {v}" for k, v in i18n._base_buttons.items()}  # noqa: SLF001
     commands = {k: f"[pt-BR] {v}" for k, v in i18n._base_commands.items()}  # noqa: SLF001
     messages = {k: f"[pt-BR] {v}" for k, v in i18n._base_messages.items()}  # noqa: SLF001
@@ -312,7 +314,10 @@ async def test_english_shortcut_skips_llm_and_validator_falls_back_per_key(
         translator=AsyncMock(return_value=(bad_buttons, bad_commands, bad_messages)),
     )
     assert i18n_pt.button("save") == i18n_pt._base_buttons["save"]  # noqa: SLF001
-    assert i18n_pt.msg("meal.saved_header", title="Almoço") == "✅ <b>Saved to Google Health!</b>\n🍽️ Almoço"
+    assert (
+        i18n_pt.msg("meal.saved_header", title="Almoço")
+        == "✅ <b>Saved to Google Health!</b>\n🍽️ Almoço"
+    )
     assert i18n_pt.msg("today.error") == "Erro ao buscar dados de hoje."
 
 
@@ -452,9 +457,18 @@ async def test_today_ai_formatter_and_profile_deterministic(
     sample_summary = DailyHealthSummary(
         day=date(2026, 12, 6),
         calories_consumed_kcal=1800,
-        exercises=[ExerciseSummary(date_label="2026-12-06", exercise_type="Other", display_name="Padel", duration_minutes=60)],
+        exercises=[
+            ExerciseSummary(
+                date_label="2026-12-06",
+                exercise_type="Other",
+                display_name="Padel",
+                duration_minutes=60,
+            )
+        ],
     )
-    monkeypatch.setattr("app.telegram.handlers.get_daily_summary", AsyncMock(return_value=sample_summary))
+    monkeypatch.setattr(
+        "app.telegram.handlers.get_daily_summary", AsyncMock(return_value=sample_summary)
+    )
 
     reply_html_today = AsyncMock()
     reply_text = AsyncMock()
@@ -553,7 +567,9 @@ async def test_oauth_callback_localized_html_for_all_outcomes(
 
         # 5. Success
         await db.save_oauth_state("good-state-2")
-        monkeypatch.setattr("app.oauth_server.exchange_code_for_tokens", AsyncMock(return_value=None))
+        monkeypatch.setattr(
+            "app.oauth_server.exchange_code_for_tokens", AsyncMock(return_value=None)
+        )
         r5 = await client.get("/oauth/callback", params={"code": "abc", "state": "good-state-2"})
         assert r5.status_code == 200
         assert "[pt-BR]" in r5.text
@@ -623,7 +639,9 @@ async def test_accept_language_header_weekly_job_tz_and_sqlite_upgrade(tmp_path:
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
         gh = GoogleHealthClient(settings, db, http_client=http_client, i18n=i18n)
-        await gh.daily_rollup("steps", start_local=datetime.now(i18n.tz), end_local=datetime.now(i18n.tz))
+        await gh.daily_rollup(
+            "steps", start_local=datetime.now(i18n.tz), end_local=datetime.now(i18n.tz)
+        )
     assert seen_headers == ["pt-BR"]
 
 
@@ -698,7 +716,10 @@ async def test_i18n_load_handles_key_mismatch_corrupt_config_normal_restart_and_
         language_name="Português (Brasil)",
         translator=AsyncMock(return_value=(pt_catalogs[0], pt_catalogs[1], broken_msgs)),
     )
-    assert mismatched.msg("meal.saved_header", title="Lunch") == "✅ <b>Saved to Google Health!</b>\n🍽️ Lunch"
+    assert (
+        mismatched.msg("meal.saved_header", title="Lunch")
+        == "✅ <b>Saved to Google Health!</b>\n🍽️ Lunch"
+    )
 
     # Corrupt config.json and invalid timezone -> safe unconfigured fallback
     i18n.config_path.write_text("{not valid json", encoding="utf-8")
@@ -897,8 +918,12 @@ async def test_localized_meal_preview_keyboards_and_callback_flows(tmp_path: Pat
         consumed_at_iso="2026-12-06T12:30:00-03:00",
         recommended_granularity="separated",
         items=[
-            MealItem(name="Frango", portion_description="150g", calories_kcal=250.0, protein_grams=40.0),
-            MealItem(name="Arroz", portion_description="100g", calories_kcal=130.0, carbs_grams=28.0),
+            MealItem(
+                name="Frango", portion_description="150g", calories_kcal=250.0, protein_grams=40.0
+            ),
+            MealItem(
+                name="Arroz", portion_description="100g", calories_kcal=130.0, carbs_grams=28.0
+            ),
         ],
     )
     preview = format_meal_preview(analysis, granularity_mode="separated", tz=i18n.tz, i18n=i18n)
@@ -921,7 +946,9 @@ async def test_localized_meal_preview_keyboards_and_callback_flows(tmp_path: Pat
         create_hydration_log=AsyncMock(),
         batch_delete=AsyncMock(),
     )
-    ctx = SimpleNamespace(bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n})
+    ctx = SimpleNamespace(
+        bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n}
+    )
 
     # Unauthorized callback
     unauth_answer = AsyncMock()
@@ -947,7 +974,9 @@ async def test_localized_meal_preview_keyboards_and_callback_flows(tmp_path: Pat
     await handle_callback_query(
         SimpleNamespace(
             effective_user=SimpleNamespace(id=555),
-            callback_query=SimpleNamespace(data=f"toggle:{d1.id}", answer=AsyncMock(), edit_message_text=edit_mock),
+            callback_query=SimpleNamespace(
+                data=f"toggle:{d1.id}", answer=AsyncMock(), edit_message_text=edit_mock
+            ),
         ),
         ctx,
     )
@@ -957,7 +986,9 @@ async def test_localized_meal_preview_keyboards_and_callback_flows(tmp_path: Pat
     await handle_callback_query(
         SimpleNamespace(
             effective_user=SimpleNamespace(id=555),
-            callback_query=SimpleNamespace(data=f"cancel:{d1.id}", answer=AsyncMock(), edit_message_text=edit_mock),
+            callback_query=SimpleNamespace(
+                data=f"cancel:{d1.id}", answer=AsyncMock(), edit_message_text=edit_mock
+            ),
         ),
         ctx,
     )
@@ -1011,7 +1042,9 @@ async def test_localized_meal_preview_keyboards_and_callback_flows(tmp_path: Pat
         resource_names=["dp-3"],
         summary_text="Snack",
     )
-    gh_client.batch_delete = AsyncMock(side_effect=GoogleHealthAuthError("expired", error_key="session_expired"))
+    gh_client.batch_delete = AsyncMock(
+        side_effect=GoogleHealthAuthError("expired", error_key="session_expired")
+    )
     undo_reply = AsyncMock()
     await handle_callback_query(
         SimpleNamespace(
@@ -1084,12 +1117,16 @@ async def test_localized_handlers_and_weekly_summary_job(
     await cmd_authcode(upd, ctx)
     assert "[pt-BR] Usage:" in reply_text.await_args.args[0]
 
-    monkeypatch.setattr("app.telegram.handlers.exchange_code_for_tokens", AsyncMock(side_effect=RuntimeError("bad")))
+    monkeypatch.setattr(
+        "app.telegram.handlers.exchange_code_for_tokens", AsyncMock(side_effect=RuntimeError("bad"))
+    )
     ctx.args = ["bad-code"]
     await cmd_authcode(upd, ctx)
     assert "[pt-BR] ❌ Failed" in reply_text.await_args.args[0]
 
-    monkeypatch.setattr("app.telegram.handlers.exchange_code_for_tokens", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "app.telegram.handlers.exchange_code_for_tokens", AsyncMock(return_value=None)
+    )
     ctx.args = ["good-code"]
     await cmd_authcode(upd, ctx)
     assert "[pt-BR] ✅ Google Health connected" in reply_text.await_args.args[0]
@@ -1103,22 +1140,36 @@ async def test_localized_handlers_and_weekly_summary_job(
 
     # /summary error
     sample_weekly = WeeklyHealthSummary(start_date=date(2026, 12, 1), end_date=date(2026, 12, 7))
-    monkeypatch.setattr("app.telegram.handlers.get_health_range_summary", AsyncMock(return_value=sample_weekly))
-    monkeypatch.setattr("app.telegram.handlers.generate_weekly_summary_text", AsyncMock(side_effect=RuntimeError("429")))
+    monkeypatch.setattr(
+        "app.telegram.handlers.get_health_range_summary", AsyncMock(return_value=sample_weekly)
+    )
+    monkeypatch.setattr(
+        "app.telegram.handlers.generate_weekly_summary_text",
+        AsyncMock(side_effect=RuntimeError("429")),
+    )
     await cmd_summary(upd, ctx)
     assert "[pt-BR] ⚠️ Could not generate the weekly summary" in reply_text.await_args.args[0]
 
     # weekly_summary_job success & error
     bot_mock = SimpleNamespace(send_message=AsyncMock())
     job_ctx = SimpleNamespace(bot=bot_mock, bot_data=ctx.bot_data)
-    monkeypatch.setattr("app.telegram.jobs.get_health_range_summary", AsyncMock(return_value=sample_weekly))
-    monkeypatch.setattr("app.telegram.jobs.generate_weekly_summary_text", AsyncMock(return_value="Ótima semana!"))
+    monkeypatch.setattr(
+        "app.telegram.jobs.get_health_range_summary", AsyncMock(return_value=sample_weekly)
+    )
+    monkeypatch.setattr(
+        "app.telegram.jobs.generate_weekly_summary_text", AsyncMock(return_value="Ótima semana!")
+    )
     await weekly_summary_job(job_ctx)
     assert "Ótima semana!" in bot_mock.send_message.await_args.kwargs["text"]
 
-    monkeypatch.setattr("app.telegram.jobs.generate_weekly_summary_text", AsyncMock(side_effect=RuntimeError("err")))
+    monkeypatch.setattr(
+        "app.telegram.jobs.generate_weekly_summary_text", AsyncMock(side_effect=RuntimeError("err"))
+    )
     await weekly_summary_job(job_ctx)
-    assert "[pt-BR] ⚠️ Could not generate the automatic weekly summary" in bot_mock.send_message.await_args.kwargs["text"]
+    assert (
+        "[pt-BR] ⚠️ Could not generate the automatic weekly summary"
+        in bot_mock.send_message.await_args.kwargs["text"]
+    )
     await gh_client.close()
 
 
@@ -1145,7 +1196,9 @@ async def test_oauth_start_500_redirect_and_healthz_during_regen(tmp_path: Path)
         assert r_500.status_code == 500
         assert "GOOGLE_CLIENT_ID" in r_500.json()["detail"]
 
-    configured_settings = _make_settings(tmp_path, google_client_id="cid", google_client_secret="sec")
+    configured_settings = _make_settings(
+        tmp_path, google_client_id="cid", google_client_secret="sec"
+    )
     await i18n.complete_onboarding(
         configured_settings,
         language_code="pt-BR",
@@ -1190,7 +1243,9 @@ async def test_google_health_auth_error_keys(tmp_path: Path) -> None:
 
     # 2. Refresh HTTP 400 -> session_expired
     async with httpx2.AsyncClient(
-        transport=httpx2.MockTransport(lambda _r: httpx2.Response(400, json={"error": "invalid_grant"}))
+        transport=httpx2.MockTransport(
+            lambda _r: httpx2.Response(400, json={"error": "invalid_grant"})
+        )
     ) as http_400:
         gh2 = GoogleHealthClient(settings, db, http_client=http_400)
         with pytest.raises(GoogleHealthAuthError) as exc2:
@@ -1222,7 +1277,9 @@ async def test_catalog_targeted_repair_retry_fixes_missing_invalid_and_untransla
     pass1_messages["auth.instructions"] = (
         '🔐 <b>Conectar\n<a href="{tailscale_url}">Tailscale</a> <a href="{google_url}">Google</a>'
     )
-    pass1_messages["barcode.incomplete_nutrition"] = i18n._base_messages["barcode.incomplete_nutrition"]  # noqa: SLF001
+    pass1_messages["barcode.incomplete_nutrition"] = i18n._base_messages[
+        "barcode.incomplete_nutrition"
+    ]  # noqa: SLF001
 
     recorded_calls: list[tuple[dict[str, str], dict[str, str], dict[str, str]]] = []
 
@@ -1281,9 +1338,9 @@ async def test_catalog_targeted_repair_retry_fixes_missing_invalid_and_untransla
         product_link="P",
         contribute_link="C",
     ).startswith("[pt-BR]")
-    assert i18n.msg("auth.instructions", tailscale_url="https://a", google_url="https://b").startswith(
-        "[pt-BR]"
-    )
+    assert i18n.msg(
+        "auth.instructions", tailscale_url="https://a", google_url="https://b"
+    ).startswith("[pt-BR]")
 
     reloaded = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     reloaded.load()

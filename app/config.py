@@ -2,22 +2,19 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Annotated
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-_PROVIDER_ENV_FIELDS: tuple[str, ...] = (
-    "gemini_api_key",
-    "google_api_key",
-    "openai_api_key",
-    "openai_base_url",
-    "anthropic_api_key",
-    "openrouter_api_key",
-    "groq_api_key",
-    "mistral_api_key",
-    "deepseek_api_key",
-    "ollama_base_url",
-)
+
+class _ProviderEnvMarker:
+    """Metadata marker identifying Settings fields exported via Settings.provider_env."""
+
+
+_PROVIDER_ENV = _ProviderEnvMarker()
+ProviderEnvSecret = Annotated[SecretStr, _PROVIDER_ENV, Field(repr=False)]
+ProviderEnvStr = Annotated[str, _PROVIDER_ENV]
 
 
 class Settings(BaseSettings):
@@ -57,17 +54,17 @@ class Settings(BaseSettings):
         default="google:gemini-3.8-flash,google:gemini-3.5-flash-lite,google:gemini-4-hydrogen",
         description="Comma-separated list of fallback models for 429/quota errors",
     )
-    # LLM Provider credentials & endpoints (explicit SecretStr fields exported on demand)
-    gemini_api_key: SecretStr = Field(default=SecretStr(""), repr=False)
-    google_api_key: SecretStr = Field(default=SecretStr(""), repr=False)
-    openai_api_key: SecretStr = Field(default=SecretStr(""), repr=False)
-    openai_base_url: SecretStr = Field(default=SecretStr(""), repr=False)
-    anthropic_api_key: SecretStr = Field(default=SecretStr(""), repr=False)
-    openrouter_api_key: SecretStr = Field(default=SecretStr(""), repr=False)
-    groq_api_key: SecretStr = Field(default=SecretStr(""), repr=False)
-    mistral_api_key: SecretStr = Field(default=SecretStr(""), repr=False)
-    deepseek_api_key: SecretStr = Field(default=SecretStr(""), repr=False)
-    ollama_base_url: SecretStr = Field(default=SecretStr(""), repr=False)
+    # LLM Provider credentials & endpoints (single source of truth via model_fields metadata)
+    gemini_api_key: ProviderEnvSecret = SecretStr("")
+    google_api_key: ProviderEnvSecret = SecretStr("")
+    openai_api_key: ProviderEnvSecret = SecretStr("")
+    openai_base_url: ProviderEnvStr = ""
+    anthropic_api_key: ProviderEnvSecret = SecretStr("")
+    openrouter_api_key: ProviderEnvSecret = SecretStr("")
+    groq_api_key: ProviderEnvSecret = SecretStr("")
+    mistral_api_key: ProviderEnvSecret = SecretStr("")
+    deepseek_api_key: ProviderEnvSecret = SecretStr("")
+    ollama_base_url: ProviderEnvStr = ""
 
     # Google Cloud OAuth 2.0 (Google Health API v4)
     google_client_id: str = Field(default="")
@@ -119,13 +116,26 @@ class Settings(BaseSettings):
     def fallback_model_list(self) -> list[str]:
         return [m.strip() for m in self.llm_fallback_models.split(",") if m.strip()]
 
+    @classmethod
+    def provider_env_keys(cls) -> tuple[str, ...]:
+        """Return uppercase environment variable names for all provider-env fields."""
+        return tuple(
+            field_name.upper()
+            for field_name, field_info in cls.model_fields.items()
+            if _PROVIDER_ENV in field_info.metadata
+        )
+
     @property
     def provider_env(self) -> dict[str, SecretStr]:
         """Return non-empty configured provider environment variables as a SecretStr map."""
         env: dict[str, SecretStr] = {}
-        for field_name in _PROVIDER_ENV_FIELDS:
-            secret: SecretStr = getattr(self, field_name)
-            value = secret.get_secret_value().strip()
+        for field_name, field_info in type(self).model_fields.items():
+            if _PROVIDER_ENV not in field_info.metadata:
+                continue
+            raw_value: SecretStr | str = getattr(self, field_name)
+            value = (
+                raw_value.get_secret_value() if isinstance(raw_value, SecretStr) else raw_value
+            ).strip()
             if value:
                 env[field_name.upper()] = SecretStr(value)
         return env

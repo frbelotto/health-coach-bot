@@ -74,7 +74,11 @@ def _parse_civil_datetime_dict(civil: dict[str, Any] | None, tz: ZoneInfo) -> da
     t = civil.get("time") or {}
     return datetime.combine(
         d,
-        time(_opt_int(t.get("hours")) or 0, _opt_int(t.get("minutes")) or 0, _opt_int(t.get("seconds")) or 0),
+        time(
+            _opt_int(t.get("hours")) or 0,
+            _opt_int(t.get("minutes")) or 0,
+            _opt_int(t.get("seconds")) or 0,
+        ),
         tzinfo=tz,
     )
 
@@ -83,12 +87,21 @@ def _parse_sample_local_dt(sample_time: dict[str, Any] | None, tz: ZoneInfo) -> 
     if not sample_time or not isinstance(sample_time, dict):
         return None
     physical = _parse_iso_dt(sample_time.get("physicalTime"))
-    return physical.astimezone(tz) if physical else _parse_civil_datetime_dict(sample_time.get("civilTime"), tz)
+    return (
+        physical.astimezone(tz)
+        if physical
+        else _parse_civil_datetime_dict(sample_time.get("civilTime"), tz)
+    )
 
 
 def _extract_nutrients(nutrients: list[dict[str, Any]] | None, qty_key: str) -> dict[str, float]:
     out = {"protein": 0.0, "fiber": 0.0, "sugar": 0.0, "saturated_fat": 0.0, "sodium_mg": 0.0}
-    mapping = {"PROTEIN": "protein", "DIETARY_FIBER": "fiber", "SUGAR": "sugar", "SATURATED_FAT": "saturated_fat"}
+    mapping = {
+        "PROTEIN": "protein",
+        "DIETARY_FIBER": "fiber",
+        "SUGAR": "sugar",
+        "SATURATED_FAT": "saturated_fat",
+    }
     for nut in nutrients or []:
         name = nut.get("nutrient")
         grams = float((nut.get("quantity") or {}).get(qty_key) or 0.0)
@@ -144,7 +157,9 @@ def _parse_sleep_point(point: dict[str, Any], tz: ZoneInfo) -> SleepSummary | No
 
     stages = {s.get("type"): int(s.get("minutes") or 0) for s in summary.get("stagesSummary", [])}
     efficiency_pct = (
-        min(max(round(minutes_asleep * 100 / minutes_in_bed), 0), 100) if minutes_in_bed > 0 else None
+        min(max(round(minutes_asleep * 100 / minutes_in_bed), 0), 100)
+        if minutes_in_bed > 0
+        else None
     )
     return SleepSummary(
         date_label=local_end.date().isoformat(),
@@ -164,13 +179,20 @@ def _parse_sleep_point(point: dict[str, Any], tz: ZoneInfo) -> SleepSummary | No
 def _parse_exercise_point(point: dict[str, Any], tz: ZoneInfo) -> ExerciseSummary | None:
     exercise = point.get("exercise") or {}
     interval = exercise.get("interval") or {}
-    start_dt, end_dt = _parse_iso_dt(interval.get("startTime")), _parse_iso_dt(interval.get("endTime"))
+    start_dt, end_dt = (
+        _parse_iso_dt(interval.get("startTime")),
+        _parse_iso_dt(interval.get("endTime")),
+    )
     if not start_dt or not end_dt:
         return None
 
     metrics = exercise.get("metricsSummary") or {}
     calories = _opt_float(metrics.get("caloriesKcal"))
-    if calories is None and isinstance(metrics.get("calories"), dict) and "kcal" in metrics["calories"]:
+    if (
+        calories is None
+        and isinstance(metrics.get("calories"), dict)
+        and "kcal" in metrics["calories"]
+    ):
         calories = _opt_float(metrics["calories"]["kcal"])
 
     active_sec = parse_protobuf_duration_seconds(exercise.get("activeDuration"))
@@ -182,7 +204,9 @@ def _parse_exercise_point(point: dict[str, Any], tz: ZoneInfo) -> ExerciseSummar
         display_name=str(raw_display).strip() or None if raw_display else None,
         duration_minutes=max(int((end_dt - start_dt).total_seconds() // 60), 1),
         calories_kcal=calories,
-        active_duration_minutes=max(int(round(active_sec / 60.0)), 1) if active_sec and active_sec > 0 else None,
+        active_duration_minutes=max(int(round(active_sec / 60.0)), 1)
+        if active_sec and active_sec > 0
+        else None,
         distance_km=round(dist_mm / 1_000_000.0, 2) if dist_mm and dist_mm > 0 else None,
         avg_heart_rate_bpm=_opt_int(metrics.get("averageHeartRateBeatsPerMinute")),
         active_zone_minutes=_opt_int(metrics.get("activeZoneMinutes")),
@@ -190,11 +214,17 @@ def _parse_exercise_point(point: dict[str, Any], tz: ZoneInfo) -> ExerciseSummar
     )
 
 
-def _parse_meal_log_point(point: dict[str, Any], tz: ZoneInfo) -> tuple[date, MealLogSummary] | None:
+def _parse_meal_log_point(
+    point: dict[str, Any], tz: ZoneInfo
+) -> tuple[date, MealLogSummary] | None:
     nl = point.get("nutritionLog") or {}
     interval = nl.get("interval") or {}
     start_dt = _parse_iso_dt(interval.get("startTime"))
-    local_start = start_dt.astimezone(tz) if start_dt else _parse_civil_datetime_dict(interval.get("civilStartTime"), tz)
+    local_start = (
+        start_dt.astimezone(tz)
+        if start_dt
+        else _parse_civil_datetime_dict(interval.get("civilStartTime"), tz)
+    )
     if not local_start:
         return None
     nut = _extract_nutrients(nl.get("nutrients"), "grams")
@@ -263,7 +293,10 @@ def _apply_body_and_recovery(
 
     for p in res["hrv"]:
         hrv = p.get("dailyHeartRateVariability") or {}
-        d, val = _parse_date_dict(hrv.get("date")), _opt_float(hrv.get("averageHeartRateVariabilityMilliseconds"))
+        d, val = (
+            _parse_date_dict(hrv.get("date")),
+            _opt_float(hrv.get("averageHeartRateVariabilityMilliseconds")),
+        )
         if d in days_map and val is not None:
             days_map[d].hrv_ms = round(val, 1)
 
@@ -273,7 +306,11 @@ def _apply_body_and_recovery(
         d, val = _parse_date_dict(vo2.get("date")), _opt_float(vo2.get("vo2Max"))
         if d and val is not None:
             raw_lvl = vo2.get("cardioFitnessLevel")
-            level = str(raw_lvl).replace("_", " ").title() if raw_lvl and raw_lvl != "CARDIO_FITNESS_LEVEL_UNSPECIFIED" else None
+            level = (
+                str(raw_lvl).replace("_", " ").title()
+                if raw_lvl and raw_lvl != "CARDIO_FITNESS_LEVEL_UNSPECIFIED"
+                else None
+            )
             vo2_num = round(val, 1)
             vo2_entries.append((d, vo2_num, level))
             if d in days_map:
@@ -283,7 +320,10 @@ def _apply_body_and_recovery(
     weight_by_day: dict[date, list[float]] = {}
     for p in res.get("weight", []):
         w = p.get("weight") or {}
-        grams, dt = _opt_float(w.get("weightGrams")), _parse_sample_local_dt(w.get("sampleTime"), tz)
+        grams, dt = (
+            _opt_float(w.get("weightGrams")),
+            _parse_sample_local_dt(w.get("sampleTime"), tz),
+        )
         if grams and grams > 0 and dt:
             kg = grams / 1000.0
             weight_samples.append((dt, kg))
@@ -307,7 +347,10 @@ def _apply_body_and_recovery(
     height_samples: list[tuple[datetime, float]] = []
     for p in res.get("height", []):
         h = p.get("height") or {}
-        mm, dt = _opt_float(h.get("heightMillimeters")), _parse_sample_local_dt(h.get("sampleTime"), tz)
+        mm, dt = (
+            _opt_float(h.get("heightMillimeters")),
+            _parse_sample_local_dt(h.get("sampleTime"), tz),
+        )
         if mm and mm > 0:
             height_samples.append((dt or datetime.min.replace(tzinfo=tz), mm / 10.0))
 
@@ -316,7 +359,9 @@ def _apply_body_and_recovery(
         latest_dt, latest_kg = max(weight_samples, key=lambda x: x[0])
         latest_weight_kg, latest_weight_date = round(latest_kg, 1), latest_dt.date().isoformat()
         daily_avgs = {d: sum(v) / len(v) for d, v in sorted(weight_by_day.items())}
-        recent_7d = [v for d, v in daily_avgs.items() if end_date - timedelta(days=6) <= d <= end_date]
+        recent_7d = [
+            v for d, v in daily_avgs.items() if end_date - timedelta(days=6) <= d <= end_date
+        ]
         if recent_7d:
             weight_7d_avg_kg = round(sum(recent_7d) / len(recent_7d), 1)
         if len(daily_avgs) >= 2:
@@ -329,7 +374,11 @@ def _apply_body_and_recovery(
         latest_bf, latest_bf_date = round(bf_pct, 1), bf_dt.date().isoformat()
 
     height_cm = round(max(height_samples, key=lambda x: x[0])[1], 1) if height_samples else None
-    bmi = round(latest_weight_kg / ((height_cm / 100.0) ** 2), 1) if latest_weight_kg and height_cm else None
+    bmi = (
+        round(latest_weight_kg / ((height_cm / 100.0) ** 2), 1)
+        if latest_weight_kg and height_cm
+        else None
+    )
 
     latest_vo2 = latest_vo2_date = latest_level = None
     if vo2_entries:
@@ -349,7 +398,11 @@ def _apply_body_and_recovery(
         latest_vo2_max_date=latest_vo2_date,
         latest_cardio_fitness_level=latest_level,
     )
-    return snap if any(getattr(snap, f) is not None for f in BodyMetricsSnapshot.model_fields) else None
+    return (
+        snap
+        if any(getattr(snap, f) is not None for f in BodyMetricsSnapshot.model_fields)
+        else None
+    )
 
 
 async def get_health_range_summary(
@@ -376,23 +429,60 @@ async def get_health_range_summary(
         "total_calories": _safe_daily_rollup(client, "total-calories", start_local, end_local),
         "azm": _safe_daily_rollup(client, "active-zone-minutes", start_local, end_local),
         "sedentary": _safe_daily_rollup(client, "sedentary-period", start_local, end_local),
-        "sleep": _safe_reconcile(client, "sleep", _range_filter("sleep.interval.civil_end_time", start_str, end_str)),
-        "exercise": _safe_reconcile(client, "exercise", _range_filter("exercise.interval.civil_start_time", start_str, end_str)),
-        "rhr": _safe_reconcile(client, "daily-resting-heart-rate", _range_filter("daily_resting_heart_rate.date", start_str, end_str), page_size=100),
-        "hrv": _safe_reconcile(client, "daily-heart-rate-variability", _range_filter("daily_heart_rate_variability.date", start_str, end_str), page_size=100),
-        "vo2": _safe_reconcile(client, "daily-vo2-max", _range_filter("daily_vo2_max.date", lookback_str, end_str), page_size=100),
+        "sleep": _safe_reconcile(
+            client, "sleep", _range_filter("sleep.interval.civil_end_time", start_str, end_str)
+        ),
+        "exercise": _safe_reconcile(
+            client,
+            "exercise",
+            _range_filter("exercise.interval.civil_start_time", start_str, end_str),
+        ),
+        "rhr": _safe_reconcile(
+            client,
+            "daily-resting-heart-rate",
+            _range_filter("daily_resting_heart_rate.date", start_str, end_str),
+            page_size=100,
+        ),
+        "hrv": _safe_reconcile(
+            client,
+            "daily-heart-rate-variability",
+            _range_filter("daily_heart_rate_variability.date", start_str, end_str),
+            page_size=100,
+        ),
+        "vo2": _safe_reconcile(
+            client,
+            "daily-vo2-max",
+            _range_filter("daily_vo2_max.date", lookback_str, end_str),
+            page_size=100,
+        ),
     }
     if include_meal_details:
         tasks["meal_details"] = _safe_reconcile(
-            client, "nutrition-log", _range_filter("nutrition_log.interval.civil_start_time", start_str, end_str), page_size=100
+            client,
+            "nutrition-log",
+            _range_filter("nutrition_log.interval.civil_start_time", start_str, end_str),
+            page_size=100,
         )
     if include_body_lookback:
-        tasks["weight"] = _safe_reconcile(client, "weight", _range_filter("weight.sample_time.civil_time", lookback_str, end_str), page_size=100)
-        tasks["body_fat"] = _safe_reconcile(client, "body-fat", _range_filter("body_fat.sample_time.civil_time", lookback_str, end_str), page_size=100)
+        tasks["weight"] = _safe_reconcile(
+            client,
+            "weight",
+            _range_filter("weight.sample_time.civil_time", lookback_str, end_str),
+            page_size=100,
+        )
+        tasks["body_fat"] = _safe_reconcile(
+            client,
+            "body-fat",
+            _range_filter("body_fat.sample_time.civil_time", lookback_str, end_str),
+            page_size=100,
+        )
         tasks["height"] = _safe_reconcile(client, "height", filter_expr=None, page_size=25)
 
     res = dict(zip(tasks.keys(), await asyncio.gather(*tasks.values()), strict=True))
-    days_map = {start_date + timedelta(days=i): DailyHealthSummary(day=start_date + timedelta(days=i)) for i in range((end_date - start_date).days + 1)}
+    days_map = {
+        start_date + timedelta(days=i): DailyHealthSummary(day=start_date + timedelta(days=i))
+        for i in range((end_date - start_date).days + 1)
+    }
 
     for p in res["nutrition"]:
         if (d := _civil_date_from_rollup(p)) in days_map:
@@ -405,27 +495,39 @@ async def get_health_range_summary(
             days_map[d].steps = int((p.get("steps") or {}).get("countSum") or 0)
     for p in res["active_energy"]:
         if (d := _civil_date_from_rollup(p)) in days_map:
-            days_map[d].active_calories_kcal = float((p.get("activeEnergyBurned") or {}).get("kcalSum") or 0.0)
+            days_map[d].active_calories_kcal = float(
+                (p.get("activeEnergyBurned") or {}).get("kcalSum") or 0.0
+            )
     for p in res["total_calories"]:
         if (d := _civil_date_from_rollup(p)) in days_map:
             _apply_total_calories_rollup(days_map[d], p.get("totalCalories") or {})
     for p in res["azm"]:
         if (d := _civil_date_from_rollup(p)) in days_map:
             azm = p.get("activeZoneMinutes") or {}
-            fb, cd, pk = int(azm.get("sumInFatBurnHeartZone") or 0), int(azm.get("sumInCardioHeartZone") or 0), int(azm.get("sumInPeakHeartZone") or 0)
+            fb, cd, pk = (
+                int(azm.get("sumInFatBurnHeartZone") or 0),
+                int(azm.get("sumInCardioHeartZone") or 0),
+                int(azm.get("sumInPeakHeartZone") or 0),
+            )
             days_map[d].azm_fat_burn, days_map[d].azm_cardio, days_map[d].azm_peak = fb, cd, pk
             days_map[d].active_zone_minutes = fb + cd + pk
     for p in res["sedentary"]:
         if (d := _civil_date_from_rollup(p)) in days_map:
-            sec = parse_protobuf_duration_seconds((p.get("sedentaryPeriod") or {}).get("durationSum"))
+            sec = parse_protobuf_duration_seconds(
+                (p.get("sedentaryPeriod") or {}).get("durationSum")
+            )
             if sec and sec > 0:
                 days_map[d].sedentary_minutes = int(round(sec / 60.0))
 
     for p in res["sleep"]:
-        if (parsed := _parse_sleep_point(p, tz)) and (d := date.fromisoformat(parsed.date_label)) in days_map:
+        if (parsed := _parse_sleep_point(p, tz)) and (
+            d := date.fromisoformat(parsed.date_label)
+        ) in days_map:
             days_map[d].sleep_sessions.append(parsed)
     for p in res["exercise"]:
-        if (parsed_ex := _parse_exercise_point(p, tz)) and (d := date.fromisoformat(parsed_ex.date_label)) in days_map:
+        if (parsed_ex := _parse_exercise_point(p, tz)) and (
+            d := date.fromisoformat(parsed_ex.date_label)
+        ) in days_map:
             days_map[d].exercises.append(parsed_ex)
     for p in res.get("meal_details", []):
         if (parsed_meal := _parse_meal_log_point(p, tz)) and parsed_meal[0] in days_map:
@@ -444,21 +546,29 @@ async def get_health_range_summary(
     bal_days = [d.calorie_balance_kcal for d in ordered if d.calorie_balance_kcal is not None]
     rhr_vals = [d.resting_heart_rate_bpm for d in ordered if d.resting_heart_rate_bpm is not None]
     hrv_vals = [d.hrv_ms for d in ordered if d.hrv_ms is not None]
-    sleep_mins = [sum(s.total_minutes_asleep for s in d.sleep_sessions) for d in ordered if d.sleep_sessions]
+    sleep_mins = [
+        sum(s.total_minutes_asleep for s in d.sleep_sessions) for d in ordered if d.sleep_sessions
+    ]
     exercises = [ex for d in ordered for ex in d.exercises]
 
     return WeeklyHealthSummary(
         start_date=start_date,
         end_date=end_date,
         days=ordered,
-        avg_calories_kcal=round(sum(d.calories_consumed_kcal for d in nut_days) / len(nut_days), 1) if nut_days else 0.0,
-        avg_protein_grams=round(sum(d.protein_grams for d in nut_days) / len(nut_days), 1) if nut_days else 0.0,
+        avg_calories_kcal=round(sum(d.calories_consumed_kcal for d in nut_days) / len(nut_days), 1)
+        if nut_days
+        else 0.0,
+        avg_protein_grams=round(sum(d.protein_grams for d in nut_days) / len(nut_days), 1)
+        if nut_days
+        else 0.0,
         avg_hydration_ml=round(sum(d.hydration_ml for d in ordered) / n_days, 1),
         avg_steps=int(sum(d.steps for d in ordered) / n_days),
         avg_sleep_minutes=int(sum(sleep_mins) / len(sleep_mins)) if sleep_mins else 0,
         total_exercises=len(exercises),
         total_exercise_minutes=sum(ex.duration_minutes for ex in exercises),
-        avg_total_calories_kcal=round(sum(d.total_calories_kcal for d in tc_days) / len(tc_days), 1) if tc_days else 0.0,
+        avg_total_calories_kcal=round(sum(d.total_calories_kcal for d in tc_days) / len(tc_days), 1)
+        if tc_days
+        else 0.0,
         avg_calorie_balance_kcal=round(sum(bal_days) / len(bal_days), 1) if bal_days else None,
         avg_active_zone_minutes=int(sum(d.active_zone_minutes for d in ordered) / n_days),
         avg_sedentary_minutes=int(sum(d.sedentary_minutes for d in ordered) / n_days),
@@ -506,7 +616,11 @@ async def get_today_meal_context(
             _safe_daily_rollup(client, "nutrition-log", start_local, end_local),
             _safe_daily_rollup(client, "hydration-log", start_local, end_local),
             _safe_daily_rollup(client, "total-calories", start_local, end_local),
-            _safe_reconcile(client, "exercise", _range_filter("exercise.interval.civil_start_time", start_str, end_str)),
+            _safe_reconcile(
+                client,
+                "exercise",
+                _range_filter("exercise.interval.civil_start_time", start_str, end_str),
+            ),
         )
     except (GoogleHealthAuthError, GoogleHealthAPIError) as exc:
         logger.info("Skipping Google Health meal context fetch: %s", exc)

@@ -162,10 +162,24 @@ def test_format_meal_coach_context_builds_profile_and_today_snapshot() -> None:
     """Verify format_meal_coach_context handles empty inputs and formats profile + today totals."""
     assert format_meal_coach_context(None, None) == ""
     ts = datetime(2026, 12, 7, 12, 0)
-    empty = UserProfileRecord(telegram_user_id=1, goal="  ", dietary_preferences="", restrictions="", notes="", updated_at=ts)
+    empty = UserProfileRecord(
+        telegram_user_id=1,
+        goal="  ",
+        dietary_preferences="",
+        restrictions="",
+        notes="",
+        updated_at=ts,
+    )
     assert format_meal_coach_context(empty, None) == ""
 
-    profile = UserProfileRecord(telegram_user_id=1, goal="Lose 10kg in 12 months", dietary_preferences="High protein", restrictions="Lactose", notes="Soccer on Thursday", updated_at=ts)
+    profile = UserProfileRecord(
+        telegram_user_id=1,
+        goal="Lose 10kg in 12 months",
+        dietary_preferences="High protein",
+        restrictions="Lactose",
+        notes="Soccer on Thursday",
+        updated_at=ts,
+    )
     today = DailyHealthSummary(
         day=date(2026, 12, 7),
         calories_consumed_kcal=1200.0,
@@ -175,15 +189,34 @@ def test_format_meal_coach_context_builds_profile_and_today_snapshot() -> None:
         fiber_grams=18.0,
         hydration_ml=1500.0,
         total_calories_kcal=2350.0,
-        exercises=[ExerciseSummary(date_label="2026-12-07", exercise_type="Soccer", display_name="Futebol Quinta", duration_minutes=60)],
+        exercises=[
+            ExerciseSummary(
+                date_label="2026-12-07",
+                exercise_type="Soccer",
+                display_name="Futebol Quinta",
+                duration_minutes=60,
+            )
+        ],
     )
     ctx_str = format_meal_coach_context(profile, today)
-    for token in ("Lose 10kg in 12 months", "High protein", "Lactose", "Soccer on Thursday", "1200 kcal consumed", "P:95.5g", "1500 ml", "2350 kcal", "Futebol Quinta (60 min)"):
+    for token in (
+        "Lose 10kg in 12 months",
+        "High protein",
+        "Lactose",
+        "Soccer on Thursday",
+        "1200 kcal consumed",
+        "P:95.5g",
+        "1500 ml",
+        "2350 kcal",
+        "Futebol Quinta (60 min)",
+    ):
         assert token in ctx_str
 
 
 @pytest.mark.asyncio
-async def test_analyzer_and_refine_with_user_profile_context_and_coach_tip(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+async def test_analyzer_and_refine_with_user_profile_context_and_coach_tip(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Verify user_profile_context is injected into analyze_new_meal and refine_meal with coach_tip in 1 call."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     from app.ai.analyzer import create_analyzer_agent
@@ -194,10 +227,30 @@ async def test_analyzer_and_refine_with_user_profile_context_and_coach_tip(monke
     meal_ctx = "User profile:\n- Goal: Body recomposition\nToday so far: 1100 kcal consumed"
 
     with agent.override(model=TestModel()):
-        result, history_json = await analyze_new_meal(settings, now_local=now, caption_or_text="Arroz, feijão e frango", language="pt-BR", iana_timezone="America/Sao_Paulo", user_profile_context=meal_ctx, agent=agent)
+        result, history_json = await analyze_new_meal(
+            settings,
+            now_local=now,
+            caption_or_text="Arroz, feijão e frango",
+            language="pt-BR",
+            iana_timezone="America/Sao_Paulo",
+            user_profile_context=meal_ctx,
+            agent=agent,
+        )
         assert isinstance(result.coach_tip, str) and "Body recomposition" in history_json
-        refined, updated_history = await refine_meal(settings, now_local=now, previous_history_json=history_json, current_draft=result, refinement_text="adicionei 1 ovo", language="pt-BR", iana_timezone="America/Sao_Paulo", user_profile_context=meal_ctx, agent=agent)
-        assert isinstance(refined.coach_tip, str) and updated_history.count("Body recomposition") >= 2
+        refined, updated_history = await refine_meal(
+            settings,
+            now_local=now,
+            previous_history_json=history_json,
+            current_draft=result,
+            refinement_text="adicionei 1 ovo",
+            language="pt-BR",
+            iana_timezone="America/Sao_Paulo",
+            user_profile_context=meal_ctx,
+            agent=agent,
+        )
+        assert (
+            isinstance(refined.coach_tip, str) and updated_history.count("Body recomposition") >= 2
+        )
 
 
 def test_format_meal_preview_escapes_coach_tip_and_omits_when_empty(tmp_path: Path) -> None:
@@ -205,28 +258,80 @@ def test_format_meal_preview_escapes_coach_tip_and_omits_when_empty(tmp_path: Pa
     i18n = I18nService(tmp_path / "i18n", tmp_path / "locales")
     i18n.load()
     tz = ZoneInfo("America/Sao_Paulo")
-    items = [MealItem(name="Chicken & Rice", portion_description="1 plate", calories_kcal=600.0, carbs_grams=65.0, fat_grams=15.0, protein_grams=45.0)]
+    items = [
+        MealItem(
+            name="Chicken & Rice",
+            portion_description="1 plate",
+            calories_kcal=600.0,
+            carbs_grams=65.0,
+            fat_grams=15.0,
+            protein_grams=45.0,
+        )
+    ]
 
-    with_tip = MealAnalysisResult(summary_title="Lunch Plate", meal_type=MealType.LUNCH, consumed_at_iso="2026-12-07T12:30:00-03:00", recommended_granularity="separated", items=items, coach_tip="Add fiber & greens <script>alert(1)</script>")
+    with_tip = MealAnalysisResult(
+        summary_title="Lunch Plate",
+        meal_type=MealType.LUNCH,
+        consumed_at_iso="2026-12-07T12:30:00-03:00",
+        recommended_granularity="separated",
+        items=items,
+        coach_tip="Add fiber & greens <script>alert(1)</script>",
+    )
     rendered = format_meal_preview(with_tip, granularity_mode="separated", tz=tz, i18n=i18n)
-    assert "Coach tip:" in rendered and "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered and "<script>" not in rendered
+    assert (
+        "Coach tip:" in rendered
+        and "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered
+        and "<script>" not in rendered
+    )
 
-    without_tip = MealAnalysisResult(summary_title="Water", meal_type=MealType.SNACK, consumed_at_iso="2026-12-07T15:00:00-03:00", recommended_granularity="grouped", items=items, coach_tip="   ")
-    assert "Coach tip:" not in format_meal_preview(without_tip, granularity_mode="grouped", tz=tz, i18n=i18n)
+    without_tip = MealAnalysisResult(
+        summary_title="Water",
+        meal_type=MealType.SNACK,
+        consumed_at_iso="2026-12-07T15:00:00-03:00",
+        recommended_granularity="grouped",
+        items=items,
+        coach_tip="   ",
+    )
+    assert "Coach tip:" not in format_meal_preview(
+        without_tip, granularity_mode="grouped", tz=tz, i18n=i18n
+    )
 
 
 @pytest.mark.asyncio
-async def test_run_coach_chat_preinjects_context_sanitizes_snapshots_and_weekly_summary_single_call(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+async def test_run_coach_chat_preinjects_context_sanitizes_snapshots_and_weekly_summary_single_call(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Verify run_coach_chat pre-injects/strips snapshots and generate_weekly_summary_text runs in 1 call."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     db = Database(tmp_path / "test.db")
     await db.init()
-    await db.upsert_user_profile(12345, goal="Body recomposition", dietary_preferences="Whole foods", restrictions="", notes="Thursday soccer")
+    await db.upsert_user_profile(
+        12345,
+        goal="Body recomposition",
+        dietary_preferences="Whole foods",
+        restrictions="",
+        notes="Thursday soccer",
+    )
     settings = _test_settings(tmp_path, coach_history_limit=6)
     gh_client = GoogleHealthClient(settings, db)
-    deps = CoachDeps(settings=settings, db=db, gh_client=gh_client, telegram_user_id=12345, language="pt-BR", tz=ZoneInfo("America/Sao_Paulo"))
+    deps = CoachDeps(
+        settings=settings,
+        db=db,
+        gh_client=gh_client,
+        telegram_user_id=12345,
+        language="pt-BR",
+        tz=ZoneInfo("America/Sao_Paulo"),
+    )
 
-    daily_spy = AsyncMock(return_value=DailyHealthSummary(day=date(2026, 12, 7), calories_consumed_kcal=1450.0, protein_grams=110.0, total_calories_kcal=2300.0, calorie_balance_kcal=-850.0))
+    daily_spy = AsyncMock(
+        return_value=DailyHealthSummary(
+            day=date(2026, 12, 7),
+            calories_consumed_kcal=1450.0,
+            protein_grams=110.0,
+            total_calories_kcal=2300.0,
+            calorie_balance_kcal=-850.0,
+        )
+    )
     monkeypatch.setattr(coach_module, "get_daily_summary", daily_spy)
     agent = create_coach_agent(settings, language="pt-BR")
     try:
@@ -236,15 +341,32 @@ async def test_run_coach_chat_preinjects_context_sanitizes_snapshots_and_weekly_
         daily_spy.assert_awaited_once()
 
         saved_json = await db.get_coach_messages_json(12345)
-        assert saved_json is not None and "Thursday soccer" not in saved_json and "1450.0" not in saved_json
+        assert (
+            saved_json is not None
+            and "Thursday soccer" not in saved_json
+            and "1450.0" not in saved_json
+        )
         saved_msgs = ModelMessagesTypeAdapter.validate_json(saved_json.encode("utf-8"))
         user_parts = [p for p in saved_msgs[0].parts if isinstance(p, UserPromptPart)]
-        assert len(user_parts) == 1 and isinstance(user_parts[0].content, list) and user_parts[0].content.count(OMITTED_SNAPSHOT_PLACEHOLDER) == 2
+        assert (
+            len(user_parts) == 1
+            and isinstance(user_parts[0].content, list)
+            and user_parts[0].content.count(OMITTED_SNAPSHOT_PLACEHOLDER) == 2
+        )
 
-        range_spy = AsyncMock(side_effect=AssertionError("should not call get_health_range_summary"))
+        range_spy = AsyncMock(
+            side_effect=AssertionError("should not call get_health_range_summary")
+        )
         monkeypatch.setattr(coach_module, "get_health_range_summary", range_spy)
-        weekly = WeeklyHealthSummary(start_date=date(2026, 12, 1), end_date=date(2026, 12, 7), avg_calories_kcal=1920.0, avg_protein_grams=142.0)
-        spy_agent = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(output="Ótima semana!")))
+        weekly = WeeklyHealthSummary(
+            start_date=date(2026, 12, 1),
+            end_date=date(2026, 12, 7),
+            avg_calories_kcal=1920.0,
+            avg_protein_grams=142.0,
+        )
+        spy_agent = SimpleNamespace(
+            run=AsyncMock(return_value=SimpleNamespace(output="Ótima semana!"))
+        )
         out = await generate_weekly_summary_text(deps, preloaded_summary=weekly, agent=spy_agent)
         assert out == "Ótima semana!"
         spy_agent.run.assert_awaited_once()

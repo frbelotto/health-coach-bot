@@ -41,7 +41,9 @@ def build_session_interval(
     duration_minutes: int = 20,
 ) -> dict[str, str]:
     """Build SessionTimeInterval with startTime, endTime, and UTC offsets."""
-    local_start = consumed_at.astimezone(tz) if consumed_at.tzinfo else consumed_at.replace(tzinfo=tz)
+    local_start = (
+        consumed_at.astimezone(tz) if consumed_at.tzinfo else consumed_at.replace(tzinfo=tz)
+    )
     local_end = local_start + timedelta(minutes=max(duration_minutes, 1))
     return {
         "startTime": local_start.astimezone(UTC).isoformat().replace("+00:00", "Z"),
@@ -81,19 +83,34 @@ def build_nutrition_log_payload(
     """Build the official NutritionLog (anonymous food) payload for POST /nutrition-log/dataPoints."""
     nutrients: list[dict[str, Any]] = []
     if protein_grams > 0:
-        nutrients.append({"nutrient": NutrientEnum.PROTEIN.value, "quantity": {"grams": round(protein_grams, 2)}})
+        nutrients.append(
+            {"nutrient": NutrientEnum.PROTEIN.value, "quantity": {"grams": round(protein_grams, 2)}}
+        )
     if fiber_grams > 0:
-        nutrients.append({"nutrient": NutrientEnum.DIETARY_FIBER.value, "quantity": {"grams": round(fiber_grams, 2)}})
+        nutrients.append(
+            {
+                "nutrient": NutrientEnum.DIETARY_FIBER.value,
+                "quantity": {"grams": round(fiber_grams, 2)},
+            }
+        )
     if sugar_grams > 0:
-        nutrients.append({"nutrient": NutrientEnum.SUGAR.value, "quantity": {"grams": round(sugar_grams, 2)}})
+        nutrients.append(
+            {"nutrient": NutrientEnum.SUGAR.value, "quantity": {"grams": round(sugar_grams, 2)}}
+        )
     if saturated_fat_grams > 0:
         nutrients.append(
-            {"nutrient": NutrientEnum.SATURATED_FAT.value, "quantity": {"grams": round(saturated_fat_grams, 2)}}
+            {
+                "nutrient": NutrientEnum.SATURATED_FAT.value,
+                "quantity": {"grams": round(saturated_fat_grams, 2)},
+            }
         )
     if sodium_mg > 0:
         # API v4 always requires grams in the nutrients[] array
         nutrients.append(
-            {"nutrient": NutrientEnum.SODIUM.value, "quantity": {"grams": round(sodium_mg / 1000.0, 4)}}
+            {
+                "nutrient": NutrientEnum.SODIUM.value,
+                "quantity": {"grams": round(sodium_mg / 1000.0, 4)},
+            }
         )
 
     nutrition_log: dict[str, Any] = {

@@ -199,9 +199,7 @@ async def run_coach_chat(
 
     raw_history = await deps.db.get_coach_messages_json(deps.telegram_user_id)
     history = (
-        ModelMessagesTypeAdapter.validate_json(raw_history.encode("utf-8"))
-        if raw_history
-        else None
+        ModelMessagesTypeAdapter.validate_json(raw_history.encode("utf-8")) if raw_history else None
     )
 
     now_local = datetime.now(deps.tz)

@@ -136,7 +136,12 @@ async def _execute_ai_flow(
     started = time.monotonic()
     logger.info("[%s] Processing request (user=%s)", task_label, user_id)
     try:
-        if retry_queue is not None and bot is not None and update.effective_user and update.effective_chat:
+        if (
+            retry_queue is not None
+            and bot is not None
+            and update.effective_user
+            and update.effective_chat
+        ):
             succeeded = await retry_queue.run_with_retry(
                 operation=operation,
                 bot=bot,
@@ -248,7 +253,9 @@ async def _build_meal_context(context: ContextTypes.DEFAULT_TYPE, user_id: int) 
     gh_client: GoogleHealthClient | None = context.bot_data.get("gh_client")
     profile = await db.get_user_profile(user_id)
     today_summary = (
-        await get_today_meal_context(gh_client, target_date=datetime.now(i18n.tz).date(), tz=i18n.tz)
+        await get_today_meal_context(
+            gh_client, target_date=datetime.now(i18n.tz).date(), tz=i18n.tz
+        )
         if gh_client is not None
         else None
     )
@@ -302,7 +309,9 @@ async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 include_body_lookback=True,
             )
         except GoogleHealthAuthError as exc:
-            await _reply_text_for_flow(update, context, f"🔐 {i18n.msg(f'auth_errors.{exc.error_key}')}", is_retry=is_retry)
+            await _reply_text_for_flow(
+                update, context, f"🔐 {i18n.msg(f'auth_errors.{exc.error_key}')}", is_retry=is_retry
+            )
             return
         text = await generate_weekly_summary_text(deps, preloaded_summary=weekly_summary)
         await _reply_text_for_flow(update, context, text, is_retry=is_retry)
@@ -543,7 +552,9 @@ async def _send_new_draft_preview(
         ttl_minutes=settings.draft_ttl_minutes,
         expire_previous=not is_retry,
     )
-    preview_text = format_meal_preview(analysis, granularity_mode=granularity, tz=i18n.tz, i18n=i18n)
+    preview_text = format_meal_preview(
+        analysis, granularity_mode=granularity, tz=i18n.tz, i18n=i18n
+    )
     keyboard = build_draft_keyboard(draft.id, granularity, len(analysis.items) > 1, i18n)
     bot = getattr(context, "bot", None)
     if is_retry and bot is not None:
@@ -620,7 +631,9 @@ async def _refine_existing_draft(
             reply_markup=keyboard,
         )
         if edited:
-            await _reply_text_for_flow(update, context, i18n.msg("meal.preview_updated"), is_retry=is_retry)
+            await _reply_text_for_flow(
+                update, context, i18n.msg("meal.preview_updated"), is_retry=is_retry
+            )
             return None
 
     if is_retry and bot is not None:
@@ -642,7 +655,12 @@ async def _refine_existing_draft(
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle meal photos by optimizing the image, caching it securely, and creating a draft."""
     settings: Settings = context.bot_data["settings"]
-    if not _is_authorized(update, settings) or not update.message or not update.message.photo or not update.effective_user:
+    if (
+        not _is_authorized(update, settings)
+        or not update.message
+        or not update.message.photo
+        or not update.effective_user
+    ):
         return
 
     db: Database = context.bot_data["db"]
@@ -656,7 +674,9 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     is_barcode_cmd, caption_text = _extract_barcode_caption(update.message.caption)
     pending_text = _pop_active_barcode_pending(context, update.effective_user.id)
     if is_barcode_cmd or pending_text is not None:
-        combined_consumption = " ".join(part for part in (pending_text, caption_text) if part).strip()
+        combined_consumption = " ".join(
+            part for part in (pending_text, caption_text) if part
+        ).strip()
         await _process_barcode_photo(
             update=update,
             context=context,
@@ -795,7 +815,9 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
         nonlocal resolved_intent
         if resolved_intent is None:
             resolved_intent = (
-                await classify_intent(settings, audio_bytes=audio_bytes, audio_media_type=media_type)
+                await classify_intent(
+                    settings, audio_bytes=audio_bytes, audio_media_type=media_type
+                )
             ).intent
             logger.info(
                 "[audio_message] Routed intent=%s (user=%s)",

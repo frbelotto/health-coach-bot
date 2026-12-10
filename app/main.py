@@ -119,7 +119,9 @@ async def run() -> None:
 
     encryption_key = settings.token_encryption_key.get_secret_value()
     if not encryption_key:
-        logger.warning("TOKEN_ENCRYPTION_KEY is not set; OAuth refresh tokens will be stored unencrypted in SQLite.")
+        logger.warning(
+            "TOKEN_ENCRYPTION_KEY is not set; OAuth refresh tokens will be stored unencrypted in SQLite."
+        )
 
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
@@ -130,6 +132,9 @@ async def run() -> None:
     gh_client = GoogleHealthClient(settings, db, i18n=i18n)
     oauth_app = create_oauth_app(settings, db, i18n=i18n)
     tg_app = build_telegram_application(settings, db, gh_client, i18n)
+    updater = tg_app.updater
+    if updater is None:
+        raise RuntimeError("Telegram updater is not initialized.")
 
     uvicorn_config = uvicorn.Config(
         oauth_app,
@@ -148,12 +153,9 @@ async def run() -> None:
 
     async with tg_app:
         await tg_app.start()
-        assert tg_app.updater is not None
-        await tg_app.updater.start_polling(drop_pending_updates=True)
+        await updater.start_polling(drop_pending_updates=True)
 
-        regen_task = asyncio.create_task(
-            run_startup_locale_regeneration(tg_app, settings, i18n)
-        )
+        regen_task = asyncio.create_task(run_startup_locale_regeneration(tg_app, settings, i18n))
         try:
             await oauth_server.serve()
         finally:
@@ -161,7 +163,7 @@ async def run() -> None:
             regen_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await regen_task
-            await tg_app.updater.stop()
+            await updater.stop()
             await tg_app.stop()
             await gh_client.close()
 

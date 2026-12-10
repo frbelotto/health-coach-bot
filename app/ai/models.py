@@ -27,7 +27,9 @@ class IntentRoute(BaseModel):
 
 class MealItem(BaseModel):
     name: str = Field(description="Clear food item name (e.g., 'Cooked white rice (150g)').")
-    portion_description: str = Field(description="Estimated portion (e.g., '1 serving spoon / ~150g').")
+    portion_description: str = Field(
+        description="Estimated portion (e.g., '1 serving spoon / ~150g')."
+    )
     calories_kcal: float = Field(ge=0, description="Estimated calories in kcal.")
     protein_grams: float = Field(ge=0, default=0.0, description="Protein in grams.")
     carbs_grams: float = Field(ge=0, default=0.0, description="Total carbohydrates in grams.")
@@ -39,7 +41,9 @@ class MealItem(BaseModel):
 
 
 class HydrationItem(BaseModel):
-    beverage_name: str = Field(description="Consumed beverage (e.g., 'Water', 'Black coffee', 'Orange juice').")
+    beverage_name: str = Field(
+        description="Consumed beverage (e.g., 'Water', 'Black coffee', 'Orange juice')."
+    )
     milliliters: float = Field(gt=0, description="Estimated volume in milliliters.")
 
 

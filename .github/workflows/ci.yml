@@ -3,7 +3,6 @@ name: CI
 on:
   push:
     branches:
-      - Main
       - main
   pull_request:
 
@@ -29,6 +28,9 @@ jobs:
 
       - name: Run Ruff lint
         run: uv run ruff check app tests
+
+      - name: Run Ruff format check
+        run: uv run ruff format --check app tests
 
       - name: Run pytest
         run: uv run pytest -v

@@ -9,6 +9,7 @@ import pytest
 from telegram.error import BadRequest, NetworkError
 from telegram.ext import ApplicationHandlerStop
 
+import app.main as main_module
 from app.ai.models import IntentKind, IntentRoute
 from app.config import Settings
 from app.db import Database
@@ -53,7 +54,9 @@ async def test_handle_callback_query_continues_when_query_answer_expired(tmp_pat
     query = SimpleNamespace(
         data=f"cancel:{draft.id}",
         answer=AsyncMock(
-            side_effect=BadRequest("Query is too old and response timeout expired or query id is invalid")
+            side_effect=BadRequest(
+                "Query is too old and response timeout expired or query id is invalid"
+            )
         ),
         edit_message_text=AsyncMock(),
     )
@@ -98,7 +101,9 @@ async def test_handle_text_continues_when_typing_action_raises_network_error(
     message = SimpleNamespace(
         text="How did I do today?",
         message_id=42,
-        chat=SimpleNamespace(send_action=AsyncMock(side_effect=NetworkError("httpx.ConnectError:"))),
+        chat=SimpleNamespace(
+            send_action=AsyncMock(side_effect=NetworkError("httpx.ConnectError:"))
+        ),
         reply_text=AsyncMock(),
         reply_html=AsyncMock(),
     )
@@ -199,3 +204,54 @@ async def test_onboarding_callback_continues_when_query_answer_expired(tmp_path:
         i18n.onboarding("try_again_prompt"),
         reply_markup=None,
     )
+
+
+@pytest.mark.asyncio
+async def test_run_raises_runtime_error_when_updater_is_none(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        telegram_bot_token="123:token",
+        allowed_telegram_user_id=777,
+        database_path=tmp_path / "test.db",
+        media_cache_dir=tmp_path / "media",
+        i18n_config_dir=tmp_path / "i18n",
+        i18n_locales_dir=tmp_path / "locales",
+    )
+    fake_app = SimpleNamespace(
+        updater=None,
+        start=AsyncMock(),
+        stop=AsyncMock(),
+        __aenter__=AsyncMock(),
+        __aexit__=AsyncMock(),
+    )
+
+    monkeypatch.setattr(main_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(main_module, "validate_configured_models", lambda _cfg: None)
+    monkeypatch.setattr(
+        main_module,
+        "I18nService",
+        lambda *_args, **_kwargs: SimpleNamespace(load=lambda: None),
+    )
+    monkeypatch.setattr(
+        main_module,
+        "Database",
+        lambda *_args, **_kwargs: SimpleNamespace(init=AsyncMock()),
+    )
+    monkeypatch.setattr(
+        main_module,
+        "GoogleHealthClient",
+        lambda *_args, **_kwargs: SimpleNamespace(close=AsyncMock()),
+    )
+    monkeypatch.setattr(main_module, "create_oauth_app", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(
+        main_module, "build_telegram_application", lambda *_args, **_kwargs: fake_app
+    )
+
+    with pytest.raises(RuntimeError, match="Telegram updater is not initialized."):
+        await main_module.run()
+
+    fake_app.__aenter__.assert_not_called()
+    fake_app.start.assert_not_called()
