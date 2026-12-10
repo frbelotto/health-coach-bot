@@ -35,10 +35,12 @@ PROVIDER_ENV_KEYS: tuple[str, ...] = (
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
     "ANTHROPIC_API_KEY",
     "OPENROUTER_API_KEY",
     "GROQ_API_KEY",
     "MISTRAL_API_KEY",
+    "DEEPSEEK_API_KEY",
     "OLLAMA_BASE_URL",
 )
 
@@ -62,15 +64,22 @@ def test_settings_captures_provider_env_from_dotenv_without_leaking_secrets(
     clean_provider_env: None,
     tmp_path: Path,
 ) -> None:
-    """Capture extra .env provider keys in SecretStr map without exposing secrets in repr or str."""
+    """Load explicit .env provider fields as SecretStr and expose provider_env without leaking secrets."""
     env_file = tmp_path / ".env"
     env_file.write_text(
         "\n".join(
             [
+                "GEMINI_API_KEY=sk-gemini-secret-111",
+                "GOOGLE_API_KEY=sk-google-secret-222",
                 "OPENAI_API_KEY=sk-openai-secret-123",
+                "OPENAI_BASE_URL=http://127.0.0.1:8000/v1",
                 "anthropic_api_key=sk-ant-secret-456",
+                "OPENROUTER_API_KEY=sk-openrouter-secret-333",
                 "OLLAMA_BASE_URL=http://127.0.0.1:11434/v1",
+                "DEEPSEEK_API_KEY=sk-deepseek-789",
                 "GROQ_API_KEY=",
+                "MISTRAL_API_KEY=   ",
+                "UNRELATED_ENV_VAR=ignore-me",
                 "LLM_MODEL=openai:gpt-4o-mini",
                 "LLM_FAST_MODEL=groq:llama-3.1-8b-instant",
                 "LLM_COACH_MODEL=anthropic:claude-3-5-sonnet-latest",
@@ -81,21 +90,73 @@ def test_settings_captures_provider_env_from_dotenv_without_leaking_secrets(
 
     settings = Settings(_env_file=env_file)
 
+    assert settings.gemini_api_key.get_secret_value() == "sk-gemini-secret-111"
+    assert settings.google_api_key.get_secret_value() == "sk-google-secret-222"
+    assert settings.openai_api_key.get_secret_value() == "sk-openai-secret-123"
+    assert settings.openai_base_url.get_secret_value() == "http://127.0.0.1:8000/v1"
+    assert settings.anthropic_api_key.get_secret_value() == "sk-ant-secret-456"
+    assert settings.openrouter_api_key.get_secret_value() == "sk-openrouter-secret-333"
+    assert settings.ollama_base_url.get_secret_value() == "http://127.0.0.1:11434/v1"
+    assert settings.deepseek_api_key.get_secret_value() == "sk-deepseek-789"
+
     assert set(settings.provider_env.keys()) == {
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
         "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
         "ANTHROPIC_API_KEY",
+        "OPENROUTER_API_KEY",
         "OLLAMA_BASE_URL",
+        "DEEPSEEK_API_KEY",
     }
     assert isinstance(settings.provider_env["OPENAI_API_KEY"], SecretStr)
+    assert settings.provider_env["GEMINI_API_KEY"].get_secret_value() == "sk-gemini-secret-111"
+    assert settings.provider_env["GOOGLE_API_KEY"].get_secret_value() == "sk-google-secret-222"
     assert settings.provider_env["OPENAI_API_KEY"].get_secret_value() == "sk-openai-secret-123"
+    assert settings.provider_env["OPENAI_BASE_URL"].get_secret_value() == "http://127.0.0.1:8000/v1"
     assert settings.provider_env["ANTHROPIC_API_KEY"].get_secret_value() == "sk-ant-secret-456"
+    assert (
+        settings.provider_env["OPENROUTER_API_KEY"].get_secret_value()
+        == "sk-openrouter-secret-333"
+    )
     assert settings.provider_env["OLLAMA_BASE_URL"].get_secret_value() == "http://127.0.0.1:11434/v1"
+    assert settings.provider_env["DEEPSEEK_API_KEY"].get_secret_value() == "sk-deepseek-789"
     assert "GROQ_API_KEY" not in settings.provider_env
+    assert "MISTRAL_API_KEY" not in settings.provider_env
+    assert "UNRELATED_ENV_VAR" not in settings.provider_env
 
     serialized = f"{repr(settings)} {str(settings)}"
-    assert "sk-openai-secret-123" not in serialized
-    assert "sk-ant-secret-456" not in serialized
-    assert "http://127.0.0.1:11434/v1" not in serialized
+    for leaked in (
+        "sk-gemini-secret-111",
+        "sk-google-secret-222",
+        "sk-openai-secret-123",
+        "http://127.0.0.1:8000/v1",
+        "sk-ant-secret-456",
+        "sk-openrouter-secret-333",
+        "http://127.0.0.1:11434/v1",
+        "sk-deepseek-789",
+    ):
+        assert leaked not in serialized
+
+    trimmed = Settings(
+        _env_file=None,
+        openai_api_key="  sk-trimmed  ",
+        groq_api_key="  gsk-trimmed  ",
+        mistral_api_key="  msk-trimmed  ",
+    )
+    assert set(trimmed.provider_env.keys()) == {
+        "OPENAI_API_KEY",
+        "GROQ_API_KEY",
+        "MISTRAL_API_KEY",
+    }
+    assert trimmed.provider_env["OPENAI_API_KEY"].get_secret_value() == "sk-trimmed"
+    assert trimmed.provider_env["GROQ_API_KEY"].get_secret_value() == "gsk-trimmed"
+    assert trimmed.provider_env["MISTRAL_API_KEY"].get_secret_value() == "msk-trimmed"
+
+    trimmed_serialized = f"{repr(trimmed)} {str(trimmed)}"
+    assert "sk-trimmed" not in trimmed_serialized
+    assert "gsk-trimmed" not in trimmed_serialized
+    assert "msk-trimmed" not in trimmed_serialized
 
 
 def test_settings_validation_error_hides_provider_secrets(
@@ -120,13 +181,38 @@ def test_settings_default_model_tiers(clean_provider_env: None) -> None:
     settings = Settings(_env_file=None)
 
     assert settings.llm_model == "google:gemini-3.8-flash"
-    assert settings.llm_fast_model == ""
-    assert settings.llm_coach_model == ""
+    assert settings.llm_fast_model == "google:gemini-3.8-flash"
+    assert settings.llm_coach_model == "google:gemini-3.8-flash"
     assert settings.fallback_model_list == [
         "google:gemini-3.8-flash",
         "google:gemini-3.5-flash-lite",
         "google:gemini-4-hydrogen",
     ]
+
+
+def test_settings_normalizes_and_inherits_optional_llm_models(
+    clean_provider_env: None,
+) -> None:
+    """Trim LLM model IDs and inherit llm_model when optional tier fields are empty or whitespace."""
+    inherited = Settings(
+        _env_file=None,
+        llm_model="  openai:gpt-4o-mini  ",
+        llm_fast_model="",
+        llm_coach_model="   ",
+    )
+    assert inherited.llm_model == "openai:gpt-4o-mini"
+    assert inherited.llm_fast_model == "openai:gpt-4o-mini"
+    assert inherited.llm_coach_model == "openai:gpt-4o-mini"
+
+    mixed = Settings(
+        _env_file=None,
+        llm_model="  openai:gpt-4o-mini  ",
+        llm_fast_model="  groq:llama-3.1-8b-instant  ",
+        llm_coach_model="  ",
+    )
+    assert mixed.llm_model == "openai:gpt-4o-mini"
+    assert mixed.llm_fast_model == "groq:llama-3.1-8b-instant"
+    assert mixed.llm_coach_model == "openai:gpt-4o-mini"
 
 
 def test_ensure_provider_env_exports_without_overwriting_existing(
@@ -266,14 +352,27 @@ def test_validate_configured_models_deduplicates_and_succeeds(
     assert seen_calls == ["openai:gpt-4o-mini", "openai:gpt-4o"]
 
 
-def test_validate_configured_models_fails_fast_on_empty_llm_model(
+def test_settings_fails_fast_on_empty_llm_model(
     clean_provider_env: None,
+    tmp_path: Path,
 ) -> None:
-    """Fail fast with a clear RuntimeError when LLM_MODEL is empty."""
-    settings = Settings(_env_file=None, llm_model="   ", llm_fallback_models="")
+    """Fail fast with ValidationError when LLM_MODEL is empty or whitespace without leaking secrets."""
+    with pytest.raises(ValidationError, match="LLM_MODEL"):
+        Settings(_env_file=None, llm_model="", llm_fallback_models="")
 
-    with pytest.raises(RuntimeError, match="LLM_MODEL"):
-        validate_configured_models(settings)
+    with pytest.raises(ValidationError, match="LLM_MODEL"):
+        Settings(_env_file=None, llm_model="   ", llm_fallback_models="")
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "OPENAI_API_KEY=sk-secret-value\nLLM_MODEL=   \n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValidationError, match="LLM_MODEL") as exc_info:
+        Settings(_env_file=env_file)
+
+    assert "sk-secret-value" not in str(exc_info.value)
 
 
 def test_validate_configured_models_fails_fast_on_missing_credentials(
