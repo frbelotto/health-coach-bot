@@ -28,7 +28,7 @@ RUN uv sync --frozen --no-dev
 # Create an unprivileged runtime user and grant ownership only to writable data/locale dirs
 RUN groupadd --system --gid 10001 appuser \
     && useradd --system --uid 10001 --gid appuser --create-home --home-dir /home/appuser --shell /usr/sbin/nologin appuser \
-    && mkdir -p /app/data/media_cache /app/data/i18n /app/locales \
+    && mkdir -p /app/data/media_cache /app/locales \
     && chown -R appuser:appuser /app/data /app/locales
 
 USER appuser
