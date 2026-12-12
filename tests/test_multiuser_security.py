@@ -978,3 +978,97 @@ async def test_revoke_triggers_google_token_revocation(
     revoke_mock.assert_awaited_once_with("ref-202")
     assert await db.get_user(202) is None
     assert await db.get_oauth_tokens(202) is None
+
+
+# ---------------------------------------------------------------------------
+# Slice 5 Security Tests: Media Path Traversal & Cross-User Retry Cancellation
+# ---------------------------------------------------------------------------
+
+
+def test_user_media_dir_rejects_invalid_ids_and_preserves_siblings(tmp_path: Path) -> None:
+    """Verify user_media_dir rejects invalid IDs and cleanup_user_media_dir never touches siblings."""
+    from app.telegram.media import cleanup_user_media_dir, user_media_dir
+
+    cache_root = tmp_path / "media_cache"
+    for bad_id in (0, -1, -999, True, "../etc"):
+        with pytest.raises(ValueError):
+            user_media_dir(cache_root, bad_id)  # type: ignore[arg-type]
+
+    u100 = user_media_dir(cache_root, 100)
+    u202 = user_media_dir(cache_root, 202)
+    (u100 / "secret.jpg").write_bytes(b"u100")
+    (u202 / "secret.jpg").write_bytes(b"u202")
+
+    cleanup_user_media_dir(cache_root, -1)
+    cleanup_user_media_dir(cache_root, 202)
+    assert (u100 / "secret.jpg").exists()
+    assert not u202.exists()
+
+
+@pytest.mark.asyncio
+async def test_revoke_and_delete_data_cancel_only_target_user_retries_and_media(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify /revoke cancels target's retries and wipes their media dir without touching admin."""
+    from app.ai.errors import ModelUnavailableError
+    from app.telegram.admin import cmd_revoke
+    from app.telegram.media import user_media_dir
+    from app.telegram.retry_queue import RetryQueueService
+
+    settings = Settings(
+        _env_file=None,
+        admin_telegram_user_id=100,
+        token_encryption_key=TEST_FERNET_KEY,
+        database_path=tmp_path / "test.db",
+        media_cache_dir=tmp_path / "media_cache",
+        i18n_locales_dir=tmp_path / "locales",
+    )
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    raw_tok, _ = await db.create_invite_token(created_by=100, label="member")
+    await db.redeem_invite_token(raw_tok, telegram_user_id=202, username="member")
+
+    u100_dir = user_media_dir(settings.media_cache_dir, 100)
+    u202_dir = user_media_dir(settings.media_cache_dir, 202)
+    (u100_dir / "keep.jpg").write_bytes(b"keep")
+    (u202_dir / "wipe.jpg").write_bytes(b"wipe")
+
+    rq = RetryQueueService(retry_delays=(60,))
+    i18n = I18nService(settings.i18n_locales_dir)
+    bot = SimpleNamespace(send_message=AsyncMock(), delete_my_commands=AsyncMock())
+    job_queue = SimpleNamespace(
+        run_once=lambda *a, **kw: SimpleNamespace(schedule_removal=lambda: None)
+    )
+    for uid in (100, 202):
+        await rq.run_with_retry(
+            operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
+            bot=bot,
+            job_queue=job_queue,
+            i18n=i18n,
+            telegram_user_id=uid,
+            chat_id=uid,
+            task_label="chat",
+        )
+
+    assert rq.active_count_for_user(100) == 1
+    assert rq.active_count_for_user(202) == 1
+
+    monkeypatch.setattr("app.telegram.admin.revoke_google_token", AsyncMock(return_value=True))
+    await cmd_revoke(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            message=SimpleNamespace(reply_html=AsyncMock(), reply_text=AsyncMock()),
+        ),
+        SimpleNamespace(
+            args=["202"],
+            bot=bot,
+            bot_data={"settings": settings, "db": db, "retry_queue": rq},
+        ),
+    )
+
+    assert rq.active_count_for_user(202) == 0
+    assert rq.active_count_for_user(100) == 1
+    assert not u202_dir.exists()
+    assert (u100_dir / "keep.jpg").exists()

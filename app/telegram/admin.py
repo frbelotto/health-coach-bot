@@ -11,7 +11,12 @@ from telegram.ext import ContextTypes
 from app.config import Settings
 from app.db import Database, UserRecord
 from app.oauth_server import revoke_google_token
-from app.telegram.media import cleanup_media_files as _cleanup_media_files
+from app.telegram.media import (
+    cleanup_media_files as _cleanup_media_files,
+)
+from app.telegram.media import (
+    cleanup_user_media_dir as _cleanup_user_media_dir,
+)
 
 if TYPE_CHECKING:
     from app.i18n.service import I18nService, UserI18nView
@@ -330,6 +335,7 @@ async def cmd_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     deleted, media_paths = await db.delete_user_completely(target_id)
     if media_paths:
         _cleanup_media_files(media_paths, settings.media_cache_dir)
+    _cleanup_user_media_dir(settings.media_cache_dir, target_id)
 
     bot = getattr(context, "bot", None)
     if bot is not None and hasattr(bot, "delete_my_commands"):

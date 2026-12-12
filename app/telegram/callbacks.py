@@ -33,7 +33,12 @@ from app.telegram.formatters import (
     format_profile,
     format_weekly_schedule_label,
 )
-from app.telegram.media import cleanup_media_files as _cleanup_media_files
+from app.telegram.media import (
+    cleanup_media_files as _cleanup_media_files,
+)
+from app.telegram.media import (
+    cleanup_user_media_dir as _cleanup_user_media_dir,
+)
 
 if TYPE_CHECKING:
     from app.telegram.retry_queue import RetryQueueService
@@ -278,12 +283,14 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 media_paths = await db.reset_user_personal_data(user.id)
                 if media_paths:
                     _cleanup_media_files(media_paths, settings.media_cache_dir)
+                _cleanup_user_media_dir(settings.media_cache_dir, user.id)
                 await query.edit_message_text(text=i18n.msg("delete_data.done_admin"))
                 return
 
             _, media_paths = await db.delete_user_completely(user.id)
             if media_paths:
                 _cleanup_media_files(media_paths, settings.media_cache_dir)
+            _cleanup_user_media_dir(settings.media_cache_dir, user.id)
 
             bot = getattr(context, "bot", None)
             if bot is not None and hasattr(bot, "delete_my_commands"):

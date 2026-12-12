@@ -59,6 +59,7 @@ from app.telegram.callbacks import (
     render_profile_message,
 )
 from app.telegram.formatters import format_daily_summary, format_meal_preview
+from app.telegram.media import user_media_dir
 from app.telegram.retry_queue import (
     RetryOperation,
     RetryQueueService,
@@ -810,9 +811,8 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             iana_timezone=i18n.iana_timezone,
             user_profile_context=meal_context,
         )
-        settings.media_cache_dir.mkdir(parents=True, exist_ok=True)
-        _restrict_path_permissions(settings.media_cache_dir, 0o700)
-        temp_path = settings.media_cache_dir / f"{uuid.uuid4().hex}.jpg"
+        user_cache_dir = user_media_dir(settings.media_cache_dir, user_id)
+        temp_path = user_cache_dir / f"{uuid.uuid4().hex}.jpg"
         temp_path.write_bytes(optimized)
         _restrict_path_permissions(temp_path, 0o600)
         await _send_new_draft_preview(

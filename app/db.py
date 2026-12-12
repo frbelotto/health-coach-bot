@@ -663,6 +663,21 @@ class Database:
         assert user is not None
         return user
 
+    async def mark_weekly_summary_sent(self, telegram_user_id: int, week_key: str) -> None:
+        """Record the ISO week key after successful weekly summary delivery."""
+        now = _iso(_utc_now())
+        async with self._connect() as conn:
+            await conn.execute(
+                """
+                UPDATE users
+                SET last_weekly_summary_key = ?,
+                    updated_at = ?
+                WHERE telegram_user_id = ?
+                """,
+                (week_key, now, telegram_user_id),
+            )
+            await conn.commit()
+
     async def update_user_weekly_summary(
         self,
         telegram_user_id: int,

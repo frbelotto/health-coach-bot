@@ -43,7 +43,7 @@ from app.i18n.service import (
 )
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.handlers import cmd_summary, handle_photo, handle_text
-from app.telegram.jobs import cleanup_stale_media_job, weekly_summary_job
+from app.telegram.jobs import cleanup_stale_media_job, weekly_summary_dispatcher_job
 from app.telegram.retry_queue import RetryQueueService, RetryTaskStatus
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
 
@@ -329,7 +329,7 @@ async def test_photo_expire_previous_false_and_barcode_scaling_retry(
     await env_bundle.job_queue.jobs[0].callback(env_bundle.ctx)
     refreshed = await env_bundle.db.get_meal_draft(newer_draft.id)
     assert refreshed is not None and refreshed.status == "active"
-    assert len(list(env_bundle.settings.media_cache_dir.glob("*.jpg"))) == 1
+    assert len(list((env_bundle.settings.media_cache_dir / "555").glob("*.jpg"))) == 1
 
     off_spy = AsyncMock(
         return_value=BarcodeLookupResult(
@@ -484,7 +484,23 @@ async def test_multi_user_limits_deduplication_ttl_and_cancel_all(
         "ai_retry.already_queued"
     )
 
-    await weekly_summary_job(env_bundle.ctx)
+    await env_bundle.db.update_user_locale(
+        555, language_code="en-US", language_name="English", iana_timezone="UTC"
+    )
+    await env_bundle.db.save_oauth_tokens(
+        555,
+        access_token="acc-555",
+        refresh_token="ref-555",
+        expires_in_seconds=3600,
+        scope="scope1",
+    )
+    await env_bundle.db.update_user_weekly_summary(
+        555, enabled=True, day_of_week=6, hour=20, minute=0
+    )
+    await weekly_summary_dispatcher_job(
+        env_bundle.ctx,
+        now_utc=datetime(2026, 12, 6, 20, 5, tzinfo=UTC),
+    )
     await env_bundle.retry_queue.run_with_retry(
         operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
         bot=env_bundle.bot,
