@@ -26,7 +26,9 @@ from app.ai.coach import (
     generate_weekly_summary_text,
     run_coach_chat,
 )
+from app.ai.errors import AIErrorKind, classify_ai_error
 from app.ai.models import IntentKind, MealAnalysisResult
+from app.ai.providers import UserLLMConfig
 from app.ai.router import classify_intent
 from app.barcode import (
     BarcodeLookupStatus,
@@ -72,10 +74,31 @@ async def _is_authorized(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     return await get_authorized_user(update, db) is not None
 
 
-def _get_deps(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> CoachDeps:
+async def _get_user_llm_config_or_prompt(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    user_id: int,
+) -> UserLLMConfig | None:
+    """Load the user's BYOK LLM config, or prompt them to run /llm if unconfigured."""
+    db: Database = context.bot_data["db"]
+    llm_config = await db.get_user_llm_config(user_id)
+    if llm_config is None and update.message:
+        await update.message.reply_text(
+            "🤖 No AI provider configured yet. Run /llm to add your API key "
+            "(e.g., Google Gemini Free Tier)."
+        )
+    return llm_config
+
+
+def _get_deps(
+    context: ContextTypes.DEFAULT_TYPE,
+    user_id: int,
+    llm_config: UserLLMConfig,
+) -> CoachDeps:
     i18n: I18nService = context.bot_data["i18n"]
     return CoachDeps(
         settings=context.bot_data["settings"],
+        llm_config=llm_config,
         db=context.bot_data["db"],
         gh_client=context.bot_data["gh_client"],
         telegram_user_id=user_id,
@@ -166,9 +189,15 @@ async def _execute_ai_flow(
                 time.monotonic() - started,
                 user_id,
             )
-    except Exception:
+    except Exception as exc:
         logger.exception(log_msg)
         assert update.message
+        if classify_ai_error(exc).kind == AIErrorKind.INVALID_API_KEY:
+            await update.message.reply_text(
+                "🔐 Your AI API key was rejected by the provider (invalid or expired). "
+                "Use /llm to update it."
+            )
+            return
         await update.message.reply_text(i18n.msg(error_msg_key))
 
 
@@ -292,8 +321,11 @@ async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     i18n: I18nService = context.bot_data["i18n"]
     gh_client: GoogleHealthClient = context.bot_data["gh_client"]
+    llm_config = await _get_user_llm_config_or_prompt(update, context, update.effective_user.id)
+    if llm_config is None:
+        return
     await send_typing_safe(update.message.chat)
-    deps = _get_deps(context, update.effective_user.id)
+    deps = _get_deps(context, update.effective_user.id, llm_config)
 
     async def _run_summary(is_retry: bool) -> None:
         end_d = datetime.now(i18n.tz).date()
@@ -478,11 +510,14 @@ async def _process_barcode_photo(
         assert update.effective_user
         product_context = format_product_context_for_llm(lookup.product, consumption_text)
         user_id = update.effective_user.id
+        llm_config = await _get_user_llm_config_or_prompt(update, context, user_id)
+        if llm_config is None:
+            return
 
         async def _run_barcode_scaling(is_retry: bool) -> None:
             meal_context = await _build_meal_context(context, user_id)
             analysis, history_json = await analyze_new_meal(
-                settings,
+                llm_config,
                 now_local=now_local,
                 caption_or_text=product_context,
                 image_bytes=None,
@@ -574,6 +609,7 @@ async def _refine_existing_draft(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     settings: Settings,
+    llm_config: UserLLMConfig,
     db: Database,
     i18n: I18nService,
     draft_id: int,
@@ -591,7 +627,7 @@ async def _refine_existing_draft(
     current = MealAnalysisResult.model_validate_json(draft.draft_json)
     meal_context = await _build_meal_context(context, update.effective_user.id)
     updated, updated_history_json = await refine_meal(
-        settings,
+        llm_config,
         now_local=now_local or datetime.now(i18n.tz),
         previous_history_json=draft.message_history_json,
         current_draft=current,
@@ -689,11 +725,14 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     now_local = datetime.now(i18n.tz)
     caption = update.message.caption
     user_id = update.effective_user.id
+    llm_config = await _get_user_llm_config_or_prompt(update, context, user_id)
+    if llm_config is None:
+        return
 
     async def _run_photo(is_retry: bool) -> None:
         meal_context = await _build_meal_context(context, user_id)
         analysis, history_json = await analyze_new_meal(
-            settings,
+            llm_config,
             now_local=now_local,
             caption_or_text=caption,
             image_bytes=optimized,
@@ -774,13 +813,17 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
 
     db: Database = context.bot_data["db"]
     i18n: I18nService = context.bot_data["i18n"]
+    user_id = update.effective_user.id
+    llm_config = await _get_user_llm_config_or_prompt(update, context, user_id)
+    if llm_config is None:
+        return
+
     await send_typing_safe(update.message.chat)
 
     tg_file = await voice.get_file()
     audio_bytes = bytes(await tg_file.download_as_bytearray())
     media_type = voice.mime_type or "audio/ogg"
     now_local = datetime.now(i18n.tz)
-    user_id = update.effective_user.id
 
     active_draft = await db.get_active_meal_draft(user_id)
     if active_draft:
@@ -791,6 +834,7 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
                 update=update,
                 context=context,
                 settings=settings,
+                llm_config=llm_config,
                 db=db,
                 i18n=i18n,
                 draft_id=active_draft.id,
@@ -813,7 +857,7 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
         if resolved_intent is None:
             resolved_intent = (
                 await classify_intent(
-                    settings, audio_bytes=audio_bytes, audio_media_type=media_type
+                    llm_config, audio_bytes=audio_bytes, audio_media_type=media_type
                 )
             ).intent
             logger.info(
@@ -824,7 +868,7 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
         if resolved_intent == IntentKind.LOG_ENTRY:
             meal_context = await _build_meal_context(context, user_id)
             analysis, history_json = await analyze_new_meal(
-                settings,
+                llm_config,
                 now_local=now_local,
                 audio_bytes=audio_bytes,
                 audio_media_type=media_type,
@@ -845,7 +889,7 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
             )
             return
 
-        deps = _get_deps(context, user_id)
+        deps = _get_deps(context, user_id, llm_config)
         reply = await run_coach_chat(deps, audio_bytes=audio_bytes, audio_media_type=media_type)
         await _reply_text_for_flow(update, context, reply, is_retry=is_retry)
 
@@ -874,11 +918,19 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not text:
         return
 
+    from app.telegram.llm_setup import handle_llm_text_input
+
+    if await handle_llm_text_input(update, context):
+        return
+
     db: Database = context.bot_data["db"]
     i18n: I18nService = context.bot_data["i18n"]
-    await send_typing_safe(update.message.chat)
     now_local = datetime.now(i18n.tz)
     user_id = update.effective_user.id
+    llm_config = await _get_user_llm_config_or_prompt(update, context, user_id)
+    if llm_config is None:
+        return
+    await send_typing_safe(update.message.chat)
 
     active_draft = await db.get_active_meal_draft(user_id)
     if active_draft:
@@ -889,6 +941,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 update=update,
                 context=context,
                 settings=settings,
+                llm_config=llm_config,
                 db=db,
                 i18n=i18n,
                 draft_id=active_draft.id,
@@ -908,7 +961,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     async def _run_text(is_retry: bool) -> None:
         nonlocal resolved_intent
         if resolved_intent is None:
-            resolved_intent = (await classify_intent(settings, text=text)).intent
+            resolved_intent = (await classify_intent(llm_config, text=text)).intent
             logger.info(
                 "[text_message] Routed intent=%s (user=%s)",
                 resolved_intent,
@@ -917,7 +970,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if resolved_intent == IntentKind.LOG_ENTRY:
             meal_context = await _build_meal_context(context, user_id)
             analysis, history_json = await analyze_new_meal(
-                settings,
+                llm_config,
                 now_local=now_local,
                 caption_or_text=text,
                 language=i18n.language_code,
@@ -937,7 +990,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
             return
 
-        deps = _get_deps(context, user_id)
+        deps = _get_deps(context, user_id, llm_config)
         reply = await run_coach_chat(deps, text=text)
         await _reply_text_for_flow(update, context, reply, is_retry=is_retry)
 

@@ -53,7 +53,7 @@ from app.telegram.onboarding import (
     handle_onboarding_message,
     run_startup_locale_regeneration,
 )
-from tests.conftest import TEST_FERNET_KEY
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
 
 
 def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
@@ -91,6 +91,7 @@ async def test_onboarding_first_message_zero_llm_and_blocks_unauthorized(
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
 
@@ -143,6 +144,7 @@ async def test_onboarding_partial_merge_confirmation_text_edit_and_confirm(
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
     i18n.onboarding_state.stage = "awaiting_input"
@@ -388,6 +390,7 @@ async def test_startup_regeneration_retries_gate_and_manual_recovery(
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     ctx = SimpleNamespace(
         bot=bot_mock,
         bot_data={"settings": settings, "db": db, "i18n": i18n_rebuilt},
@@ -438,6 +441,7 @@ async def test_today_ai_formatter_and_profile_deterministic(
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     await i18n.complete_onboarding(
         settings,
@@ -540,6 +544,7 @@ async def test_oauth_callback_localized_html_for_all_outcomes(
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     await i18n.complete_onboarding(
         settings,
@@ -597,6 +602,7 @@ async def test_accept_language_header_weekly_job_tz_and_sqlite_upgrade(tmp_path:
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
 
     # Pre-existing data in SQLite before onboarding
     await db.save_oauth_tokens(
@@ -788,6 +794,7 @@ async def test_onboarding_try_again_stale_callback_and_concurrent_confirm_lock(
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
 
@@ -920,6 +927,7 @@ async def test_localized_meal_preview_keyboards_and_callback_flows(tmp_path: Pat
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     await i18n.complete_onboarding(
         settings,
@@ -1088,6 +1096,7 @@ async def test_localized_handlers_and_weekly_summary_job(
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     await i18n.complete_onboarding(
         settings,
@@ -1198,6 +1207,7 @@ async def test_oauth_start_500_redirect_and_healthz_during_regen(tmp_path: Path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
     app = create_oauth_app(settings, db, i18n=i18n)
@@ -1245,6 +1255,7 @@ async def test_google_health_auth_error_keys(tmp_path: Path) -> None:
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
 
     # 1. No tokens -> not_connected
     gh1 = GoogleHealthClient(settings, db)

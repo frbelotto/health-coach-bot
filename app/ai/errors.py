@@ -27,6 +27,7 @@ class AIErrorKind(StrEnum):
     HIGH_DEMAND = "high_demand"
     RATE_LIMIT = "rate_limit"
     QUOTA_EXCEEDED = "quota_exceeded"
+    INVALID_API_KEY = "invalid_api_key"
     SERVER_ERROR = "server_error"
     CONNECTION = "connection"
     PERMANENT = "permanent"
@@ -63,6 +64,17 @@ _TYPE_CLASS_MAP: tuple[tuple[type[BaseException], AIErrorAction, AIErrorKind], .
     (ModelServerError, AIErrorAction.AUTO_RETRY, AIErrorKind.SERVER_ERROR),
     (ModelConnectionError, AIErrorAction.AUTO_RETRY, AIErrorKind.CONNECTION),
 )
+_AUTH_ERROR_MARKERS = (
+    "api_key_invalid",
+    "api key not valid",
+    "invalid api key",
+    "invalid_api_key",
+    "incorrect api key",
+    "authentication_error",
+    "invalid x-api-key",
+    "unauthorized",
+    "invalid_authentication",
+)
 
 
 def _iter_leaves(exc: BaseException) -> list[BaseException]:
@@ -80,8 +92,14 @@ def _classify_leaf(exc: BaseException) -> tuple[AIErrorAction, AIErrorKind, str]
     for exc_type, action, kind in _TYPE_CLASS_MAP:
         if isinstance(exc, exc_type):
             return action, kind, label
-    if isinstance(exc, ModelHTTPError) and (mapped := _HTTP_KIND_MAP.get(exc.status_code)):
-        return AIErrorAction.AUTO_RETRY, mapped, label
+    if isinstance(exc, ModelHTTPError):
+        if exc.status_code in (401, 403):
+            return AIErrorAction.NONE, AIErrorKind.INVALID_API_KEY, label
+        if mapped := _HTTP_KIND_MAP.get(exc.status_code):
+            return AIErrorAction.AUTO_RETRY, mapped, label
+    err_lower = str(exc).lower()
+    if any(marker in err_lower for marker in _AUTH_ERROR_MARKERS):
+        return AIErrorAction.NONE, AIErrorKind.INVALID_API_KEY, label
     return AIErrorAction.NONE, AIErrorKind.PERMANENT, label
 
 
@@ -101,6 +119,12 @@ def classify_ai_error(exc: BaseException) -> AIErrorClassification:
         return AIErrorClassification(
             action=AIErrorAction.MANUAL_RETRY,
             kind=AIErrorKind.QUOTA_EXCEEDED,
+            log_summary=summary,
+        )
+    if any(kind == AIErrorKind.INVALID_API_KEY for _, kind, _ in classified):
+        return AIErrorClassification(
+            action=AIErrorAction.NONE,
+            kind=AIErrorKind.INVALID_API_KEY,
             log_summary=summary,
         )
     return AIErrorClassification(

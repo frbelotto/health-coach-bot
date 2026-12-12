@@ -18,7 +18,7 @@ from pydantic import BaseModel, field_validator
 from telegram import BotCommand
 
 from app.ai.factory import ModelRole
-from app.config import Settings
+from app.ai.providers import UserLLMConfig
 from app.i18n.translator import translate_all_catalogs
 
 _DEFAULT_TRANSLATE_ALL_CATALOGS = translate_all_catalogs
@@ -507,7 +507,7 @@ class I18nService:
 
     async def generate_and_persist_locales(
         self,
-        settings: Settings,
+        llm_config: UserLLMConfig | None,
         *,
         language_code: str,
         language_name: str,
@@ -519,9 +519,13 @@ class I18nService:
             commands = dict(self._base_commands)
             messages = dict(self._base_messages)
         else:
+            if llm_config is None and translator is None:
+                raise RuntimeError(
+                    "BYOK LLM configuration is required to translate non-English locales."
+                )
             translate_fn = translator or translate_all_catalogs
             raw_buttons, raw_commands, raw_messages = await translate_fn(
-                settings,
+                llm_config,
                 language_code=language_code,
                 language_name=language_name,
                 buttons=self._base_buttons,
@@ -546,8 +550,9 @@ class I18nService:
                 )
                 try:
                     if translator is None and translate_fn is _DEFAULT_TRANSLATE_ALL_CATALOGS:
+                        assert llm_config is not None
                         rep_buttons, rep_commands, rep_messages = await translate_all_catalogs(
-                            settings,
+                            llm_config,
                             language_code=language_code,
                             language_name=language_name,
                             buttons=retry_buttons,
@@ -558,7 +563,7 @@ class I18nService:
                         )
                     else:
                         rep_buttons, rep_commands, rep_messages = await translate_fn(
-                            settings,
+                            llm_config,
                             language_code=language_code,
                             language_name=language_name,
                             buttons=retry_buttons,
@@ -588,7 +593,7 @@ class I18nService:
 
     async def complete_onboarding(
         self,
-        settings: Settings,
+        llm_config: UserLLMConfig | None,
         *,
         language_code: str,
         language_name: str,
@@ -598,7 +603,7 @@ class I18nService:
         """Translate/write locales first, then atomically persist config.json."""
         ZoneInfo(iana_timezone)
         await self.generate_and_persist_locales(
-            settings,
+            llm_config,
             language_code=language_code,
             language_name=language_name,
             translator=translator,
@@ -622,7 +627,7 @@ class I18nService:
 
     async def ensure_locales_generated(
         self,
-        settings: Settings,
+        llm_config: UserLLMConfig | None,
         *,
         translator: CatalogTranslatorFn | None = None,
     ) -> bool:
@@ -630,7 +635,7 @@ class I18nService:
         if not self._config or self._locales_ready:
             return True
         await self.generate_and_persist_locales(
-            settings,
+            llm_config,
             language_code=self._config.language_code,
             language_name=self._config.language_name,
             translator=translator,

@@ -34,7 +34,7 @@ from app.google_health.models import MealType
 from app.i18n.service import I18nService, _is_valid_telegram_html, _validate_catalog
 from app.telegram.handlers import cmd_barcode, handle_image_document, handle_photo
 from app.telegram.retry_queue import html_to_plain_text
-from tests.conftest import TEST_FERNET_KEY
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
 
 
 def _make_ean13_png_bytes(code: str = "7891000100103") -> bytes:
@@ -339,6 +339,7 @@ async def test_barcode_handlers_unauthorized_and_zero_llm_caption_flow(
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
 
@@ -407,6 +408,7 @@ async def test_barcode_two_step_with_consumption_text_and_image_document(
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
 
@@ -479,6 +481,7 @@ async def test_barcode_error_branches_and_expired_pending_fallback(
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
 
@@ -669,6 +672,7 @@ async def test_barcode_reply_html_safe_falls_back_to_plain_text_on_bad_request(
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
 
@@ -723,6 +727,7 @@ async def test_localized_barcode_pt_br_replies_and_found_preview(
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
 
     pt_buttons = {k: f"[pt-BR] {v}" for k, v in i18n._base_buttons.items()}  # noqa: SLF001

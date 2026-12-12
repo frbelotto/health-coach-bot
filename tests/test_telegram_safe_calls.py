@@ -20,7 +20,7 @@ from app.telegram.callbacks import handle_callback_query
 from app.telegram.handlers import handle_text
 from app.telegram.onboarding import handle_onboarding_callback
 from app.telegram.retry_queue import RetryQueueService
-from tests.conftest import TEST_FERNET_KEY
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
 
 
 def _make_settings(tmp_path: Path) -> Settings:
@@ -41,6 +41,7 @@ async def test_handle_callback_query_continues_when_query_answer_expired(tmp_pat
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
 
@@ -90,6 +91,7 @@ async def test_handle_text_continues_when_typing_action_raises_network_error(
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
 
@@ -142,6 +144,7 @@ async def test_build_telegram_application_registers_error_handler_and_logs_clean
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
     gh_client = GoogleHealthClient(settings, db, i18n=i18n)
@@ -185,6 +188,7 @@ async def test_onboarding_callback_continues_when_query_answer_expired(tmp_path:
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
     assert not i18n.is_ready
@@ -238,7 +242,6 @@ async def test_run_raises_runtime_error_when_updater_is_none(
     )
 
     monkeypatch.setattr(main_module, "get_settings", lambda: settings)
-    monkeypatch.setattr(main_module, "validate_configured_models", lambda _cfg: None)
     monkeypatch.setattr(
         main_module,
         "I18nService",

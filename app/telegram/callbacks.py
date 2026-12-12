@@ -119,6 +119,12 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await answer_callback_safe(query, i18n.msg("callbacks.unauthorized"), show_alert=True)
         return
 
+    if query.data.startswith("llm:"):
+        from app.telegram.llm_setup import handle_llm_callback
+
+        await handle_llm_callback(update, context)
+        return
+
     await answer_callback_safe(query)
     action, _, target = query.data.partition(":")
     logger.info("Callback action=%s target=%s (user=%s)", action, target, user.id)

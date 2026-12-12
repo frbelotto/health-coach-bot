@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -8,15 +9,19 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import ValidationError
 from telegram.ext import ApplicationHandlerStop
 
 import app.main as main_module
+from app.ai.factory import build_model
+from app.ai.providers import AllowedProvider, KeyValidationStatus, UserLLMConfig
 from app.config import Settings
 from app.db import Database, hash_invite_token
 from app.i18n.service import I18nService
 from app.telegram.admin import cmd_invite, cmd_revoke, cmd_users
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.handlers import cmd_profile, cmd_start, cmd_today, handle_text
+from app.telegram.llm_setup import handle_llm_callback, handle_llm_text_input
 from app.telegram.onboarding import handle_onboarding_message
 from tests.conftest import TEST_FERNET_KEY
 
@@ -68,7 +73,6 @@ async def test_startup_fails_fast_without_encryption_key(
 ) -> None:
     settings = _make_settings(tmp_path, token_encryption_key="")
     monkeypatch.setattr(main_module, "get_settings", lambda: settings)
-    monkeypatch.setattr(main_module, "validate_configured_models", lambda _s: None)
 
     with pytest.raises(RuntimeError, match="TOKEN_ENCRYPTION_KEY is required"):
         await main_module.run()
@@ -539,3 +543,200 @@ async def test_sqlite_posix_permissions_enforced(tmp_path: Path) -> None:
 
     assert (db_dir.stat().st_mode & 0o777) == 0o700
     assert (db_path.stat().st_mode & 0o777) == 0o600
+
+
+# ------------------------------------------------------------------
+# 5. Slice 2 — SSRF Prevention, BYOK Key Isolation & Secret Hygiene
+# ------------------------------------------------------------------
+
+
+def test_ssrf_and_arbitrary_endpoint_inputs_are_rejected() -> None:
+    # extra="forbid" blocks custom base_url / ollama_base_url / openai_base_url
+    with pytest.raises(ValidationError):
+        UserLLMConfig(
+            provider=AllowedProvider.OPENAI,
+            api_key="sk-test-12345678",
+            default_model="gpt-4o",
+            fast_model="gpt-4o-mini",
+            coach_model="gpt-4o",
+            base_url="http://169.254.169.254/latest/meta-data/",  # type: ignore[call-arg]
+        )
+
+    for bad_provider in ("ollama", "deepseek", "http://127.0.0.1:11434"):
+        with pytest.raises(ValueError):
+            AllowedProvider(bad_provider)
+
+    for bad_model in (
+        "http://127.0.0.1:8080/v1",
+        "https://evil.example/model",
+        "file:///etc/passwd",
+        "ollama:qwen2.5:14b",
+        "openai:gpt-4o",  # mismatched prefix for google
+        "../secret",
+        "gpt-4o@127.0.0.1",
+    ):
+        with pytest.raises(ValidationError):
+            UserLLMConfig(
+                provider=AllowedProvider.GOOGLE,
+                api_key="AIzaTestKey1234567890",
+                default_model=bad_model,
+                fast_model="gemini-3.5-flash-lite",
+                coach_model="gemini-4-hydrogen",
+            )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_multi_user_byok_isolation_and_zero_env_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    for env_var in (
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_API_KEY",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    t_b, _ = await db.create_invite_token(created_by=100)
+    await db.redeem_invite_token(t_b, telegram_user_id=202)
+
+    cfg_a = UserLLMConfig.from_preset(AllowedProvider.GOOGLE, "AIzaUserAKey11111111")
+    cfg_b = UserLLMConfig.from_preset(AllowedProvider.OPENAI, "sk-userB-22222222222")
+    await db.save_user_llm_config(100, cfg_a)
+    await db.save_user_llm_config(202, cfg_b)
+
+    loaded_a, loaded_b = await asyncio.gather(
+        db.get_user_llm_config(100),
+        db.get_user_llm_config(202),
+    )
+    assert loaded_a is not None and loaded_b is not None
+    model_a = build_model(loaded_a)
+    model_b = build_model(loaded_b)
+
+    prov_a = model_a.models[0]._provider  # type: ignore[attr-defined]
+    prov_b = model_b.models[0]._provider  # type: ignore[attr-defined]
+    assert prov_a._api_key == "AIzaUserAKey11111111"  # noqa: SLF001
+    assert prov_b.client.api_key == "sk-userB-22222222222"
+    assert "GEMINI_API_KEY" not in os.environ
+    assert "OPENAI_API_KEY" not in os.environ
+
+
+@pytest.mark.asyncio
+async def test_byok_key_encrypted_at_rest_deleted_from_chat_and_never_logged(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    ctx = SimpleNamespace(bot_data={"settings": settings, "db": db})
+
+    await handle_llm_callback(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            callback_query=SimpleNamespace(
+                data="llm:pick:google",
+                answer=AsyncMock(),
+                edit_message_text=AsyncMock(),
+            ),
+        ),
+        ctx,
+    )
+
+    # Rejected invalid key must STILL delete chat message and never leak key to logs or DB
+    bad_key = "AIzaInvalidSecretKey9999"
+    bad_del = AsyncMock()
+    monkeypatch.setattr(
+        "app.telegram.llm_setup.validate_provider_api_key",
+        AsyncMock(
+            return_value=SimpleNamespace(status=KeyValidationStatus.INVALID_KEY, detail="401")
+        ),
+    )
+    await handle_llm_text_input(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            message=SimpleNamespace(
+                text=bad_key,
+                delete=bad_del,
+                reply_text=AsyncMock(),
+                reply_html=AsyncMock(),
+            ),
+        ),
+        ctx,
+    )
+    bad_del.assert_awaited_once()
+    assert await db.get_user_llm_config(100) is None
+    assert bad_key not in caplog.text
+
+    # Valid key: deleted from chat, encrypted with fernet: in SQLite, absent from logs/repr
+    good_key = "AIzaValidSecretKey888877"
+    good_del = AsyncMock()
+    monkeypatch.setattr(
+        "app.telegram.llm_setup.validate_provider_api_key",
+        AsyncMock(return_value=SimpleNamespace(status=KeyValidationStatus.VALID, detail="")),
+    )
+    await handle_llm_text_input(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            message=SimpleNamespace(
+                text=good_key,
+                delete=good_del,
+                reply_text=AsyncMock(),
+                reply_html=AsyncMock(),
+            ),
+        ),
+        ctx,
+    )
+    good_del.assert_awaited_once()
+    assert good_key not in caplog.text
+
+    async with db._connect() as conn:  # noqa: SLF001
+        cur = await conn.execute(
+            "SELECT api_key_encrypted FROM user_llm_config WHERE telegram_user_id = 100"
+        )
+        row = await cur.fetchone()
+        assert row is not None
+        raw_enc = str(row["api_key_encrypted"])
+    assert raw_enc.startswith("fernet:")
+    assert good_key not in raw_enc
+
+    loaded = await db.get_user_llm_config(100)
+    assert loaded is not None
+    assert good_key not in repr(loaded)
+
+
+@pytest.mark.asyncio
+async def test_cross_user_llm_callback_cannot_modify_other_user_config(tmp_path: Path) -> None:
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    t_b, _ = await db.create_invite_token(created_by=100)
+    await db.redeem_invite_token(t_b, telegram_user_id=202)
+
+    cfg_a = UserLLMConfig.from_preset(AllowedProvider.GOOGLE, "AIzaUserAKey11111111")
+    await db.save_user_llm_config(100, cfg_a)
+    ctx = SimpleNamespace(bot_data={"db": db})
+
+    # User 202 triggers delete_confirm -> affects only 202 (no-op), User 100 remains untouched
+    await handle_llm_callback(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=202),
+            callback_query=SimpleNamespace(
+                data="llm:delete_confirm",
+                answer=AsyncMock(),
+                edit_message_text=AsyncMock(),
+            ),
+        ),
+        ctx,
+    )
+    still_a = await db.get_user_llm_config(100)
+    assert still_a is not None
+    assert still_a.api_key.get_secret_value() == "AIzaUserAKey11111111"

@@ -89,8 +89,14 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if settings.admin_telegram_user_id <= 0:
         return
 
+    llm_config = await db.get_user_llm_config(settings.admin_telegram_user_id)
+    if llm_config is None:
+        logger.info("Skipping weekly_summary_job: admin BYOK LLM is not configured.")
+        return
+
     deps = CoachDeps(
         settings=settings,
+        llm_config=llm_config,
         db=db,
         gh_client=gh_client,
         telegram_user_id=settings.admin_telegram_user_id,

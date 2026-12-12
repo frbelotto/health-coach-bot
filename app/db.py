@@ -15,6 +15,9 @@ from typing import Any
 
 import aiosqlite
 from cryptography.fernet import Fernet, InvalidToken
+from pydantic import SecretStr
+
+from app.ai.providers import AllowedProvider, UserLLMConfig
 
 logger = logging.getLogger(__name__)
 
@@ -209,6 +212,18 @@ class Database:
                     used_at TEXT,
                     created_at TEXT NOT NULL,
                     FOREIGN KEY (created_by) REFERENCES users(telegram_user_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS user_llm_config (
+                    telegram_user_id INTEGER PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    api_key_encrypted TEXT NOT NULL,
+                    default_model TEXT NOT NULL,
+                    fast_model TEXT NOT NULL,
+                    coach_model TEXT NOT NULL,
+                    fallback_models_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
                 );
 
                 CREATE TABLE IF NOT EXISTS oauth_tokens (
@@ -575,7 +590,13 @@ class Database:
             for row in media_rows:
                 paths.extend(json.loads(str(row["media_paths_json"] or "[]")))
 
-            for table in ("logged_entries", "meal_drafts", "user_profile", "coach_messages"):
+            for table in (
+                "logged_entries",
+                "meal_drafts",
+                "user_profile",
+                "coach_messages",
+                "user_llm_config",
+            ):
                 await conn.execute(
                     f"DELETE FROM {table} WHERE telegram_user_id = ?",
                     (telegram_user_id,),
@@ -600,6 +621,82 @@ class Database:
             )
             await conn.commit()
         return paths
+
+    # ------------------------------------------------------------------
+    # Per-user BYOK LLM Config
+    # ------------------------------------------------------------------
+    async def save_user_llm_config(self, telegram_user_id: int, config: UserLLMConfig) -> None:
+        """Encrypt and persist a user's BYOK LLM configuration."""
+        now = _iso(_utc_now())
+        encrypted_key = self._encrypt(config.api_key.get_secret_value())
+        fallbacks_json = json.dumps(config.fallback_models)
+        async with self._connect() as conn:
+            await conn.execute(
+                """
+                INSERT INTO user_llm_config (
+                    telegram_user_id, provider, api_key_encrypted,
+                    default_model, fast_model, coach_model, fallback_models_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(telegram_user_id) DO UPDATE SET
+                    provider = excluded.provider,
+                    api_key_encrypted = excluded.api_key_encrypted,
+                    default_model = excluded.default_model,
+                    fast_model = excluded.fast_model,
+                    coach_model = excluded.coach_model,
+                    fallback_models_json = excluded.fallback_models_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    telegram_user_id,
+                    config.provider.value,
+                    encrypted_key,
+                    config.default_model,
+                    config.fast_model,
+                    config.coach_model,
+                    fallbacks_json,
+                    now,
+                ),
+            )
+            await conn.commit()
+
+    async def get_user_llm_config(self, telegram_user_id: int) -> UserLLMConfig | None:
+        """Load and decrypt a user's BYOK LLM configuration, or None if not configured."""
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM user_llm_config WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            row = await cur.fetchone()
+            if not row:
+                return None
+            decrypted_key = self._decrypt(str(row["api_key_encrypted"]))
+            return UserLLMConfig(
+                provider=AllowedProvider(str(row["provider"])),
+                api_key=SecretStr(decrypted_key),
+                default_model=str(row["default_model"]),
+                fast_model=str(row["fast_model"]),
+                coach_model=str(row["coach_model"]),
+                fallback_models=list(json.loads(str(row["fallback_models_json"] or "[]"))),
+            )
+
+    async def delete_user_llm_config(self, telegram_user_id: int) -> bool:
+        """Delete a user's stored BYOK LLM configuration."""
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "DELETE FROM user_llm_config WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            await conn.commit()
+            return cur.rowcount > 0
+
+    async def has_user_llm_config(self, telegram_user_id: int) -> bool:
+        """Return True if the user has a stored BYOK LLM configuration."""
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT 1 FROM user_llm_config WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            return await cur.fetchone() is not None
 
     # ------------------------------------------------------------------
     # OAuth states & tokens

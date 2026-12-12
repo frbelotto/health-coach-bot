@@ -272,6 +272,7 @@ def test_telegram_app_registers_expected_commands_and_onboarding_gate(tmp_path: 
         "today",
         "summary",
         "profile",
+        "llm",
         "invite",
         "users",
         "revoke",

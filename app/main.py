@@ -15,7 +15,6 @@ from telegram.ext import (
     filters,
 )
 
-from app.ai.factory import validate_configured_models
 from app.config import Settings, get_settings
 from app.db import Database
 from app.google_health.client import GoogleHealthClient
@@ -37,6 +36,7 @@ from app.telegram.handlers import (
     handle_voice_or_audio,
 )
 from app.telegram.jobs import register_jobs
+from app.telegram.llm_setup import cmd_llm
 from app.telegram.onboarding import (
     handle_onboarding_callback,
     handle_onboarding_message,
@@ -90,6 +90,7 @@ def build_telegram_application(
     app.add_handler(CommandHandler("today", cmd_today))
     app.add_handler(CommandHandler("summary", cmd_summary))
     app.add_handler(CommandHandler("profile", cmd_profile))
+    app.add_handler(CommandHandler("llm", cmd_llm))
     app.add_handler(CommandHandler("invite", cmd_invite))
     app.add_handler(CommandHandler("users", cmd_users))
     app.add_handler(CommandHandler("revoke", cmd_revoke))
@@ -112,14 +113,6 @@ async def run() -> None:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured in .env.")
     if settings.admin_telegram_user_id <= 0:
         raise RuntimeError("ADMIN_TELEGRAM_USER_ID must be set to a positive Telegram user ID.")
-    validate_configured_models(settings)
-    logger.info(
-        "Configured AI tiers — DEFAULT=%s | FAST=%s | COACH=%s | FALLBACKS=%s",
-        settings.llm_model,
-        settings.llm_fast_model,
-        settings.llm_coach_model,
-        settings.fallback_model_list,
-    )
 
     encryption_key = settings.token_encryption_key.get_secret_value().strip()
     if not encryption_key:

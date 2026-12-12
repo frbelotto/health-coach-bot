@@ -45,7 +45,7 @@ from app.telegram.callbacks import handle_callback_query
 from app.telegram.handlers import cmd_summary, handle_photo, handle_text
 from app.telegram.jobs import cleanup_stale_media_job, weekly_summary_job
 from app.telegram.retry_queue import RetryQueueService, RetryTaskStatus
-from tests.conftest import TEST_FERNET_KEY
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
 
 
 def _make_settings(tmp_path: Path) -> Settings:
@@ -131,6 +131,7 @@ async def env_bundle(tmp_path: Path):
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
     bot, job_queue, gh_client = FakeBot(), FakeJobQueue(), SimpleNamespace()

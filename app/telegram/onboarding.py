@@ -22,6 +22,11 @@ from app.telegram.admin import (
 from app.telegram.callbacks import answer_callback_safe
 from app.telegram.handlers import build_start_welcome_html, send_typing_safe
 from app.telegram.jobs import schedule_weekly_summary_job
+from app.telegram.llm_setup import (
+    handle_llm_callback,
+    handle_llm_text_input,
+    has_active_llm_setup_state,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -87,10 +92,20 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
     if await get_authorized_user(update, db) is None:
         raise ApplicationHandlerStop
 
-    settings: Settings = context.bot_data["settings"]
-
     if not update.message:
         raise ApplicationHandlerStop
+
+    if update.effective_user:
+        uid = update.effective_user.id
+        msg_text = (update.message.text or "").strip()
+        if msg_text.startswith("/llm"):
+            return
+        if has_active_llm_setup_state(context, uid) and await handle_llm_text_input(
+            update, context
+        ):
+            raise ApplicationHandlerStop
+
+    settings: Settings = context.bot_data["settings"]
 
     # Configured instance waiting for background locale regeneration
     if i18n.is_configured:
@@ -126,9 +141,18 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
             raise ApplicationHandlerStop
 
         await send_typing_safe(update.message.chat)
+        user_id = (
+            update.effective_user.id if update.effective_user else settings.admin_telegram_user_id
+        )
+        llm_config = await db.get_user_llm_config(user_id)
+        if llm_config is None:
+            await update.message.reply_text(
+                "🤖 Please configure your AI provider first with /llm before setting up language and timezone."
+            )
+            raise ApplicationHandlerStop
         try:
             parsed = await parse_onboarding_input(
-                settings,
+                llm_config,
                 text,
                 existing_language_code=state.language_code,
                 existing_language_name=state.language_name,
@@ -217,6 +241,10 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
     if not query:
         raise ApplicationHandlerStop
 
+    if query.data and query.data.startswith("llm:"):
+        await handle_llm_callback(update, context)
+        raise ApplicationHandlerStop
+
     await answer_callback_safe(query)
 
     # Configured instance waiting for background locale regeneration
@@ -228,7 +256,13 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
                     return
                 regen.status = "regenerating"
                 try:
-                    await i18n.ensure_locales_generated(settings)
+                    uid = (
+                        update.effective_user.id
+                        if update.effective_user
+                        else settings.admin_telegram_user_id
+                    )
+                    llm_config = await db.get_user_llm_config(uid)
+                    await i18n.ensure_locales_generated(llm_config)
                 except Exception:
                     logger.exception("Manual locale regeneration retry failed")
                     regen.status = "failed"
@@ -295,8 +329,14 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
             )
 
             try:
+                uid = (
+                    update.effective_user.id
+                    if update.effective_user
+                    else settings.admin_telegram_user_id
+                )
+                llm_config = await db.get_user_llm_config(uid)
                 await i18n.complete_onboarding(
-                    settings,
+                    llm_config,
                     language_code=lang_code,
                     language_name=lang_name,
                     iana_timezone=iana_tz,
@@ -344,6 +384,17 @@ async def run_startup_locale_regeneration(
         await _sync_bot_commands(application.bot, i18n, settings=settings)
         return
 
+    bot_data = getattr(application, "bot_data", {}) or {}
+    db: Database | None = bot_data.get("db")
+    admin_llm = (
+        await db.get_user_llm_config(settings.admin_telegram_user_id)
+        if db is not None and settings.admin_telegram_user_id > 0
+        else None
+    )
+    if admin_llm is None and translator is None:
+        logger.info("Skipping startup locale regeneration: no admin BYOK LLM configured yet.")
+        return
+
     regen = i18n.regen_state
     max_attempts = 1 + len(retry_delays)
     regen.max_attempts = max_attempts
@@ -359,7 +410,7 @@ async def run_startup_locale_regeneration(
             regen.attempt = attempt_idx
             regen.status = "regenerating"
             try:
-                await i18n.ensure_locales_generated(settings, translator=translator)
+                await i18n.ensure_locales_generated(admin_llm, translator=translator)
                 succeeded = True
             except Exception as exc:
                 logger.warning(
