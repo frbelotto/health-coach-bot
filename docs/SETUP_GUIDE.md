@@ -175,6 +175,7 @@ The image and Compose stack enforce:
 - `cap_drop: [ALL]` and `no-new-privileges:true`
 - Persistent named volume `health-coach-data` mounted at `/app/data` (`health_coach.db` + `media_cache/<user_id>/`)
 - Ephemeral `/app/locales` inside the container (regenerated lazily on demand per language)
+- Bounded container log rotation (`json-file`, `max-size: 10m`, `max-file: 3`, capped at 30 MB) to prevent disk exhaustion on error loops
 
 ### Updating to a New Version
 
