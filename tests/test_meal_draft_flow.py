@@ -18,12 +18,13 @@ async def test_fernet_encryption_roundtrip_and_draft_cleanup(tmp_path: Path) -> 
     await db.ensure_admin_user(999)
 
     await db.save_oauth_tokens(
+        999,
         access_token="acc-secret",
         refresh_token="ref-secret",
         expires_in_seconds=3600,
         scope="scope1",
     )
-    tokens = await db.get_oauth_tokens()
+    tokens = await db.get_oauth_tokens(999)
     assert tokens is not None
     assert tokens.access_token == "acc-secret"
     assert tokens.refresh_token == "ref-secret"

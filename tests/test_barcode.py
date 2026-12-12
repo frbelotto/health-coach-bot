@@ -598,8 +598,6 @@ def test_telegram_html_validation_and_catalog_fallback(tmp_path: Path) -> None:
     """Validate all base HTML templates and verify malformed LLM HTML falls back to English."""
     i18n = I18nService(tmp_path / "locales")
     for key, base_text in i18n._base_messages.items():  # noqa: SLF001
-        if key == "auth.code_usage":
-            continue  # Plain-text placeholder <oauth_code>
         assert _is_valid_telegram_html(base_text), f"Base template {key} has invalid Telegram HTML"
 
     assert _is_valid_telegram_html("<a href='https://example.com'>Link</a>") is True
@@ -612,25 +610,20 @@ def test_telegram_html_validation_and_catalog_fallback(tmp_path: Path) -> None:
     base_catalog = {
         "barcode.not_found": i18n._base_messages["barcode.not_found"],  # noqa: SLF001
         "auth.instructions": i18n._base_messages["auth.instructions"],  # noqa: SLF001
-        "auth.code_usage": i18n._base_messages["auth.code_usage"],  # noqa: SLF001
+        "auth.privacy_notice": i18n._base_messages["auth.privacy_notice"],  # noqa: SLF001
     }
     corrupted_translated = {
         "barcode.not_found": (
             "🔎 Código <code>{barcode}</code> não encontrado.\n"
             "• {product_link}\n• {contribute_link}\n<i>sem fechar"
         ),
-        "auth.instructions": (
-            "🔐 <b>Conectar</b>\n\n"
-            "[Autorizar via Tailscale]({tailscale_url})\n"
-            '<a href="{google_url}">Autorizar com Google</a>\n'
-            "<code>/authcode SEU_CODIGO</code>"
-        ),
-        "auth.code_usage": "Uso: /authcode <codigo_oauth>",
+        "auth.instructions": ("🔐 <b>Conectar</b>\n\n[Autorizar com Google]({google_url})"),
+        "auth.privacy_notice": "🛡️ <b>Privacidade</b>: Seus dados ficam isolados.",
     }
     validated = _validate_catalog(corrupted_translated, base_catalog, "messages")
     assert validated["barcode.not_found"] == base_catalog["barcode.not_found"]
     assert validated["auth.instructions"] == base_catalog["auth.instructions"]
-    assert validated["auth.code_usage"] == "Uso: /authcode <codigo_oauth>"
+    assert validated["auth.privacy_notice"] == "🛡️ <b>Privacidade</b>: Seus dados ficam isolados."
 
     broken_href_catalog = {
         "auth.instructions": i18n._base_messages["auth.instructions"],  # noqa: SLF001

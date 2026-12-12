@@ -415,7 +415,7 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
                     )
                 raise ApplicationHandlerStop
 
-            welcome_html = await build_start_welcome_html(db, user_view)
+            welcome_html = await build_start_welcome_html(db, user_view, uid)
             if query.message:
                 await query.message.reply_html(welcome_html)
             raise ApplicationHandlerStop

@@ -44,7 +44,6 @@ class Settings(BaseSettings):
     # Local OAuth Server
     oauth_host: str = Field(default="127.0.0.1")
     oauth_port: int = Field(default=8080)
-    public_base_url: str = Field(default="http://127.0.0.1:8080")
 
     # Scheduling & Multi-user Invites
     weekly_summary_day_of_week: int = Field(default=6, ge=0, le=6)

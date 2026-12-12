@@ -49,45 +49,42 @@ async def cleanup_stale_media_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def check_oauth_expiry_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Proactively alert on day 6 before the 7-day OAuth Testing token expires."""
+    """Alert connected users proactively when a Testing-mode OAuth token turns 6 days old."""
     settings: Settings = context.bot_data["settings"]
+    if not settings.oauth_testing_expiry_alert:
+        return
     db: Database = context.bot_data["db"]
     i18n: I18nService = context.bot_data["i18n"]
 
-    if settings.admin_telegram_user_id <= 0:
-        return
-
-    admin_user = await db.get_user(settings.admin_telegram_user_id)
-    user_i18n = (
-        i18n.for_user(
-            admin_user.language_code,
-            language_name=admin_user.language_name,
-            iana_timezone=admin_user.iana_timezone,
+    now = datetime.now(UTC)
+    for user, tokens in await db.list_connected_oauth_users():
+        if tokens.expiry_alert_sent:
+            continue
+        if now - tokens.refresh_issued_at < timedelta(days=6):
+            continue
+        user_i18n = i18n.for_user(
+            user.language_code,
+            language_name=user.language_name,
+            iana_timezone=user.iana_timezone,
         )
-        if admin_user is not None
-        else i18n.for_user("en-US")
-    )
-
-    tokens = await db.get_oauth_tokens()
-    if not tokens or tokens.expiry_alert_sent:
-        return
-
-    age = datetime.now(UTC) - tokens.refresh_issued_at
-    if age >= timedelta(days=6):
-        base = settings.public_base_url.rstrip("/")
-        tailscale_link = f"{base}/oauth/start"
-        google_url = await build_authorization_url(settings, db)
-        await context.bot.send_message(
-            chat_id=settings.admin_telegram_user_id,
-            text=user_i18n.msg(
-                "jobs.oauth_expiry_alert",
-                tailscale_url=html.escape(tailscale_link),
-                google_url=html.escape(google_url),
-            ),
-            parse_mode="HTML",
-            disable_web_page_preview=True,
-        )
-        await db.mark_oauth_expiry_alert_sent()
+        google_url = await build_authorization_url(settings, db, user.telegram_user_id)
+        try:
+            await context.bot.send_message(
+                chat_id=user.telegram_user_id,
+                text=user_i18n.msg(
+                    "jobs.oauth_expiry_alert",
+                    google_url=html.escape(google_url),
+                ),
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+            await db.mark_oauth_expiry_alert_sent(user.telegram_user_id)
+        except Exception as exc:
+            logger.warning(
+                "Failed to send OAuth expiry alert to user %s: %s",
+                user.telegram_user_id,
+                exc,
+            )
 
 
 async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:

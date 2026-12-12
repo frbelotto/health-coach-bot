@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 
 import uvicorn
@@ -23,8 +24,9 @@ from app.telegram.admin import cmd_invite, cmd_revoke, cmd_users
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.handlers import (
     cmd_auth,
-    cmd_authcode,
     cmd_barcode,
+    cmd_delete_data,
+    cmd_disconnect,
     cmd_profile,
     cmd_start,
     cmd_summary,
@@ -84,7 +86,8 @@ def build_telegram_application(
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("barcode", cmd_barcode))
     app.add_handler(CommandHandler("auth", cmd_auth))
-    app.add_handler(CommandHandler("authcode", cmd_authcode))
+    app.add_handler(CommandHandler("disconnect", cmd_disconnect))
+    app.add_handler(CommandHandler("delete_data", cmd_delete_data))
     app.add_handler(CommandHandler("today", cmd_today))
     app.add_handler(CommandHandler("summary", cmd_summary))
     app.add_handler(CommandHandler("profile", cmd_profile))
@@ -128,8 +131,46 @@ async def run() -> None:
     await db.ensure_admin_user(settings.admin_telegram_user_id)
 
     gh_client = GoogleHealthClient(settings, db, i18n=i18n)
-    oauth_app = create_oauth_app(settings, db, i18n=i18n)
     tg_app = build_telegram_application(settings, db, gh_client, i18n)
+
+    async def _on_oauth_complete(
+        telegram_user_id: int,
+        status: str,
+        redirect_uri: str | None,
+    ) -> None:
+        user = await db.get_user(telegram_user_id)
+        if user is None:
+            return
+        user_i18n = i18n.for_user(
+            user.language_code or "en",
+            iana_timezone=user.iana_timezone or "UTC",
+        )
+        if status == "connected":
+            await tg_app.bot.send_message(
+                chat_id=telegram_user_id,
+                text=user_i18n.msg("auth.connected_notify"),
+                parse_mode="HTML",
+            )
+        elif status == "account_not_linked":
+            fallback = "https://health.google.com"
+            safe_url = html.escape(redirect_uri or fallback, quote=True)
+            await tg_app.bot.send_message(
+                chat_id=telegram_user_id,
+                text=user_i18n.msg(
+                    "auth.account_not_linked_notify",
+                    redirect_url=safe_url,
+                ),
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+
+    oauth_app = create_oauth_app(
+        settings,
+        db,
+        i18n=i18n,
+        gh_client=gh_client,
+        on_oauth_complete=_on_oauth_complete,
+    )
     updater = tg_app.updater
     if updater is None:
         raise RuntimeError("Telegram updater is not initialized.")

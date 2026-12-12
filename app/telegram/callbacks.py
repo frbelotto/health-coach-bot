@@ -5,7 +5,7 @@ import logging
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
@@ -13,13 +13,19 @@ from app.ai.models import MealAnalysisResult
 from app.ai.providers import PROVIDER_PRESETS
 from app.config import Settings
 from app.db import Database, UserRecord
-from app.google_health.client import GoogleHealthAPIError, GoogleHealthAuthError, GoogleHealthClient
+from app.google_health.client import (
+    GoogleHealthAPIError,
+    GoogleHealthAuthError,
+    GoogleHealthClient,
+    ScopedGoogleHealthClient,
+)
 from app.google_health.models import (
     build_hydration_log_payload,
     build_nutrition_log_payload,
 )
 from app.google_health.queries import get_today_meal_context
 from app.i18n.service import I18nService, UserI18nView
+from app.oauth_server import build_authorization_url, revoke_google_token
 from app.telegram.admin import get_authorized_user
 from app.telegram.formatters import (
     format_meal_preview,
@@ -157,7 +163,7 @@ async def render_profile_message(
         if llm_cfg is not None
         else None
     )
-    has_oauth = (await db.get_oauth_tokens()) is not None
+    has_oauth = (await db.get_oauth_tokens(user.telegram_user_id)) is not None
     text = format_profile(
         profile,
         i18n=i18n,
@@ -170,7 +176,7 @@ async def render_profile_message(
 
 
 async def _rollback_created_entries(
-    gh_client: GoogleHealthClient,
+    gh_client: GoogleHealthClient | ScopedGoogleHealthClient,
     nutrition_names: list[str],
     hydration_names: list[str],
 ) -> bool:
@@ -203,7 +209,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     settings: Settings = context.bot_data["settings"]
     db: Database = context.bot_data["db"]
-    gh_client: GoogleHealthClient | None = context.bot_data.get("gh_client")
+    raw_gh: GoogleHealthClient | None = context.bot_data.get("gh_client")
     i18n_service: I18nService = context.bot_data["i18n"]
 
     user = update.effective_user
@@ -219,6 +225,11 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         language_name=active_user.language_name,
         iana_timezone=active_user.iana_timezone,
     )
+    gh_client: GoogleHealthClient | ScopedGoogleHealthClient | None = (
+        raw_gh.for_user(user.id, i18n.language_code)
+        if raw_gh is not None and hasattr(raw_gh, "for_user")
+        else raw_gh
+    )
 
     if query.data.startswith("llm:"):
         from app.telegram.llm_setup import handle_llm_callback
@@ -229,6 +240,65 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     await answer_callback_safe(query)
     action, _, target = query.data.partition(":")
     logger.info("Callback action=%s target=%s (user=%s)", action, target, user.id)
+
+    if action == "privacy" and target == "accept":
+        await db.mark_privacy_accepted(user.id)
+        google_url = await build_authorization_url(settings, db, user.id)
+        await query.edit_message_text(
+            text=i18n.msg("auth.instructions", google_url=html.escape(google_url)),
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+        return
+
+    if action == "deldata":
+        if target == "cancel":
+            await query.edit_message_text(text=i18n.msg("delete_data.cancelled"))
+            return
+        if target == "confirm":
+            tokens = await db.get_oauth_tokens(user.id)
+            if tokens is not None:
+                await revoke_google_token(tokens.refresh_token or tokens.access_token)
+
+            retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
+            if retry_queue is not None:
+                retry_queue.cancel_all_for_user(user.id)
+
+            for state_key in (
+                WEEKLY_TIME_STATES_KEY,
+                "onboarding_states",
+                "llm_setup_states",
+                "lang_tz_states",
+            ):
+                state_map = context.bot_data.get(state_key)
+                if isinstance(state_map, dict):
+                    state_map.pop(user.id, None)
+
+            if active_user.role == "admin":
+                media_paths = await db.reset_user_personal_data(user.id)
+                if media_paths:
+                    _cleanup_media_files(media_paths, settings.media_cache_dir)
+                await query.edit_message_text(text=i18n.msg("delete_data.done_admin"))
+                return
+
+            _, media_paths = await db.delete_user_completely(user.id)
+            if media_paths:
+                _cleanup_media_files(media_paths, settings.media_cache_dir)
+
+            bot = getattr(context, "bot", None)
+            if bot is not None and hasattr(bot, "delete_my_commands"):
+                try:
+                    await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=user.id))
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to clear BotCommandScopeChat for offboarded user %s: %s",
+                        user.id,
+                        exc,
+                    )
+
+            await query.edit_message_text(text=i18n.msg("delete_data.done_member"))
+            return
+        return
 
     if action == "prof":
         time_states: dict[int, int] = context.bot_data.setdefault(WEEKLY_TIME_STATES_KEY, {})

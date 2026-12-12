@@ -87,6 +87,7 @@ class InviteTokenRecord:
 
 @dataclass(slots=True)
 class OAuthTokenRecord:
+    telegram_user_id: int
     access_token: str
     refresh_token: str
     expires_at: datetime
@@ -228,19 +229,22 @@ class Database:
                 );
 
                 CREATE TABLE IF NOT EXISTS oauth_tokens (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    telegram_user_id INTEGER PRIMARY KEY,
                     access_token TEXT NOT NULL,
                     refresh_token TEXT NOT NULL,
                     expires_at TEXT NOT NULL,
                     refresh_issued_at TEXT NOT NULL,
                     scope TEXT NOT NULL,
                     expiry_alert_sent INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
                 );
 
                 CREATE TABLE IF NOT EXISTS oauth_states (
                     state TEXT PRIMARY KEY,
-                    expires_at TEXT NOT NULL
+                    telegram_user_id INTEGER NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
                 );
 
                 CREATE TABLE IF NOT EXISTS meal_drafts (
@@ -597,6 +601,8 @@ class Database:
                 "user_profile",
                 "coach_messages",
                 "user_llm_config",
+                "oauth_tokens",
+                "oauth_states",
             ):
                 await conn.execute(
                     f"DELETE FROM {table} WHERE telegram_user_id = ?",
@@ -787,32 +793,61 @@ class Database:
     # ------------------------------------------------------------------
     # OAuth states & tokens
     # ------------------------------------------------------------------
-    async def save_oauth_state(self, state: str, ttl_minutes: int = 15) -> None:
+    async def mark_privacy_accepted(self, telegram_user_id: int) -> UserRecord:
+        """Record explicit user acceptance of the privacy and non-medical notice."""
+        now = _iso(_utc_now())
+        async with self._connect() as conn:
+            await conn.execute(
+                """
+                UPDATE users
+                SET privacy_accepted_at = COALESCE(privacy_accepted_at, ?),
+                    updated_at = ?
+                WHERE telegram_user_id = ?
+                """,
+                (now, now, telegram_user_id),
+            )
+            await conn.commit()
+        user = await self.get_user(telegram_user_id)
+        if user is None:
+            raise ValueError(f"Unknown user: {telegram_user_id}")
+        return user
+
+    async def save_oauth_state(
+        self,
+        state: str,
+        telegram_user_id: int,
+        ttl_minutes: int = 15,
+    ) -> None:
+        """Persist a short-lived OAuth CSRF state bound to a specific Telegram user."""
         expires_at = _iso(_utc_now() + timedelta(minutes=ttl_minutes))
         async with self._connect() as conn:
             await conn.execute("DELETE FROM oauth_states WHERE expires_at < ?", (_iso(_utc_now()),))
             await conn.execute(
-                "INSERT OR REPLACE INTO oauth_states (state, expires_at) VALUES (?, ?)",
-                (state, expires_at),
+                "INSERT OR REPLACE INTO oauth_states (state, telegram_user_id, expires_at) VALUES (?, ?, ?)",
+                (state, telegram_user_id, expires_at),
             )
             await conn.commit()
 
-    async def consume_oauth_state(self, state: str) -> bool:
+    async def consume_oauth_state(self, state: str) -> int | None:
+        """Consume a one-time OAuth state and return its bound telegram_user_id if unexpired."""
         now = _iso(_utc_now())
         async with self._connect() as conn:
             cur = await conn.execute(
-                "SELECT state, expires_at FROM oauth_states WHERE state = ?",
+                "SELECT state, telegram_user_id, expires_at FROM oauth_states WHERE state = ?",
                 (state,),
             )
             row = await cur.fetchone()
             if not row:
-                return False
+                return None
             await conn.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
             await conn.commit()
-            return str(row["expires_at"]) >= now
+            if str(row["expires_at"]) < now:
+                return None
+            return int(row["telegram_user_id"])
 
     async def save_oauth_tokens(
         self,
+        telegram_user_id: int,
         *,
         access_token: str,
         refresh_token: str,
@@ -820,9 +855,10 @@ class Database:
         scope: str,
         reset_refresh_issued_at: bool = True,
     ) -> None:
+        """Encrypt and persist Google Health OAuth tokens for a single user."""
         now = _utc_now()
         expires_at = now + timedelta(seconds=max(expires_in_seconds - 60, 30))
-        existing = await self.get_oauth_tokens()
+        existing = await self.get_oauth_tokens(telegram_user_id)
 
         if reset_refresh_issued_at or existing is None:
             refresh_issued_at = now
@@ -835,10 +871,10 @@ class Database:
             await conn.execute(
                 """
                 INSERT INTO oauth_tokens (
-                    id, access_token, refresh_token, expires_at,
+                    telegram_user_id, access_token, refresh_token, expires_at,
                     refresh_issued_at, scope, expiry_alert_sent, updated_at
-                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(telegram_user_id) DO UPDATE SET
                     access_token = excluded.access_token,
                     refresh_token = excluded.refresh_token,
                     expires_at = excluded.expires_at,
@@ -848,6 +884,7 @@ class Database:
                     updated_at = excluded.updated_at
                 """,
                 (
+                    telegram_user_id,
                     self._encrypt(access_token),
                     self._encrypt(refresh_token),
                     _iso(expires_at),
@@ -859,24 +896,124 @@ class Database:
             )
             await conn.commit()
 
-    async def get_oauth_tokens(self) -> OAuthTokenRecord | None:
+    def _row_to_oauth_record(self, row: aiosqlite.Row) -> OAuthTokenRecord:
+        return OAuthTokenRecord(
+            telegram_user_id=int(row["telegram_user_id"]),
+            access_token=self._decrypt(str(row["access_token"])),
+            refresh_token=self._decrypt(str(row["refresh_token"])),
+            expires_at=_parse_iso(str(row["expires_at"])) or _utc_now(),
+            refresh_issued_at=_parse_iso(str(row["refresh_issued_at"])) or _utc_now(),
+            scope=str(row["scope"]),
+            expiry_alert_sent=bool(row["expiry_alert_sent"]),
+        )
+
+    async def get_oauth_tokens(self, telegram_user_id: int) -> OAuthTokenRecord | None:
+        """Retrieve and decrypt OAuth tokens for a specific user."""
         async with self._connect() as conn:
-            cur = await conn.execute("SELECT * FROM oauth_tokens WHERE id = 1")
+            cur = await conn.execute(
+                "SELECT * FROM oauth_tokens WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
             row = await cur.fetchone()
             if not row:
                 return None
-            return OAuthTokenRecord(
-                access_token=self._decrypt(str(row["access_token"])),
-                refresh_token=self._decrypt(str(row["refresh_token"])),
-                expires_at=_parse_iso(str(row["expires_at"])) or _utc_now(),
-                refresh_issued_at=_parse_iso(str(row["refresh_issued_at"])) or _utc_now(),
-                scope=str(row["scope"]),
-                expiry_alert_sent=bool(row["expiry_alert_sent"]),
-            )
+            return self._row_to_oauth_record(row)
 
-    async def mark_oauth_expiry_alert_sent(self) -> None:
+    async def delete_oauth_tokens(self, telegram_user_id: int) -> bool:
+        """Remove OAuth tokens and pending OAuth states for a user."""
         async with self._connect() as conn:
-            await conn.execute("UPDATE oauth_tokens SET expiry_alert_sent = 1 WHERE id = 1")
+            await conn.execute(
+                "DELETE FROM oauth_states WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            cur = await conn.execute(
+                "DELETE FROM oauth_tokens WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            await conn.commit()
+            return cur.rowcount > 0
+
+    async def list_connected_oauth_users(self) -> list[tuple[UserRecord, OAuthTokenRecord]]:
+        """List all users with connected Google Health OAuth tokens."""
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                """
+                SELECT
+                    u.telegram_user_id AS u_telegram_user_id,
+                    u.username AS u_username,
+                    u.display_name AS u_display_name,
+                    u.role AS u_role,
+                    u.language_code AS u_language_code,
+                    u.language_name AS u_language_name,
+                    u.iana_timezone AS u_iana_timezone,
+                    u.weekly_summary_enabled AS u_weekly_summary_enabled,
+                    u.weekly_summary_day_of_week AS u_weekly_summary_day_of_week,
+                    u.weekly_summary_hour AS u_weekly_summary_hour,
+                    u.weekly_summary_minute AS u_weekly_summary_minute,
+                    u.last_weekly_summary_key AS u_last_weekly_summary_key,
+                    u.privacy_accepted_at AS u_privacy_accepted_at,
+                    u.created_at AS u_created_at,
+                    u.updated_at AS u_updated_at,
+                    t.telegram_user_id,
+                    t.access_token,
+                    t.refresh_token,
+                    t.expires_at,
+                    t.refresh_issued_at,
+                    t.scope,
+                    t.expiry_alert_sent
+                FROM oauth_tokens t
+                INNER JOIN users u ON u.telegram_user_id = t.telegram_user_id
+                ORDER BY u.created_at ASC
+                """
+            )
+            rows = await cur.fetchall()
+            results: list[tuple[UserRecord, OAuthTokenRecord]] = []
+            for row in rows:
+                user = UserRecord(
+                    telegram_user_id=int(row["u_telegram_user_id"]),
+                    username=str(row["u_username"]) if row["u_username"] else None,
+                    display_name=str(row["u_display_name"]) if row["u_display_name"] else None,
+                    role=str(row["u_role"]),
+                    language_code=str(row["u_language_code"]) if row["u_language_code"] else None,
+                    language_name=str(row["u_language_name"]) if row["u_language_name"] else None,
+                    iana_timezone=str(row["u_iana_timezone"]) if row["u_iana_timezone"] else None,
+                    weekly_summary_enabled=bool(row["u_weekly_summary_enabled"]),
+                    weekly_summary_day_of_week=(
+                        int(row["u_weekly_summary_day_of_week"])
+                        if row["u_weekly_summary_day_of_week"] is not None
+                        else None
+                    ),
+                    weekly_summary_hour=(
+                        int(row["u_weekly_summary_hour"])
+                        if row["u_weekly_summary_hour"] is not None
+                        else None
+                    ),
+                    weekly_summary_minute=(
+                        int(row["u_weekly_summary_minute"])
+                        if row["u_weekly_summary_minute"] is not None
+                        else None
+                    ),
+                    last_weekly_summary_key=(
+                        str(row["u_last_weekly_summary_key"])
+                        if row["u_last_weekly_summary_key"]
+                        else None
+                    ),
+                    privacy_accepted_at=_parse_iso(
+                        str(row["u_privacy_accepted_at"]) if row["u_privacy_accepted_at"] else None
+                    ),
+                    created_at=_parse_iso(str(row["u_created_at"])) or _utc_now(),
+                    updated_at=_parse_iso(str(row["u_updated_at"])) or _utc_now(),
+                )
+                results.append((user, self._row_to_oauth_record(row)))
+            return results
+
+    async def mark_oauth_expiry_alert_sent(self, telegram_user_id: int) -> None:
+        """Mark the 6-day Testing-mode OAuth expiry alert as sent for a user."""
+        async with self._connect() as conn:
+            await conn.execute(
+                "UPDATE oauth_tokens SET expiry_alert_sent = 1 WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
             await conn.commit()
 
     # ------------------------------------------------------------------

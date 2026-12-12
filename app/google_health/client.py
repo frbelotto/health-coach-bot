@@ -28,6 +28,14 @@ class GoogleHealthAuthError(RuntimeError):
         self.error_key = error_key
 
 
+class GoogleHealthAccountNotLinkedError(GoogleHealthAuthError):
+    """Raised when the Google account has not completed Google Health onboarding."""
+
+    def __init__(self, message: str, *, redirect_uri: str | None = None) -> None:
+        super().__init__(message, error_key="account_not_linked")
+        self.redirect_uri = redirect_uri
+
+
 class GoogleHealthAPIError(RuntimeError):
     """HTTP error returned by Google Health API v4."""
 
@@ -48,8 +56,108 @@ def _extract_oauth_error_code(resp: httpx2.Response) -> str:
     return "unknown_error"
 
 
+def _is_account_not_linked_response(resp: httpx2.Response) -> tuple[bool, str | None]:
+    """Detect Google Health 400 FAILED_PRECONDITION / ACCOUNT_NOT_LINKED."""
+    try:
+        payload = resp.json()
+    except Exception:
+        return False, None
+    if not isinstance(payload, dict):
+        return False, None
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return False, None
+
+    details = error.get("details")
+    if isinstance(details, list):
+        for item in details:
+            if isinstance(item, dict) and item.get("reason") == "ACCOUNT_NOT_LINKED":
+                redirect_uri: str | None = None
+                metadata = item.get("metadata")
+                if isinstance(metadata, dict):
+                    raw_uri = metadata.get("redirect_uri")
+                    if isinstance(raw_uri, str) and raw_uri.startswith("https://"):
+                        redirect_uri = raw_uri
+                return True, redirect_uri
+
+    if "ACCOUNT_NOT_LINKED" in str(error.get("message", "")):
+        return True, None
+    return False, None
+
+
+class ScopedGoogleHealthClient:
+    """Tenant-scoped wrapper binding GoogleHealthClient calls to a specific user & locale."""
+
+    def __init__(
+        self,
+        parent: GoogleHealthClient,
+        *,
+        telegram_user_id: int,
+        language_code: str = "en",
+    ) -> None:
+        self._parent = parent
+        self.telegram_user_id = telegram_user_id
+        self.language_code = language_code
+
+    async def create_nutrition_log(self, payload: dict[str, Any]) -> str:
+        return await self._parent.create_nutrition_log(
+            payload,
+            telegram_user_id=self.telegram_user_id,
+            language_code=self.language_code,
+        )
+
+    async def create_hydration_log(self, payload: dict[str, Any]) -> str:
+        return await self._parent.create_hydration_log(
+            payload,
+            telegram_user_id=self.telegram_user_id,
+            language_code=self.language_code,
+        )
+
+    async def batch_delete(self, data_type: str, names: list[str]) -> dict[str, Any]:
+        return await self._parent.batch_delete(
+            data_type,
+            names,
+            telegram_user_id=self.telegram_user_id,
+            language_code=self.language_code,
+        )
+
+    async def reconcile(
+        self,
+        data_type: str,
+        *,
+        filter_expr: str | None = None,
+        page_size: int = 25,
+    ) -> list[dict[str, Any]]:
+        return await self._parent.reconcile(
+            data_type,
+            filter_expr=filter_expr,
+            page_size=page_size,
+            telegram_user_id=self.telegram_user_id,
+            language_code=self.language_code,
+        )
+
+    async def daily_rollup(
+        self,
+        data_type: str,
+        *,
+        start_local: datetime,
+        end_local: datetime,
+        window_size_days: int = 1,
+        page_size: int | None = None,
+    ) -> list[dict[str, Any]]:
+        return await self._parent.daily_rollup(
+            data_type,
+            start_local=start_local,
+            end_local=end_local,
+            window_size_days=window_size_days,
+            page_size=page_size,
+            telegram_user_id=self.telegram_user_id,
+            language_code=self.language_code,
+        )
+
+
 class GoogleHealthClient:
-    """Async HTTP client for Google Health API v4 with on-demand OAuth refresh."""
+    """Async HTTP client for Google Health API v4 with per-user on-demand OAuth refresh."""
 
     def __init__(
         self,
@@ -63,16 +171,59 @@ class GoogleHealthClient:
         self._http = http_client or httpx2.AsyncClient(timeout=25.0)
         self._owns_http = http_client is None
         self._i18n = i18n
-        self._refresh_lock = asyncio.Lock()
+        self._refresh_locks: dict[int, asyncio.Lock] = {}
+
+    def _get_refresh_lock(self, telegram_user_id: int) -> asyncio.Lock:
+        lock = self._refresh_locks.get(telegram_user_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._refresh_locks[telegram_user_id] = lock
+        return lock
+
+    def for_user(
+        self, telegram_user_id: int, language_code: str = "en"
+    ) -> ScopedGoogleHealthClient:
+        """Return a tenant-scoped client bound to the given user and language."""
+        return ScopedGoogleHealthClient(
+            self,
+            telegram_user_id=telegram_user_id,
+            language_code=language_code or "en",
+        )
 
     async def close(self) -> None:
         if self._owns_http:
             await self._http.aclose()
 
+    async def verify_account_linked(self, access_token: str) -> dict[str, Any]:
+        """Verify Google Health account linkage via GET /v4/users/me/identity."""
+        resp = await self._http.get(
+            f"{GOOGLE_HEALTH_BASE_URL}/users/me/identity",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Accept": "application/json",
+            },
+        )
+        if resp.status_code == 400:
+            not_linked, redirect_uri = _is_account_not_linked_response(resp)
+            if not_linked:
+                raise GoogleHealthAccountNotLinkedError(
+                    "Google account is not linked to Google Health yet.",
+                    redirect_uri=redirect_uri,
+                )
+        if resp.status_code in (401, 403):
+            raise GoogleHealthAuthError(
+                "OAuth token rejected while verifying Google Health identity.",
+                error_key="session_expired",
+            )
+        if resp.status_code >= 400:
+            raise GoogleHealthAPIError(resp.status_code, resp.text)
+        return dict(resp.json()) if resp.content else {}
+
     async def _refresh_access_token(self, current: OAuthTokenRecord) -> str:
-        async with self._refresh_lock:
+        user_id = current.telegram_user_id
+        async with self._get_refresh_lock(user_id):
             # Re-read from DB in case another coroutine already refreshed it
-            latest = await self.db.get_oauth_tokens()
+            latest = await self.db.get_oauth_tokens(user_id)
             if latest and latest.expires_at > datetime.now(UTC) + timedelta(seconds=30):
                 return latest.access_token
 
@@ -88,7 +239,8 @@ class GoogleHealthClient:
             if resp.status_code >= 400:
                 error_code = _extract_oauth_error_code(resp)
                 logger.warning(
-                    "Failed to refresh OAuth access token (status=%s, error=%s)",
+                    "Failed to refresh OAuth access token for user=%s (status=%s, error=%s)",
+                    user_id,
                     resp.status_code,
                     error_code,
                 )
@@ -110,6 +262,7 @@ class GoogleHealthClient:
             scope = str(data.get("scope") or current.scope)
 
             await self.db.save_oauth_tokens(
+                user_id,
                 access_token=new_access,
                 refresh_token=new_refresh,
                 expires_in_seconds=expires_in,
@@ -118,8 +271,13 @@ class GoogleHealthClient:
             )
             return str(new_access)
 
-    async def _get_valid_access_token(self, force_refresh: bool = False) -> str:
-        tokens = await self.db.get_oauth_tokens()
+    async def _get_valid_access_token(
+        self,
+        telegram_user_id: int,
+        *,
+        force_refresh: bool = False,
+    ) -> str:
+        tokens = await self.db.get_oauth_tokens(telegram_user_id)
         if not tokens:
             raise GoogleHealthAuthError(
                 "Google Health account is not connected yet. Use /auth in Telegram to authorize.",
@@ -134,19 +292,21 @@ class GoogleHealthClient:
         method: str,
         path: str,
         *,
+        telegram_user_id: int,
+        language_code: str | None = None,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         url = f"{GOOGLE_HEALTH_BASE_URL}{path}"
-        token = await self._get_valid_access_token(force_refresh=False)
+        token = await self._get_valid_access_token(telegram_user_id, force_refresh=False)
 
         for attempt in range(3):
             headers = {
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/json",
             }
-            if self._i18n and self._i18n.is_configured:
-                headers["Accept-Language"] = self._i18n.language_code
+            if language_code:
+                headers["Accept-Language"] = language_code
             resp = await self._http.request(
                 method,
                 url,
@@ -156,7 +316,7 @@ class GoogleHealthClient:
             )
 
             if resp.status_code == 401 and attempt == 0:
-                token = await self._get_valid_access_token(force_refresh=True)
+                token = await self._get_valid_access_token(telegram_user_id, force_refresh=True)
                 continue
 
             if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
@@ -175,10 +335,18 @@ class GoogleHealthClient:
     # ------------------------------------------------------------------
     # Write and Delete
     # ------------------------------------------------------------------
-    async def create_nutrition_log(self, payload: dict[str, Any]) -> str:
+    async def create_nutrition_log(
+        self,
+        payload: dict[str, Any],
+        *,
+        telegram_user_id: int,
+        language_code: str | None = None,
+    ) -> str:
         data = await self._request(
             "POST",
             "/users/me/dataTypes/nutrition-log/dataPoints",
+            telegram_user_id=telegram_user_id,
+            language_code=language_code,
             json_body=payload,
         )
         name = data.get("response", {}).get("name") or data.get("name")
@@ -186,10 +354,18 @@ class GoogleHealthClient:
             raise GoogleHealthAPIError(500, f"Unexpected response creating nutrition-log: {data}")
         return str(name)
 
-    async def create_hydration_log(self, payload: dict[str, Any]) -> str:
+    async def create_hydration_log(
+        self,
+        payload: dict[str, Any],
+        *,
+        telegram_user_id: int,
+        language_code: str | None = None,
+    ) -> str:
         data = await self._request(
             "POST",
             "/users/me/dataTypes/hydration-log/dataPoints",
+            telegram_user_id=telegram_user_id,
+            language_code=language_code,
             json_body=payload,
         )
         name = data.get("response", {}).get("name") or data.get("name")
@@ -197,12 +373,21 @@ class GoogleHealthClient:
             raise GoogleHealthAPIError(500, f"Unexpected response creating hydration-log: {data}")
         return str(name)
 
-    async def batch_delete(self, data_type: str, names: list[str]) -> dict[str, Any]:
+    async def batch_delete(
+        self,
+        data_type: str,
+        names: list[str],
+        *,
+        telegram_user_id: int,
+        language_code: str | None = None,
+    ) -> dict[str, Any]:
         if not names:
             return {}
         return await self._request(
             "POST",
             f"/users/me/dataTypes/{data_type}/dataPoints:batchDelete",
+            telegram_user_id=telegram_user_id,
+            language_code=language_code,
             json_body={"names": names},
         )
 
@@ -213,6 +398,8 @@ class GoogleHealthClient:
         self,
         data_type: str,
         *,
+        telegram_user_id: int,
+        language_code: str | None = None,
         filter_expr: str | None = None,
         page_size: int = 25,
     ) -> list[dict[str, Any]]:
@@ -234,6 +421,8 @@ class GoogleHealthClient:
             data = await self._request(
                 "GET",
                 f"/users/me/dataTypes/{data_type}/dataPoints:reconcile",
+                telegram_user_id=telegram_user_id,
+                language_code=language_code,
                 params=params,
             )
             results.extend(data.get("dataPoints", []))
@@ -247,10 +436,12 @@ class GoogleHealthClient:
         self,
         data_type: str,
         *,
+        telegram_user_id: int,
         start_local: datetime,
         end_local: datetime,
         window_size_days: int = 1,
         page_size: int | None = None,
+        language_code: str | None = None,
     ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         next_page_token: str | None = None
@@ -271,6 +462,8 @@ class GoogleHealthClient:
             data = await self._request(
                 "POST",
                 f"/users/me/dataTypes/{data_type}/dataPoints:dailyRollUp",
+                telegram_user_id=telegram_user_id,
+                language_code=language_code,
                 json_body=body,
             )
             results.extend(data.get("rollupDataPoints", []))

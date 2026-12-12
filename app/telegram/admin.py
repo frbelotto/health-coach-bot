@@ -10,6 +10,7 @@ from telegram.ext import ContextTypes
 
 from app.config import Settings
 from app.db import Database, UserRecord
+from app.oauth_server import revoke_google_token
 from app.telegram.media import cleanup_media_files as _cleanup_media_files
 
 if TYPE_CHECKING:
@@ -321,6 +322,10 @@ async def cmd_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
     cancelled_tasks = retry_queue.cancel_all_for_user(target_id) if retry_queue else 0
+
+    target_tokens = await db.get_oauth_tokens(target_id)
+    if target_tokens is not None:
+        await revoke_google_token(target_tokens.refresh_token or target_tokens.access_token)
 
     deleted, media_paths = await db.delete_user_completely(target_id)
     if media_paths:

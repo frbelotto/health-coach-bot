@@ -19,5 +19,8 @@
   "day_3": "Thu",
   "day_4": "Fri",
   "day_5": "Sat",
-  "day_6": "Sun"
+  "day_6": "Sun",
+  "privacy_accept": "✅ I Understand & Continue",
+  "delete_data_confirm": "🗑️ Yes, Delete All My Data",
+  "delete_data_cancel": "↩️ Cancel"
 }

@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
@@ -39,14 +39,19 @@ from app.barcode import (
 )
 from app.config import Settings
 from app.db import Database, UserRecord
-from app.google_health.client import GoogleHealthAPIError, GoogleHealthAuthError, GoogleHealthClient
+from app.google_health.client import (
+    GoogleHealthAPIError,
+    GoogleHealthAuthError,
+    GoogleHealthClient,
+    ScopedGoogleHealthClient,
+)
 from app.google_health.queries import (
     get_daily_summary,
     get_health_range_summary,
     get_today_meal_context,
 )
 from app.i18n.service import I18nService, UserI18nView
-from app.oauth_server import build_authorization_url, exchange_code_for_tokens
+from app.oauth_server import build_authorization_url, revoke_google_token
 from app.telegram.admin import extract_invite_token, get_authorized_user, handle_invite_redemption
 from app.telegram.callbacks import (
     WEEKLY_TIME_STATES_KEY,
@@ -105,17 +110,29 @@ async def _get_user_llm_config_or_prompt(
     return llm_config
 
 
+def _scope_gh_client(
+    gh_client: GoogleHealthClient,
+    user_id: int,
+    language_code: str,
+) -> GoogleHealthClient | ScopedGoogleHealthClient:
+    """Bind GoogleHealthClient to a tenant and language when supported."""
+    if hasattr(gh_client, "for_user"):
+        return gh_client.for_user(user_id, language_code)
+    return gh_client
+
+
 def _get_deps(
     context: ContextTypes.DEFAULT_TYPE,
     user_id: int,
     llm_config: UserLLMConfig,
     user_i18n: UserI18nView,
 ) -> CoachDeps:
+    raw_gh = context.bot_data["gh_client"]
     return CoachDeps(
         settings=context.bot_data["settings"],
         llm_config=llm_config,
         db=context.bot_data["db"],
-        gh_client=context.bot_data["gh_client"],
+        gh_client=_scope_gh_client(raw_gh, user_id, user_i18n.language_code),
         telegram_user_id=user_id,
         language=user_i18n.language_code,
         tz=user_i18n.tz,
@@ -213,9 +230,13 @@ async def _execute_ai_flow(
         await update.message.reply_text(user_i18n.msg(error_msg_key))
 
 
-async def build_start_welcome_html(db: Database, i18n: I18nService | UserI18nView) -> str:
+async def build_start_welcome_html(
+    db: Database,
+    i18n: I18nService | UserI18nView,
+    telegram_user_id: int,
+) -> str:
     """Build the localized /start welcome HTML message with Google Health connection status."""
-    tokens = await db.get_oauth_tokens()
+    tokens = await db.get_oauth_tokens(telegram_user_id)
     status = i18n.msg("start.status_connected") if tokens else i18n.msg("start.status_disconnected")
     return i18n.msg(
         "start.welcome",
@@ -239,54 +260,82 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     auth = await _get_authorized_and_i18n(update, context)
     if auth is None:
         return
-    _, i18n = auth
+    user, i18n = auth
     db: Database = context.bot_data["db"]
-    await update.message.reply_html(await build_start_welcome_html(db, i18n))
+    await update.message.reply_html(await build_start_welcome_html(db, i18n, user.telegram_user_id))
 
 
 async def cmd_auth(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /auth by sending Tailscale and direct Google OAuth links."""
+    """Handle /auth by gating on privacy consent and sending a 1-tap Google OAuth link."""
     settings: Settings = context.bot_data["settings"]
     auth = await _get_authorized_and_i18n(update, context)
     if auth is None or not update.message:
         return
-    _, i18n = auth
+    user, i18n = auth
+    if user.privacy_accepted_at is None:
+        keyboard = InlineKeyboardMarkup(
+            [[InlineKeyboardButton(i18n.button("privacy_accept"), callback_data="privacy:accept")]]
+        )
+        await update.message.reply_html(
+            i18n.msg("auth.privacy_notice"),
+            reply_markup=keyboard,
+            disable_web_page_preview=True,
+        )
+        return
+
     db: Database = context.bot_data["db"]
-    base = settings.public_base_url.rstrip("/")
-    local_start = f"{base}/oauth/start"
-    google_url = await build_authorization_url(settings, db)
+    google_url = await build_authorization_url(settings, db, user.telegram_user_id)
 
     await update.message.reply_html(
         i18n.msg(
             "auth.instructions",
-            tailscale_url=html.escape(local_start),
             google_url=html.escape(google_url),
         ),
         disable_web_page_preview=True,
     )
 
 
-async def cmd_authcode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /authcode by exchanging a manually pasted OAuth authorization code for tokens."""
-    settings: Settings = context.bot_data["settings"]
+async def cmd_disconnect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /disconnect by revoking and deleting the user's Google Health OAuth tokens."""
     auth = await _get_authorized_and_i18n(update, context)
     if auth is None or not update.message:
         return
-    _, i18n = auth
-    if not context.args:
-        await update.message.reply_text(i18n.msg("auth.code_usage"))
-        return
-
-    code = " ".join(context.args).strip()
+    user, i18n = auth
     db: Database = context.bot_data["db"]
-    try:
-        await exchange_code_for_tokens(code=code, settings=settings, db=db)
-    except Exception:
-        logger.exception("Failed to exchange OAuth code via /authcode")
-        await update.message.reply_text(i18n.msg("auth.code_failed"))
+    tokens = await db.get_oauth_tokens(user.telegram_user_id)
+    if tokens is None:
+        await update.message.reply_text(i18n.msg("disconnect.not_connected"))
         return
 
-    await update.message.reply_text(i18n.msg("auth.code_success"))
+    await revoke_google_token(tokens.refresh_token or tokens.access_token)
+    await db.delete_oauth_tokens(user.telegram_user_id)
+    await update.message.reply_html(i18n.msg("disconnect.success"))
+
+
+async def cmd_delete_data(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /delete_data by prompting for explicit confirmation before purging user data."""
+    auth = await _get_authorized_and_i18n(update, context)
+    if auth is None or not update.message:
+        return
+    user, i18n = auth
+    prompt_key = (
+        "delete_data.confirm_admin" if user.role == "admin" else "delete_data.confirm_member"
+    )
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    i18n.button("delete_data_confirm"),
+                    callback_data="deldata:confirm",
+                ),
+                InlineKeyboardButton(
+                    i18n.button("delete_data_cancel"),
+                    callback_data="deldata:cancel",
+                ),
+            ]
+        ]
+    )
+    await update.message.reply_html(i18n.msg(prompt_key), reply_markup=keyboard)
 
 
 async def _build_meal_context(
@@ -296,7 +345,10 @@ async def _build_meal_context(
 ) -> str | None:
     """Fetch local profile and today's Google Health totals non-blockingly for meal tips."""
     db: Database = context.bot_data["db"]
-    gh_client: GoogleHealthClient | None = context.bot_data.get("gh_client")
+    raw_gh: GoogleHealthClient | None = context.bot_data.get("gh_client")
+    gh_client = (
+        _scope_gh_client(raw_gh, user_id, i18n.language_code) if raw_gh is not None else None
+    )
     profile = await db.get_user_profile(user_id)
     today_summary = (
         await get_today_meal_context(
@@ -313,8 +365,10 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     auth = await _get_authorized_and_i18n(update, context)
     if auth is None or not update.message:
         return
-    _, i18n = auth
-    gh_client: GoogleHealthClient = context.bot_data["gh_client"]
+    user, i18n = auth
+    gh_client = _scope_gh_client(
+        context.bot_data["gh_client"], user.telegram_user_id, i18n.language_code
+    )
     await send_typing_safe(update.message.chat)
     today = datetime.now(i18n.tz).date()
     try:
@@ -336,7 +390,9 @@ async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if auth is None or not update.message or not update.effective_user:
         return
     user, i18n = auth
-    gh_client: GoogleHealthClient = context.bot_data["gh_client"]
+    gh_client = _scope_gh_client(
+        context.bot_data["gh_client"], user.telegram_user_id, i18n.language_code
+    )
     llm_config = await _get_user_llm_config_or_prompt(update, context, user.telegram_user_id, i18n)
     if llm_config is None:
         return

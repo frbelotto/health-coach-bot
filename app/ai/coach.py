@@ -20,7 +20,11 @@ from app.ai.prompts import build_coach_system_prompt
 from app.ai.providers import UserLLMConfig
 from app.config import Settings
 from app.db import Database, UserProfileRecord
-from app.google_health.client import GoogleHealthAuthError, GoogleHealthClient
+from app.google_health.client import (
+    GoogleHealthAuthError,
+    GoogleHealthClient,
+    ScopedGoogleHealthClient,
+)
 from app.google_health.models import WeeklyHealthSummary
 from app.google_health.queries import get_daily_summary, get_health_range_summary
 
@@ -36,7 +40,7 @@ class CoachDeps:
     settings: Settings
     llm_config: UserLLMConfig
     db: Database
-    gh_client: GoogleHealthClient
+    gh_client: GoogleHealthClient | ScopedGoogleHealthClient
     telegram_user_id: int
     language: str = "en-US"
     tz: ZoneInfo = field(default_factory=lambda: ZoneInfo("UTC"))

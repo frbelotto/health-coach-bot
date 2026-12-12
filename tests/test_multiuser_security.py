@@ -82,10 +82,12 @@ async def test_startup_fails_fast_without_encryption_key(
 async def test_oauth_tokens_never_stored_in_plaintext(tmp_path: Path) -> None:
     db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(777)
 
     secret_acc = "ya29.super-secret-access-token"
     secret_ref = "1//0g-super-secret-refresh-token"
     await db.save_oauth_tokens(
+        777,
         access_token=secret_acc,
         refresh_token=secret_ref,
         expires_in_seconds=3600,
@@ -94,7 +96,7 @@ async def test_oauth_tokens_never_stored_in_plaintext(tmp_path: Path) -> None:
 
     async with db._connect() as conn:  # noqa: SLF001
         cur = await conn.execute(
-            "SELECT access_token, refresh_token FROM oauth_tokens WHERE id = 1"
+            "SELECT access_token, refresh_token FROM oauth_tokens WHERE telegram_user_id = 777"
         )
         row = await cur.fetchone()
         assert row is not None
@@ -843,3 +845,136 @@ async def test_profile_rendering_escapes_malicious_html(tmp_path: Path) -> None:
     assert "<img" not in rendered
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered
     assert "&lt;img src=x onerror=&quot;alert(2)&quot;&gt;" in rendered
+
+
+# ---------------------------------------------------------------------------
+# Slice 4 Security Tests: OAuth CSRF/Hijack, XSS redirect_uri, Revocation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_oauth_state_cross_user_hijack_and_revoked_user_rejected(tmp_path: Path) -> None:
+    """Verify OAuth state cannot be replayed or completed for a revoked/deleted user."""
+    from fastapi.testclient import TestClient
+
+    from app.oauth_server import create_oauth_app
+
+    settings = Settings(
+        _env_file=None,
+        telegram_bot_token="123456:test",
+        admin_telegram_user_id=100,
+        google_client_id="cid",
+        google_client_secret="csec",
+        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
+        token_encryption_key=TEST_FERNET_KEY,
+        database_path=tmp_path / "test.db",
+        i18n_locales_dir=tmp_path / "locales",
+    )
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    raw_tok, _ = await db.create_invite_token(created_by=100, label="member")
+    await db.redeem_invite_token(
+        raw_tok, telegram_user_id=202, username="member", display_name="Member"
+    )
+    await db.save_oauth_state("state-202", 202, ttl_minutes=15)
+
+    # Revoke member 202 before callback arrives
+    await db.delete_user_completely(202)
+
+    app = create_oauth_app(settings, db, i18n=I18nService(settings.i18n_locales_dir))
+    with TestClient(app) as client:
+        resp = client.get("/oauth/callback", params={"code": "code-202", "state": "state-202"})
+        assert resp.status_code == 400
+        # Replay attempt also fails
+        replay = client.get("/oauth/callback", params={"code": "code-202", "state": "state-202"})
+        assert replay.status_code == 400
+
+    assert await db.get_oauth_tokens(100) is None
+    assert await db.get_oauth_tokens(202) is None
+
+
+@pytest.mark.asyncio
+async def test_account_not_linked_unsafe_redirect_uri_xss_blocked(tmp_path: Path) -> None:
+    """Verify non-https redirect_uri values from Google error payloads are never rendered as href."""
+    import httpx2
+
+    from app.google_health.client import GoogleHealthAccountNotLinkedError, GoogleHealthClient
+
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    settings = Settings(_env_file=None, database_path=tmp_path / "test.db")
+
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            400,
+            json={
+                "error": {
+                    "code": 400,
+                    "details": [
+                        {
+                            "reason": "ACCOUNT_NOT_LINKED",
+                            "metadata": {"redirect_uri": "javascript:alert(1)"},
+                        }
+                    ],
+                }
+            },
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        gh = GoogleHealthClient(settings, db, http_client=http_client)
+        with pytest.raises(GoogleHealthAccountNotLinkedError) as exc_info:
+            await gh.verify_account_linked("acc-tok")
+
+    assert exc_info.value.redirect_uri is None
+
+
+@pytest.mark.asyncio
+async def test_revoke_triggers_google_token_revocation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify admin /revoke revokes the target member's Google OAuth token before DB purge."""
+    from app.telegram.admin import cmd_revoke
+
+    settings = Settings(
+        _env_file=None,
+        admin_telegram_user_id=100,
+        token_encryption_key=TEST_FERNET_KEY,
+        database_path=tmp_path / "test.db",
+        media_cache_dir=tmp_path / "media_cache",
+    )
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    raw_tok, _ = await db.create_invite_token(created_by=100, label="member")
+    await db.redeem_invite_token(
+        raw_tok, telegram_user_id=202, username="member", display_name="Member"
+    )
+    await db.save_oauth_tokens(
+        202,
+        access_token="acc-202",
+        refresh_token="ref-202",
+        expires_in_seconds=3600,
+        scope="scope1",
+    )
+
+    revoke_mock = AsyncMock(return_value=True)
+    monkeypatch.setattr("app.telegram.admin.revoke_google_token", revoke_mock)
+
+    reply_html = AsyncMock()
+    ctx = SimpleNamespace(
+        args=["202"],
+        bot=SimpleNamespace(delete_my_commands=AsyncMock()),
+        bot_data={"settings": settings, "db": db},
+    )
+    await cmd_revoke(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            message=SimpleNamespace(reply_html=reply_html, reply_text=AsyncMock()),
+        ),
+        ctx,
+    )
+    revoke_mock.assert_awaited_once_with("ref-202")
+    assert await db.get_user(202) is None
+    assert await db.get_oauth_tokens(202) is None
