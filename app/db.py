@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
 import os
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -41,6 +44,41 @@ def _restrict_path_permissions(path: Path, mode: int) -> None:
         os.chmod(path, mode)
     except OSError as exc:
         logger.warning("Could not set permissions %o on %s: %s", mode, path, exc)
+
+
+def hash_invite_token(raw_token: str) -> str:
+    """Return the SHA-256 hex digest of an invite token for safe storage."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+@dataclass(slots=True)
+class UserRecord:
+    telegram_user_id: int
+    role: str
+    username: str | None
+    display_name: str | None
+    language_code: str | None
+    language_name: str | None
+    iana_timezone: str | None
+    weekly_summary_enabled: bool
+    weekly_summary_day_of_week: int | None
+    weekly_summary_hour: int | None
+    weekly_summary_minute: int | None
+    last_weekly_summary_key: str | None
+    privacy_accepted_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(slots=True)
+class InviteTokenRecord:
+    token_hash: str
+    created_by: int
+    label: str
+    expires_at: datetime
+    used_by: int | None
+    used_at: datetime | None
+    created_at: datetime
 
 
 @dataclass(slots=True)
@@ -94,14 +132,21 @@ class UserProfileRecord:
 class Database:
     """Asynchronous SQLite persistence layer."""
 
-    def __init__(self, db_path: Path, encryption_key: str = "") -> None:
+    def __init__(self, db_path: Path, encryption_key: str) -> None:
         self.db_path = db_path
-        self._fernet: Fernet | None = (
-            Fernet(encryption_key.encode("utf-8")) if encryption_key.strip() else None
-        )
+        cleaned_key = encryption_key.strip()
+        if not cleaned_key:
+            raise ValueError("TOKEN_ENCRYPTION_KEY is required and must be a valid Fernet key.")
+        try:
+            self._fernet: Fernet = Fernet(cleaned_key.encode("utf-8"))
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                "TOKEN_ENCRYPTION_KEY is invalid; generate one with Fernet.generate_key()."
+            ) from exc
+        self._invite_lock = asyncio.Lock()
 
     def _encrypt(self, value: str) -> str:
-        if not self._fernet or not value:
+        if not value:
             return value
         token = self._fernet.encrypt(value.encode("utf-8")).decode("utf-8")
         return f"fernet:{token}"
@@ -110,10 +155,6 @@ class Database:
         if not value:
             return value
         if value.startswith("fernet:"):
-            if not self._fernet:
-                raise RuntimeError(
-                    "Encrypted token found in SQLite, but TOKEN_ENCRYPTION_KEY is not configured."
-                )
             raw = value.removeprefix("fernet:").encode("utf-8")
             try:
                 return self._fernet.decrypt(raw).decode("utf-8")
@@ -141,6 +182,35 @@ class Database:
         async with self._connect() as conn:
             await conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS users (
+                    telegram_user_id INTEGER PRIMARY KEY,
+                    role TEXT NOT NULL CHECK (role IN ('admin', 'member')),
+                    username TEXT,
+                    display_name TEXT,
+                    language_code TEXT,
+                    language_name TEXT,
+                    iana_timezone TEXT,
+                    weekly_summary_enabled INTEGER NOT NULL DEFAULT 1,
+                    weekly_summary_day_of_week INTEGER CHECK (weekly_summary_day_of_week BETWEEN 0 AND 6),
+                    weekly_summary_hour INTEGER CHECK (weekly_summary_hour BETWEEN 0 AND 23),
+                    weekly_summary_minute INTEGER CHECK (weekly_summary_minute BETWEEN 0 AND 59),
+                    last_weekly_summary_key TEXT,
+                    privacy_accepted_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS invite_tokens (
+                    token_hash TEXT PRIMARY KEY,
+                    created_by INTEGER NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    expires_at TEXT NOT NULL,
+                    used_by INTEGER,
+                    used_at TEXT,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (created_by) REFERENCES users(telegram_user_id) ON DELETE CASCADE
+                );
+
                 CREATE TABLE IF NOT EXISTS oauth_tokens (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     access_token TEXT NOT NULL,
@@ -169,7 +239,8 @@ class Database:
                     media_paths_json TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    expires_at TEXT NOT NULL
+                    expires_at TEXT NOT NULL,
+                    FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_meal_drafts_user_status
@@ -184,7 +255,8 @@ class Database:
                     summary_text TEXT NOT NULL,
                     undone INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
-                    FOREIGN KEY (draft_id) REFERENCES meal_drafts(id) ON DELETE SET NULL
+                    FOREIGN KEY (draft_id) REFERENCES meal_drafts(id) ON DELETE SET NULL,
+                    FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
                 );
 
                 CREATE TABLE IF NOT EXISTS user_profile (
@@ -193,18 +265,341 @@ class Database:
                     dietary_preferences TEXT NOT NULL DEFAULT '',
                     restrictions TEXT NOT NULL DEFAULT '',
                     notes TEXT NOT NULL DEFAULT '',
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
                 );
 
                 CREATE TABLE IF NOT EXISTS coach_messages (
                     telegram_user_id INTEGER PRIMARY KEY,
                     messages_json TEXT NOT NULL DEFAULT '[]',
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
                 );
                 """
             )
             await conn.commit()
         self._restrict_db_files()
+
+    # ------------------------------------------------------------------
+    # Users & Invites (Multi-tenant access control)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_user(row: aiosqlite.Row) -> UserRecord:
+        return UserRecord(
+            telegram_user_id=int(row["telegram_user_id"]),
+            role=str(row["role"]),
+            username=str(row["username"]) if row["username"] is not None else None,
+            display_name=str(row["display_name"]) if row["display_name"] is not None else None,
+            language_code=str(row["language_code"]) if row["language_code"] is not None else None,
+            language_name=str(row["language_name"]) if row["language_name"] is not None else None,
+            iana_timezone=str(row["iana_timezone"]) if row["iana_timezone"] is not None else None,
+            weekly_summary_enabled=bool(row["weekly_summary_enabled"]),
+            weekly_summary_day_of_week=(
+                int(row["weekly_summary_day_of_week"])
+                if row["weekly_summary_day_of_week"] is not None
+                else None
+            ),
+            weekly_summary_hour=(
+                int(row["weekly_summary_hour"]) if row["weekly_summary_hour"] is not None else None
+            ),
+            weekly_summary_minute=(
+                int(row["weekly_summary_minute"])
+                if row["weekly_summary_minute"] is not None
+                else None
+            ),
+            last_weekly_summary_key=(
+                str(row["last_weekly_summary_key"])
+                if row["last_weekly_summary_key"] is not None
+                else None
+            ),
+            privacy_accepted_at=_parse_iso(
+                str(row["privacy_accepted_at"]) if row["privacy_accepted_at"] else None
+            ),
+            created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
+            updated_at=_parse_iso(str(row["updated_at"])) or _utc_now(),
+        )
+
+    @staticmethod
+    def _row_to_invite(row: aiosqlite.Row) -> InviteTokenRecord:
+        return InviteTokenRecord(
+            token_hash=str(row["token_hash"]),
+            created_by=int(row["created_by"]),
+            label=str(row["label"] or ""),
+            expires_at=_parse_iso(str(row["expires_at"])) or _utc_now(),
+            used_by=int(row["used_by"]) if row["used_by"] is not None else None,
+            used_at=_parse_iso(str(row["used_at"]) if row["used_at"] else None),
+            created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
+        )
+
+    async def ensure_admin_user(
+        self,
+        telegram_user_id: int,
+        *,
+        username: str | None = None,
+        display_name: str | None = None,
+    ) -> UserRecord:
+        """Idempotently bootstrap or promote the configured administrator account."""
+        now = _iso(_utc_now())
+        async with self._connect() as conn:
+            await conn.execute(
+                """
+                INSERT INTO users (
+                    telegram_user_id, role, username, display_name, created_at, updated_at
+                ) VALUES (?, 'admin', ?, ?, ?, ?)
+                ON CONFLICT(telegram_user_id) DO UPDATE SET
+                    role = 'admin',
+                    username = COALESCE(excluded.username, users.username),
+                    display_name = COALESCE(excluded.display_name, users.display_name),
+                    updated_at = excluded.updated_at
+                """,
+                (telegram_user_id, username, display_name, now, now),
+            )
+            await conn.commit()
+        user = await self.get_user(telegram_user_id)
+        assert user is not None
+        return user
+
+    async def get_user(self, telegram_user_id: int) -> UserRecord | None:
+        """Fetch an active user by Telegram ID, or None if unauthorized."""
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM users WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            row = await cur.fetchone()
+            return self._row_to_user(row) if row else None
+
+    async def is_active_user(self, telegram_user_id: int) -> bool:
+        """Return True when telegram_user_id belongs to an authorized user."""
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT 1 FROM users WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            return await cur.fetchone() is not None
+
+    async def list_users(self) -> list[UserRecord]:
+        """List all authorized users ordered with admin first, then by creation time."""
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                """
+                SELECT * FROM users
+                ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, created_at ASC
+                """
+            )
+            rows = await cur.fetchall()
+            return [self._row_to_user(row) for row in rows]
+
+    async def count_users(self) -> int:
+        """Return the total number of active users."""
+        async with self._connect() as conn:
+            cur = await conn.execute("SELECT COUNT(*) AS cnt FROM users")
+            row = await cur.fetchone()
+            return int(row["cnt"]) if row else 0
+
+    async def count_pending_invites(self) -> int:
+        """Return the count of unused, unexpired invite tokens."""
+        now = _iso(_utc_now())
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT COUNT(*) AS cnt FROM invite_tokens WHERE used_by IS NULL AND expires_at > ?",
+                (now,),
+            )
+            row = await cur.fetchone()
+            return int(row["cnt"]) if row else 0
+
+    async def touch_user_identity(
+        self,
+        telegram_user_id: int,
+        *,
+        username: str | None = None,
+        display_name: str | None = None,
+    ) -> None:
+        """Refresh stored Telegram username/display_name if changed."""
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT username, display_name FROM users WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            row = await cur.fetchone()
+            if not row:
+                return
+            if row["username"] == username and row["display_name"] == display_name:
+                return
+            await conn.execute(
+                """
+                UPDATE users
+                SET username = ?, display_name = ?, updated_at = ?
+                WHERE telegram_user_id = ?
+                """,
+                (username, display_name, _iso(_utc_now()), telegram_user_id),
+            )
+            await conn.commit()
+
+    async def create_invite_token(
+        self,
+        *,
+        created_by: int,
+        label: str = "",
+        ttl_days: int = 7,
+    ) -> tuple[str, InviteTokenRecord]:
+        """Generate a single-use invite token, persisting only its SHA-256 hash."""
+        raw_token = secrets.token_urlsafe(24)
+        token_hash = hash_invite_token(raw_token)
+        now = _utc_now()
+        expires_at = now + timedelta(days=max(ttl_days, 1))
+        clean_label = label.strip()[:64]
+
+        async with self._connect() as conn:
+            await conn.execute(
+                """
+                INSERT INTO invite_tokens (
+                    token_hash, created_by, label, expires_at, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (token_hash, created_by, clean_label, _iso(expires_at), _iso(now)),
+            )
+            cur = await conn.execute(
+                "SELECT * FROM invite_tokens WHERE token_hash = ?",
+                (token_hash,),
+            )
+            row = await cur.fetchone()
+            await conn.commit()
+        assert row is not None
+        return raw_token, self._row_to_invite(row)
+
+    async def redeem_invite_token(
+        self,
+        raw_token: str,
+        *,
+        telegram_user_id: int,
+        username: str | None = None,
+        display_name: str | None = None,
+        max_users: int = 100,
+    ) -> tuple[str, InviteTokenRecord | None]:
+        """Atomically redeem an invite token and register the new member, enforcing max_users."""
+        if not raw_token.strip():
+            return "invalid", None
+
+        token_hash = hash_invite_token(raw_token.strip())
+        now_dt = _utc_now()
+        now = _iso(now_dt)
+
+        async with self._invite_lock, self._connect() as conn:
+            # Existing active members do not consume an invite token
+            existing_cur = await conn.execute(
+                "SELECT 1 FROM users WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            if await existing_cur.fetchone() is not None:
+                return "already_member", None
+
+            inv_cur = await conn.execute(
+                "SELECT * FROM invite_tokens WHERE token_hash = ?",
+                (token_hash,),
+            )
+            inv_row = await inv_cur.fetchone()
+            if not inv_row:
+                return "invalid", None
+
+            invite = self._row_to_invite(inv_row)
+            if invite.used_by is not None:
+                return "used", invite
+            if invite.expires_at <= now_dt:
+                return "expired", invite
+
+            cnt_cur = await conn.execute("SELECT COUNT(*) AS cnt FROM users")
+            cnt_row = await cnt_cur.fetchone()
+            active_count = int(cnt_row["cnt"]) if cnt_row else 0
+            if active_count >= max_users:
+                return "limit_reached", invite
+
+            upd_cur = await conn.execute(
+                """
+                UPDATE invite_tokens
+                SET used_by = ?, used_at = ?
+                WHERE token_hash = ? AND used_by IS NULL AND expires_at > ?
+                """,
+                (telegram_user_id, now, token_hash, now),
+            )
+            if upd_cur.rowcount != 1:
+                return "used", invite
+
+            await conn.execute(
+                """
+                INSERT INTO users (
+                    telegram_user_id, role, username, display_name, created_at, updated_at
+                ) VALUES (?, 'member', ?, ?, ?, ?)
+                """,
+                (telegram_user_id, username, display_name, now, now),
+            )
+            final_cur = await conn.execute(
+                "SELECT * FROM invite_tokens WHERE token_hash = ?",
+                (token_hash,),
+            )
+            final_row = await final_cur.fetchone()
+            await conn.commit()
+
+        assert final_row is not None
+        return "ok", self._row_to_invite(final_row)
+
+    async def delete_user_completely(self, telegram_user_id: int) -> tuple[bool, list[str]]:
+        """Delete a user and cascade-purge all user-owned SQLite rows, returning media paths."""
+        async with self._connect() as conn:
+            cur_media = await conn.execute(
+                "SELECT media_paths_json FROM meal_drafts WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            media_rows = await cur_media.fetchall()
+            paths: list[str] = []
+            for row in media_rows:
+                paths.extend(json.loads(str(row["media_paths_json"] or "[]")))
+
+            del_cur = await conn.execute(
+                "DELETE FROM users WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            await conn.commit()
+            return del_cur.rowcount > 0, paths
+
+    async def reset_user_personal_data(self, telegram_user_id: int) -> list[str]:
+        """Purge personal data for an account (used by Admin /delete_data) while preserving role."""
+        now = _iso(_utc_now())
+        async with self._connect() as conn:
+            cur_media = await conn.execute(
+                "SELECT media_paths_json FROM meal_drafts WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            media_rows = await cur_media.fetchall()
+            paths: list[str] = []
+            for row in media_rows:
+                paths.extend(json.loads(str(row["media_paths_json"] or "[]")))
+
+            for table in ("logged_entries", "meal_drafts", "user_profile", "coach_messages"):
+                await conn.execute(
+                    f"DELETE FROM {table} WHERE telegram_user_id = ?",
+                    (telegram_user_id,),
+                )
+
+            await conn.execute(
+                """
+                UPDATE users
+                SET language_code = NULL,
+                    language_name = NULL,
+                    iana_timezone = NULL,
+                    weekly_summary_enabled = 1,
+                    weekly_summary_day_of_week = NULL,
+                    weekly_summary_hour = NULL,
+                    weekly_summary_minute = NULL,
+                    last_weekly_summary_key = NULL,
+                    privacy_accepted_at = NULL,
+                    updated_at = ?
+                WHERE telegram_user_id = ?
+                """,
+                (now, telegram_user_id),
+            )
+            await conn.commit()
+        return paths
 
     # ------------------------------------------------------------------
     # OAuth states & tokens

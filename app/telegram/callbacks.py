@@ -3,7 +3,6 @@ from __future__ import annotations
 import html
 import logging
 from datetime import datetime
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -20,7 +19,9 @@ from app.google_health.models import (
 )
 from app.google_health.queries import get_today_meal_context
 from app.i18n.service import I18nService
+from app.telegram.admin import get_authorized_user
 from app.telegram.formatters import format_meal_preview, format_post_save_daily_totals
+from app.telegram.media import cleanup_media_files as _cleanup_media_files
 
 if TYPE_CHECKING:
     from app.telegram.retry_queue import RetryQueueService
@@ -75,20 +76,6 @@ def build_undo_keyboard(entry_ids: list[int], i18n: I18nService) -> InlineKeyboa
     )
 
 
-def _cleanup_media_files(paths: list[str], media_cache_dir: Path) -> None:
-    """Delete temporary media files only if they resolve inside media_cache_dir."""
-    resolved_cache_dir = media_cache_dir.resolve()
-    for raw in paths:
-        try:
-            candidate = Path(raw).resolve()
-            if not candidate.is_relative_to(resolved_cache_dir):
-                logger.warning("Skipping media cleanup outside media_cache_dir: %s", raw)
-                continue
-            candidate.unlink(missing_ok=True)
-        except OSError as exc:
-            logger.warning("Failed to remove temporary media %s: %s", raw, exc)
-
-
 async def _rollback_created_entries(
     gh_client: GoogleHealthClient,
     nutrition_names: list[str],
@@ -127,11 +114,8 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     i18n: I18nService = context.bot_data["i18n"]
 
     user = update.effective_user
-    if (
-        not user
-        or settings.allowed_telegram_user_id <= 0
-        or user.id != settings.allowed_telegram_user_id
-    ):
+    active_user = await get_authorized_user(update, db)
+    if not user or active_user is None:
         await answer_callback_safe(query, i18n.msg("callbacks.unauthorized"), show_alert=True)
         return
 

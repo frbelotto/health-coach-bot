@@ -11,11 +11,12 @@ from app.config import Settings
 from app.db import Database
 from app.i18n.service import I18nService
 from app.telegram.jobs import check_oauth_expiry_job
+from tests.conftest import TEST_FERNET_KEY
 
 
 @pytest.mark.asyncio
 async def test_oauth_state_anti_csrf(tmp_path: Path) -> None:
-    db = Database(tmp_path / "test.db")
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
 
     await db.save_oauth_state("state-abc", ttl_minutes=10)
@@ -27,7 +28,7 @@ async def test_oauth_state_anti_csrf(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_oauth_expiry_alert_fires_on_day_6_once(tmp_path: Path) -> None:
-    db = Database(tmp_path / "test.db")
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.save_oauth_tokens(
         access_token="acc",
@@ -44,7 +45,7 @@ async def test_oauth_expiry_alert_fires_on_day_6_once(tmp_path: Path) -> None:
 
     settings = Settings(
         _env_file=None,
-        allowed_telegram_user_id=777,
+        admin_telegram_user_id=777,
         google_client_id="client-id",
         public_base_url="https://vps.tail.ts.net",
         database_path=tmp_path / "test.db",

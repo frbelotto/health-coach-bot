@@ -7,6 +7,7 @@ import pytest
 from cryptography.fernet import Fernet
 
 from app.db import Database
+from tests.conftest import TEST_FERNET_KEY
 
 
 @pytest.mark.asyncio
@@ -14,6 +15,7 @@ async def test_fernet_encryption_roundtrip_and_draft_cleanup(tmp_path: Path) -> 
     key = Fernet.generate_key().decode("utf-8")
     db = Database(tmp_path / "test.db", encryption_key=key)
     await db.init()
+    await db.ensure_admin_user(999)
 
     await db.save_oauth_tokens(
         access_token="acc-secret",
@@ -56,8 +58,9 @@ async def test_fernet_encryption_roundtrip_and_draft_cleanup(tmp_path: Path) -> 
 
 @pytest.mark.asyncio
 async def test_user_profile_upsert(tmp_path: Path) -> None:
-    db = Database(tmp_path / "test.db")
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(101)
 
     profile = await db.upsert_user_profile(
         101,

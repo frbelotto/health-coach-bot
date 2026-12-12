@@ -45,6 +45,7 @@ from app.google_health.queries import (
 )
 from app.i18n.service import I18nService
 from app.oauth_server import build_authorization_url, exchange_code_for_tokens
+from app.telegram.admin import extract_invite_token, get_authorized_user, handle_invite_redemption
 from app.telegram.callbacks import build_draft_keyboard
 from app.telegram.formatters import format_daily_summary, format_meal_preview, format_profile
 from app.telegram.retry_queue import (
@@ -66,13 +67,9 @@ async def send_typing_safe(chat: Any) -> None:
         logger.warning("Failed to send typing action: %s", exc)
 
 
-def _is_authorized(update: Update, settings: Settings) -> bool:
-    user = update.effective_user
-    if not user:
-        return False
-    if settings.allowed_telegram_user_id <= 0:
-        return False
-    return user.id == settings.allowed_telegram_user_id
+async def _is_authorized(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    db: Database = context.bot_data["db"]
+    return await get_authorized_user(update, db) is not None
 
 
 def _get_deps(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> CoachDeps:
@@ -191,9 +188,13 @@ async def build_start_welcome_html(db: Database, i18n: I18nService) -> str:
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /start by showing connection status, usage tips, and available commands."""
-    settings: Settings = context.bot_data["settings"]
-    if not _is_authorized(update, settings) or not update.message:
+    """Handle /start (including invite deep-links) by showing connection status and commands."""
+    if not update.message:
+        return
+    raw_token = extract_invite_token(context.args)
+    if raw_token is not None and await handle_invite_redemption(update, context, raw_token):
+        return
+    if not await _is_authorized(update, context):
         return
 
     db: Database = context.bot_data["db"]
@@ -204,7 +205,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_auth(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /auth by sending Tailscale and direct Google OAuth links."""
     settings: Settings = context.bot_data["settings"]
-    if not _is_authorized(update, settings) or not update.message:
+    if not await _is_authorized(update, context) or not update.message:
         return
 
     db: Database = context.bot_data["db"]
@@ -226,7 +227,7 @@ async def cmd_auth(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_authcode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /authcode by exchanging a manually pasted OAuth authorization code for tokens."""
     settings: Settings = context.bot_data["settings"]
-    if not _is_authorized(update, settings) or not update.message:
+    if not await _is_authorized(update, context) or not update.message:
         return
 
     i18n: I18nService = context.bot_data["i18n"]
@@ -264,8 +265,7 @@ async def _build_meal_context(context: ContextTypes.DEFAULT_TYPE, user_id: int) 
 
 async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /today by fetching today's Google Health summary and formatting it deterministically."""
-    settings: Settings = context.bot_data["settings"]
-    if not _is_authorized(update, settings) or not update.message:
+    if not await _is_authorized(update, context) or not update.message:
         return
 
     gh_client: GoogleHealthClient = context.bot_data["gh_client"]
@@ -287,8 +287,7 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /summary by pre-fetching 7-day Google Health data and running a single Coach request."""
-    settings: Settings = context.bot_data["settings"]
-    if not _is_authorized(update, settings) or not update.message or not update.effective_user:
+    if not await _is_authorized(update, context) or not update.message or not update.effective_user:
         return
 
     i18n: I18nService = context.bot_data["i18n"]
@@ -329,8 +328,7 @@ async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def cmd_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /profile deterministically to display or clear the user's optional Coach profile."""
-    settings: Settings = context.bot_data["settings"]
-    if not _is_authorized(update, settings) or not update.message or not update.effective_user:
+    if not await _is_authorized(update, context) or not update.message or not update.effective_user:
         return
 
     db: Database = context.bot_data["db"]
@@ -380,8 +378,7 @@ def _pop_active_barcode_pending(context: ContextTypes.DEFAULT_TYPE, user_id: int
 
 async def cmd_barcode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /barcode by placing the user in a short-lived awaiting-photo state."""
-    settings: Settings = context.bot_data["settings"]
-    if not _is_authorized(update, settings) or not update.message or not update.effective_user:
+    if not await _is_authorized(update, context) or not update.message or not update.effective_user:
         return
 
     i18n: I18nService = context.bot_data["i18n"]
@@ -656,7 +653,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     """Handle meal photos by optimizing the image, caching it securely, and creating a draft."""
     settings: Settings = context.bot_data["settings"]
     if (
-        not _is_authorized(update, settings)
+        not await _is_authorized(update, context)
         or not update.message
         or not update.message.photo
         or not update.effective_user
@@ -735,7 +732,7 @@ async def handle_image_document(update: Update, context: ContextTypes.DEFAULT_TY
     """Handle uncompressed image documents when sent for /barcode scanning."""
     settings: Settings = context.bot_data["settings"]
     if (
-        not _is_authorized(update, settings)
+        not await _is_authorized(update, context)
         or not update.message
         or not update.message.document
         or not update.effective_user
@@ -768,7 +765,7 @@ async def handle_image_document(update: Update, context: ContextTypes.DEFAULT_TY
 async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle voice/audio messages by refining an active draft, logging a meal, or chatting with the Coach."""
     settings: Settings = context.bot_data["settings"]
-    if not _is_authorized(update, settings) or not update.message or not update.effective_user:
+    if not await _is_authorized(update, context) or not update.message or not update.effective_user:
         return
 
     voice = update.message.voice or update.message.audio
@@ -866,7 +863,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     """Handle free-form text messages by refining an active draft, logging a meal, or chatting with the Coach."""
     settings: Settings = context.bot_data["settings"]
     if (
-        not _is_authorized(update, settings)
+        not await _is_authorized(update, context)
         or not update.message
         or not update.message.text
         or not update.effective_user

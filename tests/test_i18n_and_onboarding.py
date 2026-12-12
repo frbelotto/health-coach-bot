@@ -53,13 +53,15 @@ from app.telegram.onboarding import (
     handle_onboarding_message,
     run_startup_locale_regeneration,
 )
+from tests.conftest import TEST_FERNET_KEY
 
 
 def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
     defaults: dict[str, object] = {
         "_env_file": None,
         "telegram_bot_token": "123456:fake-token",
-        "allowed_telegram_user_id": 555,
+        "admin_telegram_user_id": 555,
+        "token_encryption_key": TEST_FERNET_KEY,
         "gemini_api_key": "test-key",
         "database_path": tmp_path / "health_coach.db",
         "media_cache_dir": tmp_path / "media_cache",
@@ -86,6 +88,9 @@ async def test_onboarding_first_message_zero_llm_and_blocks_unauthorized(
 ) -> None:
     """First interaction shows English onboarding with 0 LLM calls; unauthorized users are stopped."""
     settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(555)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
 
@@ -98,7 +103,7 @@ async def test_onboarding_first_message_zero_llm_and_blocks_unauthorized(
         effective_user=SimpleNamespace(id=999),
         message=SimpleNamespace(text="/start", reply_html=unauth_reply),
     )
-    ctx = SimpleNamespace(bot_data={"settings": settings, "i18n": i18n})
+    ctx = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
     with pytest.raises(ApplicationHandlerStop):
         await handle_onboarding_message(unauth_update, ctx)
     unauth_reply.assert_not_awaited()
@@ -135,8 +140,9 @@ async def test_onboarding_partial_merge_confirmation_text_edit_and_confirm(
 ) -> None:
     """Test partial input, invalid tz, confirmation text correction, retry, and confirm flow."""
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(555)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
     i18n.onboarding_state.stage = "awaiting_input"
@@ -379,7 +385,13 @@ async def test_startup_regeneration_retries_gate_and_manual_recovery(
     assert bot_mock.send_message.await_count == 4
 
     # Normal message is blocked by group -1 gate while failed
-    ctx = SimpleNamespace(bot=bot_mock, bot_data={"settings": settings, "i18n": i18n_rebuilt})
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(555)
+    ctx = SimpleNamespace(
+        bot=bot_mock,
+        bot_data={"settings": settings, "db": db, "i18n": i18n_rebuilt},
+    )
     blocked_reply = AsyncMock()
     blocked_update = SimpleNamespace(
         effective_user=SimpleNamespace(id=555),
@@ -423,8 +435,9 @@ async def test_today_ai_formatter_and_profile_deterministic(
 ) -> None:
     """Verify /today uses Gemini plain text (and localized error), and /profile is zero-AI."""
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(555)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     await i18n.complete_onboarding(
         settings,
@@ -482,7 +495,7 @@ async def test_today_ai_formatter_and_profile_deterministic(
     )
     gh_client = GoogleHealthClient(settings, db, i18n=i18n)
     ctx_today = SimpleNamespace(
-        bot_data={"settings": settings, "gh_client": gh_client, "i18n": i18n}
+        bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n}
     )
     await cmd_today(today_update, ctx_today)
     rendered_today = reply_html_today.await_args.args[0]
@@ -524,8 +537,9 @@ async def test_oauth_callback_localized_html_for_all_outcomes(
 ) -> None:
     """Verify /oauth/callback renders localized HTML + security headers for success and all 4 errors."""
     settings = _make_settings(tmp_path, google_client_id="cid", google_client_secret="csec")
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(555)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     await i18n.complete_onboarding(
         settings,
@@ -580,8 +594,9 @@ async def test_oauth_callback_localized_html_for_all_outcomes(
 async def test_accept_language_header_weekly_job_tz_and_sqlite_upgrade(tmp_path: Path) -> None:
     """Verify Accept-Language header, dynamic weekly job timezone, and SQLite upgrade preservation."""
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(555)
 
     # Pre-existing data in SQLite before onboarding
     await db.save_oauth_tokens(
@@ -770,8 +785,9 @@ async def test_onboarding_try_again_stale_callback_and_concurrent_confirm_lock(
 ) -> None:
     """Verify idle stale callback, onb:retry state reset, and concurrent onb:confirm lock."""
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(555)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
 
@@ -901,8 +917,9 @@ async def test_startup_regeneration_auto_recovers_on_second_attempt(tmp_path: Pa
 async def test_localized_meal_preview_keyboards_and_callback_flows(tmp_path: Path) -> None:
     """Verify localized meal preview, inline keyboards, and toggle/cancel/save/undo callbacks."""
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(555)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     await i18n.complete_onboarding(
         settings,
@@ -1068,8 +1085,9 @@ async def test_localized_handlers_and_weekly_summary_job(
 ) -> None:
     """Verify localized /start, /auth, /authcode, /profile clear, /summary error, and weekly job."""
     settings = _make_settings(tmp_path, public_base_url="https://bot.tail.ts.net")
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(555)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     await i18n.complete_onboarding(
         settings,
@@ -1177,8 +1195,9 @@ async def test_localized_handlers_and_weekly_summary_job(
 async def test_oauth_start_500_redirect_and_healthz_during_regen(tmp_path: Path) -> None:
     """Verify /oauth/start 500 & 302, plus /healthz ok pre-onboarding and during regen."""
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(555)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
     app = create_oauth_app(settings, db, i18n=i18n)
@@ -1223,8 +1242,9 @@ async def test_oauth_start_500_redirect_and_healthz_during_regen(tmp_path: Path)
 async def test_google_health_auth_error_keys(tmp_path: Path) -> None:
     """Verify GoogleHealthClient attaches structured error_key values to GoogleHealthAuthError."""
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(555)
 
     # 1. No tokens -> not_connected
     gh1 = GoogleHealthClient(settings, db)

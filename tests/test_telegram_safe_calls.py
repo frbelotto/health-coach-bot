@@ -20,12 +20,14 @@ from app.telegram.callbacks import handle_callback_query
 from app.telegram.handlers import handle_text
 from app.telegram.onboarding import handle_onboarding_callback
 from app.telegram.retry_queue import RetryQueueService
+from tests.conftest import TEST_FERNET_KEY
 
 
 def _make_settings(tmp_path: Path) -> Settings:
     return Settings(
         telegram_bot_token="123456:test-token",
-        allowed_telegram_user_id=555,
+        admin_telegram_user_id=555,
+        token_encryption_key=TEST_FERNET_KEY,
         database_path=tmp_path / "test.db",
         media_cache_dir=tmp_path / "media_cache",
         i18n_config_dir=tmp_path / "i18n",
@@ -36,8 +38,9 @@ def _make_settings(tmp_path: Path) -> Settings:
 @pytest.mark.asyncio
 async def test_handle_callback_query_continues_when_query_answer_expired(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(555)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
 
@@ -84,8 +87,9 @@ async def test_handle_text_continues_when_typing_action_raises_network_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(555)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
 
@@ -135,8 +139,9 @@ async def test_build_telegram_application_registers_error_handler_and_logs_clean
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(555)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
     gh_client = GoogleHealthClient(settings, db, i18n=i18n)
@@ -177,6 +182,9 @@ async def test_build_telegram_application_registers_error_handler_and_logs_clean
 @pytest.mark.asyncio
 async def test_onboarding_callback_continues_when_query_answer_expired(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(555)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
     assert not i18n.is_ready
@@ -193,7 +201,7 @@ async def test_onboarding_callback_continues_when_query_answer_expired(tmp_path:
         message=None,
     )
     update = SimpleNamespace(effective_user=SimpleNamespace(id=555), callback_query=query)
-    context = SimpleNamespace(bot_data={"settings": settings, "i18n": i18n})
+    context = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
 
     with pytest.raises(ApplicationHandlerStop):
         await handle_onboarding_callback(update, context)
@@ -214,7 +222,8 @@ async def test_run_raises_runtime_error_when_updater_is_none(
     settings = Settings(
         _env_file=None,
         telegram_bot_token="123:token",
-        allowed_telegram_user_id=777,
+        admin_telegram_user_id=777,
+        token_encryption_key=TEST_FERNET_KEY,
         database_path=tmp_path / "test.db",
         media_cache_dir=tmp_path / "media",
         i18n_config_dir=tmp_path / "i18n",
@@ -238,7 +247,10 @@ async def test_run_raises_runtime_error_when_updater_is_none(
     monkeypatch.setattr(
         main_module,
         "Database",
-        lambda *_args, **_kwargs: SimpleNamespace(init=AsyncMock()),
+        lambda *_args, **_kwargs: SimpleNamespace(
+            init=AsyncMock(),
+            ensure_admin_user=AsyncMock(),
+        ),
     )
     monkeypatch.setattr(
         main_module,

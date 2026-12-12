@@ -34,6 +34,7 @@ from app.google_health.models import (
 )
 from app.i18n.service import I18nService
 from app.telegram.formatters import format_meal_preview
+from tests.conftest import TEST_FERNET_KEY
 
 
 def test_build_model_uses_fallback_when_configured(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -117,8 +118,9 @@ async def test_coach_agent_persists_short_memory(
     tmp_path: Path,
 ) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    db = Database(tmp_path / "test.db")
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(12345)
     settings = Settings(
         _env_file=None,
         gemini_api_key="test-key",
@@ -303,8 +305,9 @@ async def test_run_coach_chat_preinjects_context_sanitizes_snapshots_and_weekly_
 ) -> None:
     """Verify run_coach_chat pre-injects/strips snapshots and generate_weekly_summary_text runs in 1 call."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    db = Database(tmp_path / "test.db")
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(12345)
     await db.upsert_user_profile(
         12345,
         goal="Body recomposition",

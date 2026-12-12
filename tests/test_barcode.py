@@ -34,6 +34,7 @@ from app.google_health.models import MealType
 from app.i18n.service import I18nService, _is_valid_telegram_html, _validate_catalog
 from app.telegram.handlers import cmd_barcode, handle_image_document, handle_photo
 from app.telegram.retry_queue import html_to_plain_text
+from tests.conftest import TEST_FERNET_KEY
 
 
 def _make_ean13_png_bytes(code: str = "7891000100103") -> bytes:
@@ -58,7 +59,8 @@ def _make_settings(tmp_path: Path) -> Settings:
     return Settings(
         _env_file=None,
         telegram_bot_token="123456:fake-token",
-        allowed_telegram_user_id=555,
+        admin_telegram_user_id=555,
+        token_encryption_key=TEST_FERNET_KEY,
         gemini_api_key="test-key",
         database_path=tmp_path / "health_coach.db",
         media_cache_dir=tmp_path / "media_cache",
@@ -334,8 +336,9 @@ async def test_barcode_handlers_unauthorized_and_zero_llm_caption_flow(
 ) -> None:
     """Photo with /barcode caption decodes locally, skips LLM and disk cache, and opens draft."""
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(555)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
 
@@ -401,8 +404,9 @@ async def test_barcode_two_step_with_consumption_text_and_image_document(
 ) -> None:
     """Two-step /barcode + text passes text-only context (image_bytes=None) and clears pending."""
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(555)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
 
@@ -472,8 +476,9 @@ async def test_barcode_error_branches_and_expired_pending_fallback(
 ) -> None:
     """Verify decode_failed, not_found, incomplete_nutrition, api_error, and expired pending fallback."""
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(555)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
 
@@ -661,8 +666,9 @@ async def test_barcode_reply_html_safe_falls_back_to_plain_text_on_bad_request(
 ) -> None:
     """Fall back to plain text preserving URLs when Telegram rejects malformed HTML."""
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(555)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
 
@@ -714,8 +720,9 @@ async def test_localized_barcode_pt_br_replies_and_found_preview(
 ) -> None:
     """Verify pt-BR localized /barcode replies for NOT_FOUND, INCOMPLETE_NUTRITION, and FOUND."""
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(555)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
 
     pt_buttons = {k: f"[pt-BR] {v}" for k, v in i18n._base_buttons.items()}  # noqa: SLF001

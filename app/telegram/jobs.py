@@ -54,7 +54,7 @@ async def check_oauth_expiry_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     db: Database = context.bot_data["db"]
     i18n: I18nService = context.bot_data["i18n"]
 
-    if settings.allowed_telegram_user_id <= 0:
+    if settings.admin_telegram_user_id <= 0:
         return
 
     tokens = await db.get_oauth_tokens()
@@ -67,7 +67,7 @@ async def check_oauth_expiry_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         tailscale_link = f"{base}/oauth/start"
         google_url = await build_authorization_url(settings, db)
         await context.bot.send_message(
-            chat_id=settings.allowed_telegram_user_id,
+            chat_id=settings.admin_telegram_user_id,
             text=i18n.msg(
                 "jobs.oauth_expiry_alert",
                 tailscale_url=html.escape(tailscale_link),
@@ -86,14 +86,14 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     gh_client: GoogleHealthClient = context.bot_data["gh_client"]
     i18n: I18nService = context.bot_data["i18n"]
 
-    if settings.allowed_telegram_user_id <= 0:
+    if settings.admin_telegram_user_id <= 0:
         return
 
     deps = CoachDeps(
         settings=settings,
         db=db,
         gh_client=gh_client,
-        telegram_user_id=settings.allowed_telegram_user_id,
+        telegram_user_id=settings.admin_telegram_user_id,
         language=i18n.language_code,
         tz=i18n.tz,
     )
@@ -113,14 +113,14 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         except GoogleHealthAuthError as exc:
             await send_message_safe(
                 context.bot,
-                chat_id=settings.allowed_telegram_user_id,
+                chat_id=settings.admin_telegram_user_id,
                 text=f"🔐 {i18n.msg(f'auth_errors.{exc.error_key}')}",
             )
             return
         summary_text = await generate_weekly_summary_text(deps, preloaded_summary=weekly_summary)
         await send_message_safe(
             context.bot,
-            chat_id=settings.allowed_telegram_user_id,
+            chat_id=settings.admin_telegram_user_id,
             text=i18n.msg("jobs.weekly_summary_header", summary=summary_text),
         )
 
@@ -132,8 +132,8 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 bot=context.bot,
                 job_queue=context.job_queue,
                 i18n=i18n,
-                telegram_user_id=settings.allowed_telegram_user_id,
-                chat_id=settings.allowed_telegram_user_id,
+                telegram_user_id=settings.admin_telegram_user_id,
+                chat_id=settings.admin_telegram_user_id,
                 task_label="weekly_summary",
                 dedup_key="weekly_summary",
             )
@@ -142,7 +142,7 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception:
         logger.exception("Error in weekly summary job")
         await context.bot.send_message(
-            chat_id=settings.allowed_telegram_user_id,
+            chat_id=settings.admin_telegram_user_id,
             text=i18n.msg("jobs.weekly_summary_error"),
         )
 

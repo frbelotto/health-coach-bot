@@ -175,7 +175,7 @@ def test_settings_validation_error_hides_provider_secrets(
     """Ensure ValidationError on invalid fields never leaks captured provider secrets."""
     env_file = tmp_path / ".env"
     env_file.write_text(
-        "OPENAI_API_KEY=sk-secret-value\nALLOWED_TELEGRAM_USER_ID=not-an-int\n",
+        "OPENAI_API_KEY=sk-secret-value\nADMIN_TELEGRAM_USER_ID=not-an-int\n",
         encoding="utf-8",
     )
 

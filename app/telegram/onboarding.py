@@ -13,6 +13,12 @@ from app.config import Settings
 from app.db import Database
 from app.i18n.service import CatalogTranslatorFn, I18nService
 from app.i18n.translator import parse_onboarding_input
+from app.telegram.admin import (
+    extract_invite_token,
+    get_authorized_user,
+    handle_invite_redemption,
+    sync_user_commands,
+)
 from app.telegram.callbacks import answer_callback_safe
 from app.telegram.handlers import build_start_welcome_html, send_typing_safe
 from app.telegram.jobs import schedule_weekly_summary_job
@@ -51,15 +57,16 @@ def _format_delay_label(seconds: float) -> str:
     return f"{total_seconds}s"
 
 
-def _is_authorized(update: Update, settings: Settings) -> bool:
-    user = update.effective_user
-    if not user or settings.allowed_telegram_user_id <= 0:
-        return False
-    return user.id == settings.allowed_telegram_user_id
-
-
-async def _sync_bot_commands(bot, i18n: I18nService) -> None:
+async def _sync_bot_commands(bot, i18n: I18nService, *, settings: Settings | None = None) -> None:
     """Register localized Telegram slash command descriptions without failing the flow."""
+    if settings is not None and settings.admin_telegram_user_id > 0:
+        await sync_user_commands(
+            bot,
+            settings.admin_telegram_user_id,
+            is_admin_user=True,
+            i18n=i18n,
+        )
+        return
     try:
         await bot.set_my_commands(i18n.bot_commands())
     except Exception as exc:
@@ -72,9 +79,15 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
     if i18n.is_ready:
         return
 
-    settings: Settings = context.bot_data["settings"]
-    if not _is_authorized(update, settings):
+    db: Database = context.bot_data["db"]
+    raw_token = extract_invite_token(update.message.text if update.message else None)
+    if raw_token is not None and await handle_invite_redemption(update, context, raw_token):
         raise ApplicationHandlerStop
+
+    if await get_authorized_user(update, db) is None:
+        raise ApplicationHandlerStop
+
+    settings: Settings = context.bot_data["settings"]
 
     if not update.message:
         raise ApplicationHandlerStop
@@ -194,9 +207,11 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
     if i18n.is_ready:
         return
 
-    settings: Settings = context.bot_data["settings"]
-    if not _is_authorized(update, settings):
+    db: Database = context.bot_data["db"]
+    if await get_authorized_user(update, db) is None:
         raise ApplicationHandlerStop
+
+    settings: Settings = context.bot_data["settings"]
 
     query = update.callback_query
     if not query:
@@ -227,7 +242,7 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
                     )
                     raise ApplicationHandlerStop from None
 
-                await _sync_bot_commands(context.bot, i18n)
+                await _sync_bot_commands(context.bot, i18n, settings=settings)
                 await query.edit_message_text(i18n.msg("jobs.locales_restored"))
                 raise ApplicationHandlerStop
 
@@ -300,10 +315,9 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
                 raise ApplicationHandlerStop from None
 
             state.reset()
-            await _sync_bot_commands(context.bot, i18n)
+            await _sync_bot_commands(context.bot, i18n, settings=settings)
             schedule_weekly_summary_job(context.application, settings, i18n)
 
-            db: Database = context.bot_data["db"]
             welcome_html = await build_start_welcome_html(db, i18n)
             if query.message:
                 await query.message.reply_html(welcome_html)
@@ -327,7 +341,7 @@ async def run_startup_locale_regeneration(
         return
 
     if i18n.is_ready:
-        await _sync_bot_commands(application.bot, i18n)
+        await _sync_bot_commands(application.bot, i18n, settings=settings)
         return
 
     regen = i18n.regen_state
@@ -357,11 +371,11 @@ async def run_startup_locale_regeneration(
                 regen.notified_failure = True
 
         if succeeded:
-            await _sync_bot_commands(application.bot, i18n)
-            if regen.notified_failure and settings.allowed_telegram_user_id > 0:
+            await _sync_bot_commands(application.bot, i18n, settings=settings)
+            if regen.notified_failure and settings.admin_telegram_user_id > 0:
                 try:
                     await application.bot.send_message(
-                        chat_id=settings.allowed_telegram_user_id,
+                        chat_id=settings.admin_telegram_user_id,
                         text=i18n.msg("jobs.locales_restored"),
                     )
                 except Exception as exc:
@@ -370,10 +384,10 @@ async def run_startup_locale_regeneration(
 
         if attempt_idx <= len(retry_delays):
             delay = retry_delays[attempt_idx - 1]
-            if settings.allowed_telegram_user_id > 0:
+            if settings.admin_telegram_user_id > 0:
                 try:
                     await application.bot.send_message(
-                        chat_id=settings.allowed_telegram_user_id,
+                        chat_id=settings.admin_telegram_user_id,
                         text=i18n.onboarding(
                             "regen_retry_scheduled",
                             language_code=i18n.language_code,
@@ -388,10 +402,10 @@ async def run_startup_locale_regeneration(
             await asyncio.sleep(delay)
         else:
             regen.status = "failed"
-            if settings.allowed_telegram_user_id > 0:
+            if settings.admin_telegram_user_id > 0:
                 try:
                     await application.bot.send_message(
-                        chat_id=settings.allowed_telegram_user_id,
+                        chat_id=settings.admin_telegram_user_id,
                         text=i18n.onboarding(
                             "regen_failed_paused",
                             language_code=i18n.language_code,

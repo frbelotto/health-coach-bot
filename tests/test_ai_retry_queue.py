@@ -45,12 +45,14 @@ from app.telegram.callbacks import handle_callback_query
 from app.telegram.handlers import cmd_summary, handle_photo, handle_text
 from app.telegram.jobs import cleanup_stale_media_job, weekly_summary_job
 from app.telegram.retry_queue import RetryQueueService, RetryTaskStatus
+from tests.conftest import TEST_FERNET_KEY
 
 
 def _make_settings(tmp_path: Path) -> Settings:
     return Settings(
         telegram_bot_token="123:test",
-        allowed_telegram_user_id=555,
+        admin_telegram_user_id=555,
+        token_encryption_key=TEST_FERNET_KEY,
         database_path=tmp_path / "test.db",
         media_cache_dir=tmp_path / "media_cache",
         i18n_config_dir=tmp_path / "i18n",
@@ -126,8 +128,9 @@ class FakeBot:
 @pytest.fixture
 async def env_bundle(tmp_path: Path):
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(555)
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
     bot, job_queue, gh_client = FakeBot(), FakeJobQueue(), SimpleNamespace()

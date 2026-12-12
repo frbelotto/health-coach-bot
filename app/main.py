@@ -21,6 +21,7 @@ from app.db import Database
 from app.google_health.client import GoogleHealthClient
 from app.i18n.service import I18nService
 from app.oauth_server import create_oauth_app
+from app.telegram.admin import cmd_invite, cmd_revoke, cmd_users
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.handlers import (
     cmd_auth,
@@ -89,6 +90,9 @@ def build_telegram_application(
     app.add_handler(CommandHandler("today", cmd_today))
     app.add_handler(CommandHandler("summary", cmd_summary))
     app.add_handler(CommandHandler("profile", cmd_profile))
+    app.add_handler(CommandHandler("invite", cmd_invite))
+    app.add_handler(CommandHandler("users", cmd_users))
+    app.add_handler(CommandHandler("revoke", cmd_revoke))
 
     app.add_handler(CallbackQueryHandler(handle_callback_query))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
@@ -106,8 +110,8 @@ async def run() -> None:
     settings = get_settings()
     if not settings.telegram_bot_token.get_secret_value():
         raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured in .env.")
-    if settings.allowed_telegram_user_id <= 0:
-        raise RuntimeError("ALLOWED_TELEGRAM_USER_ID must be set to a positive Telegram user ID.")
+    if settings.admin_telegram_user_id <= 0:
+        raise RuntimeError("ADMIN_TELEGRAM_USER_ID must be set to a positive Telegram user ID.")
     validate_configured_models(settings)
     logger.info(
         "Configured AI tiers — DEFAULT=%s | FAST=%s | COACH=%s | FALLBACKS=%s",
@@ -117,17 +121,21 @@ async def run() -> None:
         settings.fallback_model_list,
     )
 
-    encryption_key = settings.token_encryption_key.get_secret_value()
+    encryption_key = settings.token_encryption_key.get_secret_value().strip()
     if not encryption_key:
-        logger.warning(
-            "TOKEN_ENCRYPTION_KEY is not set; OAuth refresh tokens will be stored unencrypted in SQLite."
+        raise RuntimeError(
+            "TOKEN_ENCRYPTION_KEY is required in .env to encrypt tokens and API keys at rest."
         )
 
     i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
     i18n.load()
 
-    db = Database(settings.database_path, encryption_key)
+    try:
+        db = Database(settings.database_path, encryption_key)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
     await db.init()
+    await db.ensure_admin_user(settings.admin_telegram_user_id)
 
     gh_client = GoogleHealthClient(settings, db, i18n=i18n)
     oauth_app = create_oauth_app(settings, db, i18n=i18n)

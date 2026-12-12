@@ -1,0 +1,541 @@
+from __future__ import annotations
+
+import asyncio
+import os
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from telegram.ext import ApplicationHandlerStop
+
+import app.main as main_module
+from app.config import Settings
+from app.db import Database, hash_invite_token
+from app.i18n.service import I18nService
+from app.telegram.admin import cmd_invite, cmd_revoke, cmd_users
+from app.telegram.callbacks import handle_callback_query
+from app.telegram.handlers import cmd_profile, cmd_start, cmd_today, handle_text
+from app.telegram.onboarding import handle_onboarding_message
+from tests.conftest import TEST_FERNET_KEY
+
+
+def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
+    defaults: dict[str, object] = {
+        "_env_file": None,
+        "telegram_bot_token": "123456:fake-token",
+        "admin_telegram_user_id": 100,
+        "token_encryption_key": TEST_FERNET_KEY,
+        "database_path": tmp_path / "health_coach.db",
+        "media_cache_dir": tmp_path / "media_cache",
+        "i18n_config_dir": tmp_path / "i18n",
+        "i18n_locales_dir": tmp_path / "locales",
+        "invite_ttl_days": 7,
+        "max_users": 100,
+    }
+    defaults.update(overrides)
+    return Settings(**defaults)  # type: ignore[arg-type]
+
+
+def _make_bot_mock() -> SimpleNamespace:
+    return SimpleNamespace(
+        username="health_coach_sec_bot",
+        send_message=AsyncMock(),
+        set_my_commands=AsyncMock(),
+        delete_my_commands=AsyncMock(),
+        get_me=AsyncMock(return_value=SimpleNamespace(username="health_coach_sec_bot")),
+    )
+
+
+# ------------------------------------------------------------------
+# 1. Mandatory Encryption & Credential At-Rest Hygiene
+# ------------------------------------------------------------------
+
+
+def test_database_rejects_missing_or_invalid_encryption_key(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="TOKEN_ENCRYPTION_KEY is required"):
+        Database(tmp_path / "test.db", "")
+
+    with pytest.raises(ValueError, match="TOKEN_ENCRYPTION_KEY is invalid"):
+        Database(tmp_path / "test.db", "not-a-valid-fernet-key")
+
+
+@pytest.mark.asyncio
+async def test_startup_fails_fast_without_encryption_key(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    settings = _make_settings(tmp_path, token_encryption_key="")
+    monkeypatch.setattr(main_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(main_module, "validate_configured_models", lambda _s: None)
+
+    with pytest.raises(RuntimeError, match="TOKEN_ENCRYPTION_KEY is required"):
+        await main_module.run()
+
+
+@pytest.mark.asyncio
+async def test_oauth_tokens_never_stored_in_plaintext(tmp_path: Path) -> None:
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
+    await db.init()
+
+    secret_acc = "ya29.super-secret-access-token"
+    secret_ref = "1//0g-super-secret-refresh-token"
+    await db.save_oauth_tokens(
+        access_token=secret_acc,
+        refresh_token=secret_ref,
+        expires_in_seconds=3600,
+        scope="scope1",
+    )
+
+    async with db._connect() as conn:  # noqa: SLF001
+        cur = await conn.execute(
+            "SELECT access_token, refresh_token FROM oauth_tokens WHERE id = 1"
+        )
+        row = await cur.fetchone()
+        assert row is not None
+        raw_acc = str(row["access_token"])
+        raw_ref = str(row["refresh_token"])
+
+    assert raw_acc.startswith("fernet:")
+    assert raw_ref.startswith("fernet:")
+    assert secret_acc not in raw_acc
+    assert secret_ref not in raw_ref
+
+
+# ------------------------------------------------------------------
+# 2. Unauthorized Access Denial & Privilege Escalation Prevention
+# ------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_stranger_is_silently_rejected_across_all_surfaces(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    i18n.load()
+    bot = _make_bot_mock()
+    bot_data = {"settings": settings, "db": db, "i18n": i18n, "gh_client": SimpleNamespace()}
+
+    stranger = SimpleNamespace(id=999999, username="attacker", first_name="Evil", last_name=None)
+    reply_text = AsyncMock()
+    reply_html = AsyncMock()
+    msg = SimpleNamespace(
+        text="hello",
+        reply_text=reply_text,
+        reply_html=reply_html,
+        chat=SimpleNamespace(send_action=AsyncMock()),
+    )
+    stranger_update = SimpleNamespace(effective_user=stranger, message=msg)
+    ctx = SimpleNamespace(bot=bot, bot_data=bot_data, args=[])
+
+    await cmd_start(stranger_update, ctx)
+    await cmd_today(stranger_update, ctx)
+    await cmd_profile(stranger_update, ctx)
+    await handle_text(stranger_update, ctx)
+    await cmd_invite(stranger_update, ctx)
+    await cmd_users(stranger_update, ctx)
+    await cmd_revoke(stranger_update, SimpleNamespace(bot=bot, bot_data=bot_data, args=["100"]))
+
+    reply_text.assert_not_awaited()
+    reply_html.assert_not_awaited()
+    assert await db.get_user(999999) is None
+
+    # Callback query returns unauthorized alert and mutates nothing
+    draft = await db.create_meal_draft(
+        telegram_user_id=100,
+        chat_id=100,
+        granularity_mode="grouped",
+        draft_json="{}",
+        message_history_json="[]",
+        media_paths=[],
+    )
+    cb_answer = AsyncMock()
+    cb_edit = AsyncMock()
+    cb_update = SimpleNamespace(
+        effective_user=stranger,
+        callback_query=SimpleNamespace(
+            data=f"cancel:{draft.id}",
+            answer=cb_answer,
+            edit_message_text=cb_edit,
+            message=SimpleNamespace(reply_text=AsyncMock()),
+        ),
+    )
+    await handle_callback_query(cb_update, ctx)
+    cb_answer.assert_awaited_once()
+    assert cb_answer.await_args.kwargs.get("show_alert") is True
+    cb_edit.assert_not_awaited()
+    assert (await db.get_meal_draft(draft.id)).status == "active"  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_member_cannot_escalate_to_admin_commands(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    raw_token, _ = await db.create_invite_token(created_by=100, ttl_days=7)
+    await db.redeem_invite_token(raw_token, telegram_user_id=202, username="member")
+
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    i18n.load()
+    bot = _make_bot_mock()
+    bot_data = {"settings": settings, "db": db, "i18n": i18n}
+
+    member_reply_html = AsyncMock()
+    member_reply_text = AsyncMock()
+    member_update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=202, username="member", first_name="M", last_name=None),
+        message=SimpleNamespace(reply_html=member_reply_html, reply_text=member_reply_text),
+    )
+
+    await cmd_invite(member_update, SimpleNamespace(bot=bot, bot_data=bot_data, args=["hack"]))
+    await cmd_users(member_update, SimpleNamespace(bot=bot, bot_data=bot_data, args=[]))
+    await cmd_revoke(member_update, SimpleNamespace(bot=bot, bot_data=bot_data, args=["100"]))
+
+    member_reply_html.assert_not_awaited()
+    member_reply_text.assert_not_awaited()
+    assert await db.count_pending_invites() == 0
+    assert await db.get_user(100) is not None
+
+
+@pytest.mark.asyncio
+async def test_admin_cannot_self_revoke(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    i18n.load()
+    reply_text = AsyncMock()
+    admin_update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=100),
+        message=SimpleNamespace(reply_text=reply_text, reply_html=AsyncMock()),
+    )
+    await cmd_revoke(
+        admin_update,
+        SimpleNamespace(
+            bot=_make_bot_mock(),
+            bot_data={"settings": settings, "db": db, "i18n": i18n},
+            args=["100"],
+        ),
+    )
+    reply_text.assert_awaited_once()
+    assert "cannot revoke the administrator" in reply_text.await_args.args[0].lower()
+    assert await db.get_user(100) is not None
+
+
+# ------------------------------------------------------------------
+# 3. Invite Token Crypto Hygiene, Oracle Resistance & Concurrency Races
+# ------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_invite_token_stores_only_sha256_hash_and_uniform_error_oracle(
+    tmp_path: Path,
+) -> None:
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    raw_token, inv = await db.create_invite_token(created_by=100, label="Friend", ttl_days=7)
+
+    # Raw token must NEVER appear in SQLite
+    async with db._connect() as conn:  # noqa: SLF001
+        cur = await conn.execute("SELECT token_hash FROM invite_tokens")
+        stored_hashes = [str(r["token_hash"]) for r in await cur.fetchall()]
+    assert stored_hashes == [hash_invite_token(raw_token)]
+    assert raw_token not in stored_hashes[0]
+    assert len(stored_hashes[0]) == 64
+
+    # Uniform error responses for forged, used, and expired tokens (anti-oracle)
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    i18n.load()
+    bot = _make_bot_mock()
+    bot_data = {"settings": settings, "db": db, "i18n": i18n}
+
+    async def _try_redeem(uid: int, tok: str) -> str:
+        r_text = AsyncMock()
+        upd = SimpleNamespace(
+            effective_user=SimpleNamespace(
+                id=uid, username=f"u{uid}", first_name="U", last_name=None
+            ),
+            message=SimpleNamespace(
+                text=f"/start inv_{tok}", reply_text=r_text, reply_html=AsyncMock()
+            ),
+        )
+        await cmd_start(upd, SimpleNamespace(bot=bot, bot_data=bot_data, args=[f"inv_{tok}"]))
+        return str(r_text.await_args.args[0])
+
+    forged_msg = await _try_redeem(501, "forged-random-token")
+
+    # Redeem valid token legitimately, then try reusing it
+    await db.redeem_invite_token(raw_token, telegram_user_id=202)
+    reused_msg = await _try_redeem(502, raw_token)
+
+    # Create expired token and try redeeming it
+    exp_raw, exp_inv = await db.create_invite_token(created_by=100, ttl_days=7)
+    past = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    async with db._connect() as conn:  # noqa: SLF001
+        await conn.execute(
+            "UPDATE invite_tokens SET expires_at = ? WHERE token_hash = ?",
+            (past, exp_inv.token_hash),
+        )
+        await conn.commit()
+    expired_msg = await _try_redeem(503, exp_raw)
+
+    assert forged_msg == reused_msg == expired_msg
+
+
+@pytest.mark.asyncio
+async def test_concurrent_invite_redemption_race_and_capacity_cap(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path, max_users=3)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)  # user 1 of 3
+
+    # Race 1: Two users attempt to redeem the SAME single-use token concurrently
+    same_raw, _ = await db.create_invite_token(created_by=100, ttl_days=7)
+    res_a, res_b = await asyncio.gather(
+        db.redeem_invite_token(same_raw, telegram_user_id=201, max_users=3),
+        db.redeem_invite_token(same_raw, telegram_user_id=202, max_users=3),
+    )
+    statuses = sorted([res_a[0], res_b[0]])
+    assert statuses == ["ok", "used"]
+    assert await db.count_users() == 2  # user 2 of 3
+
+    # Race 2: At capacity - 1 (2/3), two users concurrently redeem TWO different valid tokens
+    tok1, _ = await db.create_invite_token(created_by=100, ttl_days=7)
+    tok2, _ = await db.create_invite_token(created_by=100, ttl_days=7)
+    cap_a, cap_b = await asyncio.gather(
+        db.redeem_invite_token(tok1, telegram_user_id=301, max_users=3),
+        db.redeem_invite_token(tok2, telegram_user_id=302, max_users=3),
+    )
+    cap_statuses = sorted([cap_a[0], cap_b[0]])
+    assert cap_statuses == ["limit_reached", "ok"]
+    assert await db.count_users() == 3
+
+    # /invite refuses generation when capacity is full
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    i18n.load()
+    reply_html = AsyncMock()
+    admin_update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=100),
+        message=SimpleNamespace(reply_html=reply_html, reply_text=AsyncMock()),
+    )
+    await cmd_invite(
+        admin_update,
+        SimpleNamespace(
+            bot=_make_bot_mock(), bot_data={"settings": settings, "db": db, "i18n": i18n}, args=[]
+        ),
+    )
+    assert "limit reached (3/3)" in reply_html.await_args.args[0].lower()
+
+
+@pytest.mark.asyncio
+async def test_existing_member_does_not_burn_unused_invite(tmp_path: Path) -> None:
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    raw_token, _ = await db.create_invite_token(created_by=100, ttl_days=7)
+
+    status, _ = await db.redeem_invite_token(raw_token, telegram_user_id=100)
+    assert status == "already_member"
+    assert await db.count_pending_invites() == 1
+
+
+# ------------------------------------------------------------------
+# 4. Tenant Isolation, Cascade Purge, IDOR & XSS Escaping
+# ------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_cascade_purge_and_cross_tenant_idor_protection(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+
+    t_a, _ = await db.create_invite_token(created_by=100)
+    t_b, _ = await db.create_invite_token(created_by=100)
+    await db.redeem_invite_token(t_a, telegram_user_id=201)
+    await db.redeem_invite_token(t_b, telegram_user_id=202)
+
+    # Populate data for both User A (201) and User B (202)
+    draft_a = await db.create_meal_draft(
+        telegram_user_id=201,
+        chat_id=201,
+        granularity_mode="separated",
+        draft_json="{}",
+        message_history_json="[]",
+        media_paths=[],
+    )
+    draft_b = await db.create_meal_draft(
+        telegram_user_id=202,
+        chat_id=202,
+        granularity_mode="separated",
+        draft_json="{}",
+        message_history_json="[]",
+        media_paths=[],
+    )
+    entry_a = await db.create_logged_entry(
+        draft_id=draft_a.id,
+        telegram_user_id=201,
+        data_type="nutrition-log",
+        resource_names=["res-a"],
+        summary_text="A",
+    )
+    await db.create_logged_entry(
+        draft_id=draft_b.id,
+        telegram_user_id=202,
+        data_type="nutrition-log",
+        resource_names=["res-b"],
+        summary_text="B",
+    )
+    await db.upsert_user_profile(201, goal="Goal A")
+    await db.upsert_user_profile(202, goal="Goal B")
+    await db.save_coach_messages_json(201, '[{"msg": "A"}]')
+    await db.save_coach_messages_json(202, '[{"msg": "B"}]')
+
+    # Cross-user callback IDOR: User B tries toggle/save/cancel/undo against User A's resources
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    i18n.load()
+    gh_mock = SimpleNamespace(
+        create_nutrition_log=AsyncMock(),
+        create_hydration_log=AsyncMock(),
+        batch_delete=AsyncMock(),
+    )
+    idor_ctx = SimpleNamespace(
+        bot_data={"settings": settings, "db": db, "gh_client": gh_mock, "i18n": i18n}
+    )
+    for cb_data in (
+        f"toggle:{draft_a.id}",
+        f"save:{draft_a.id}",
+        f"cancel:{draft_a.id}",
+        f"undo:{entry_a.id}",
+    ):
+        idor_update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=202),
+            callback_query=SimpleNamespace(
+                data=cb_data,
+                answer=AsyncMock(),
+                edit_message_text=AsyncMock(),
+                message=SimpleNamespace(reply_text=AsyncMock()),
+            ),
+        )
+        await handle_callback_query(idor_update, idor_ctx)
+
+    gh_mock.create_nutrition_log.assert_not_awaited()
+    gh_mock.create_hydration_log.assert_not_awaited()
+    gh_mock.batch_delete.assert_not_awaited()
+    draft_a_after = await db.get_meal_draft(draft_a.id)
+    assert draft_a_after is not None
+    assert draft_a_after.status == "active"
+    assert draft_a_after.granularity_mode == "separated"
+    entry_a_after = await db.get_logged_entry(entry_a.id)
+    assert entry_a_after is not None
+    assert entry_a_after.undone is False
+
+    # Purge User A and verify User B's rows remain completely intact
+    deleted, _ = await db.delete_user_completely(201)
+    assert deleted is True
+    assert await db.get_user(201) is None
+    assert await db.get_meal_draft(draft_a.id) is None
+    assert await db.get_user_profile(201) is None
+    assert await db.get_coach_messages_json(201) is None
+
+    assert await db.get_user(202) is not None
+    assert await db.get_meal_draft(draft_b.id) is not None
+    assert (await db.get_user_profile(202)).goal == "Goal B"  # type: ignore[union-attr]
+    assert await db.get_coach_messages_json(202) == '[{"msg": "B"}]'
+
+    # Revoked User A is rejected even at group -1 gate
+    blocked_reply = AsyncMock()
+    with pytest.raises(ApplicationHandlerStop):
+        await handle_onboarding_message(
+            SimpleNamespace(
+                effective_user=SimpleNamespace(id=201),
+                message=SimpleNamespace(
+                    text="hi", reply_html=blocked_reply, reply_text=blocked_reply
+                ),
+            ),
+            SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n}),
+        )
+    blocked_reply.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_html_xss_escaping_in_invite_users_and_admin_notifications(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100, username="admin", display_name="Admin")
+
+    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    i18n.load()
+    bot = _make_bot_mock()
+    bot_data = {"settings": settings, "db": db, "i18n": i18n}
+
+    # Malicious invite label
+    inv_reply = AsyncMock()
+    await cmd_invite(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            message=SimpleNamespace(reply_html=inv_reply, reply_text=AsyncMock()),
+        ),
+        SimpleNamespace(bot=bot, bot_data=bot_data, args=["<script>alert(1)</script>"]),
+    )
+    inv_html = inv_reply.await_args.args[0]
+    assert "<script>" not in inv_html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in inv_html
+
+    raw_token = inv_html.split("start=inv_")[1].split("</code>")[0]
+
+    # Malicious Telegram display_name & username
+    await cmd_start(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(
+                id=404,
+                username='evil"><img src=x>',
+                first_name="<script>xss</script>",
+                last_name=None,
+            ),
+            message=SimpleNamespace(
+                text=f"/start inv_{raw_token}", reply_html=AsyncMock(), reply_text=AsyncMock()
+            ),
+        ),
+        SimpleNamespace(bot=bot, bot_data=bot_data, args=[f"inv_{raw_token}"]),
+    )
+    notif_text = bot.send_message.await_args.kwargs["text"]
+    assert "<script>" not in notif_text
+    assert "<img" not in notif_text
+    assert "&lt;script&gt;" in notif_text
+
+    users_reply = AsyncMock()
+    await cmd_users(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            message=SimpleNamespace(reply_html=users_reply),
+        ),
+        SimpleNamespace(bot=bot, bot_data=bot_data, args=[]),
+    )
+    users_html = users_reply.await_args.args[0]
+    assert "<script>" not in users_html
+    assert "<img" not in users_html
+
+
+@pytest.mark.asyncio
+async def test_sqlite_posix_permissions_enforced(tmp_path: Path) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX permissions test")
+    db_dir = tmp_path / "secure_db"
+    db_path = db_dir / "health_coach.db"
+    db = Database(db_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+
+    assert (db_dir.stat().st_mode & 0o777) == 0o700
+    assert (db_path.stat().st_mode & 0o777) == 0o600
