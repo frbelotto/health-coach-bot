@@ -131,9 +131,6 @@ def build_weekly_days_keyboard(i18n: I18nLike) -> InlineKeyboardMarkup:
                 for d in range(4, 7)
             ],
             [
-                InlineKeyboardButton(
-                    i18n.button("weekly_reset_default"), callback_data="prof:wreset"
-                ),
                 InlineKeyboardButton(i18n.button("profile_back"), callback_data="prof:back"),
             ],
         ]
@@ -310,6 +307,23 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     if action == "prof":
         time_states: dict[int, int] = context.bot_data.setdefault(WEEKLY_TIME_STATES_KEY, {})
         if target == "toggle_weekly":
+            has_schedule = (
+                active_user.weekly_summary_day_of_week is not None
+                and active_user.weekly_summary_hour is not None
+                and active_user.weekly_summary_minute is not None
+            )
+            if not has_schedule:
+                time_states.pop(user.id, None)
+                await query.edit_message_text(
+                    text=i18n.msg(
+                        "profile.weekly_pick_day",
+                        current=html.escape(i18n.msg("profile.weekly_not_set")),
+                        timezone=html.escape(i18n.iana_timezone),
+                    ),
+                    parse_mode="HTML",
+                    reply_markup=build_weekly_days_keyboard(i18n),
+                )
+                return
             updated_user = await db.update_user_weekly_summary(
                 user.id,
                 enabled=not active_user.weekly_summary_enabled,
@@ -320,11 +334,16 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
         if target == "schedule":
             time_states.pop(user.id, None)
-            day_label, time_str = format_weekly_schedule_label(active_user, settings, i18n=i18n)
+            schedule = format_weekly_schedule_label(active_user, settings, i18n=i18n)
+            current_display = (
+                f"{html.escape(schedule[0])} {schedule[1]}"
+                if schedule is not None
+                else html.escape(i18n.msg("profile.weekly_not_set"))
+            )
             await query.edit_message_text(
                 text=i18n.msg(
                     "profile.weekly_pick_day",
-                    current=f"{html.escape(day_label)} {time_str}",
+                    current=current_display,
                     timezone=html.escape(i18n.iana_timezone),
                 ),
                 parse_mode="HTML",
@@ -360,6 +379,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 hour_val = int(parts[2])
                 updated_user = await db.update_user_weekly_summary(
                     user.id,
+                    enabled=True,
                     day_of_week=day_idx,
                     hour=hour_val,
                     minute=0,
@@ -367,13 +387,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             except ValueError:
                 return
             time_states.pop(user.id, None)
-            text, kb = await render_profile_message(db, settings, updated_user, i18n)
-            await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=kb)
-            return
-
-        if target == "wreset":
-            time_states.pop(user.id, None)
-            updated_user = await db.update_user_weekly_summary(user.id, reset_schedule=True)
             text, kb = await render_profile_message(db, settings, updated_user, i18n)
             await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=kb)
             return

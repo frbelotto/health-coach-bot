@@ -75,7 +75,8 @@ A private, **invite-only multi-user BYOK** (Bring Your Own Key) health assistant
 
 ## Documentation
 
-- **[Setup Guide](docs/SETUP_GUIDE.md)** — Step-by-step VPS, Tailscale Funnel, Google Cloud OAuth 2.0 (`In Production` <= 100 users), and Docker deployment instructions.
+- **[User Guide](docs/USER_GUIDE.md)** — End-user manual covering invite onboarding, `/llm` BYOK setup, `/auth`, meal/barcode logging, `/today`, `/summary`, `/profile` weekly scheduling, `/disconnect`, and `/delete_data`.
+- **[Setup & Deployment Guide](docs/SETUP_GUIDE.md)** — Step-by-step VPS, Tailscale Funnel, Google Cloud OAuth 2.0 (`In Production` <= 100 users), Docker Compose, admin operations, and backup/restore instructions.
 - **[Architecture](docs/ARCHITECTURE.md)** — Multi-tenant design, sequence diagrams, SQLite schema, security boundaries, and ADRs.
 - **[Security Policy](SECURITY.md)** — Threat model, BYOK isolation controls, operator checklist, and vulnerability reporting.
 - **[License](LICENSE)** — PolyForm Noncommercial License 1.0.0.

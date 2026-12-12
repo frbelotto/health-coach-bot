@@ -100,6 +100,18 @@ async def test_multiuser_weekly_dispatcher_schedules_isolation_and_idempotency(
     await db.update_user_weekly_summary(404, enabled=True, day_of_week=0, hour=9, minute=0)
     await db.save_user_llm_config(404, _llm_cfg())
 
+    # User 505 (Enabled=True but no day/hour/minute configured): must be skipped
+    raw_tok5, _ = await db.create_invite_token(created_by=100, label="u505")
+    await db.redeem_invite_token(raw_tok5, telegram_user_id=505, username="u505")
+    await db.update_user_locale(
+        505, language_code="en-US", language_name="English", iana_timezone="America/Sao_Paulo"
+    )
+    await db.update_user_weekly_summary(505, enabled=True)
+    await db.save_user_llm_config(505, _llm_cfg())
+    await db.save_oauth_tokens(
+        505, access_token="a505", refresh_token="r505", expires_in_seconds=3600, scope="s"
+    )
+
     monkeypatch.setattr(
         "app.telegram.jobs.get_health_range_summary",
         AsyncMock(return_value=SimpleNamespace()),
@@ -136,7 +148,7 @@ async def test_multiuser_weekly_dispatcher_schedules_isolation_and_idempotency(
     # Users 303 & 404 skipped
     assert (202, "📊 Weekly Coach Summary\n\nSummary for 202") in sent_messages
     assert any(cid == 100 and "Could not generate" in txt for cid, txt in sent_messages)
-    assert all(cid not in (303, 404) for cid, _ in sent_messages)
+    assert all(cid not in (303, 404, 505) for cid, _ in sent_messages)
 
     u100 = await db.get_user(100)
     u202 = await db.get_user(202)

@@ -195,7 +195,7 @@ class Database:
                     language_code TEXT,
                     language_name TEXT,
                     iana_timezone TEXT,
-                    weekly_summary_enabled INTEGER NOT NULL DEFAULT 1,
+                    weekly_summary_enabled INTEGER NOT NULL DEFAULT 0,
                     weekly_summary_day_of_week INTEGER CHECK (weekly_summary_day_of_week BETWEEN 0 AND 6),
                     weekly_summary_hour INTEGER CHECK (weekly_summary_hour BETWEEN 0 AND 23),
                     weekly_summary_minute INTEGER CHECK (weekly_summary_minute BETWEEN 0 AND 59),
@@ -615,7 +615,7 @@ class Database:
                 SET language_code = NULL,
                     language_name = NULL,
                     iana_timezone = NULL,
-                    weekly_summary_enabled = 1,
+                    weekly_summary_enabled = 0,
                     weekly_summary_day_of_week = NULL,
                     weekly_summary_hour = NULL,
                     weekly_summary_minute = NULL,
@@ -698,6 +698,7 @@ class Database:
         if reset_schedule:
             fields.extend(
                 [
+                    "weekly_summary_enabled = 0",
                     "weekly_summary_day_of_week = NULL",
                     "weekly_summary_hour = NULL",
                     "weekly_summary_minute = NULL",

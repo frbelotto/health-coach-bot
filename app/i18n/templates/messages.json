@@ -29,6 +29,7 @@
   "profile.account_summary": "🌐 <b>Language:</b> {language}\n🕒 <b>Timezone:</b> <code>{timezone}</code>\n📊 <b>Weekly summary:</b> {weekly_status}\n🤖 <b>AI provider:</b> {llm_status}\n❤️ <b>Google Health:</b> {oauth_status}",
   "profile.weekly_on_label": "ON ({day} at {time})",
   "profile.weekly_off_label": "OFF ({day} at {time})",
+  "profile.weekly_not_set": "OFF (not configured)",
   "profile.llm_not_set": "Not configured (/llm)",
   "profile.oauth_connected": "Connected",
   "profile.oauth_disconnected": "Not connected (/auth)",

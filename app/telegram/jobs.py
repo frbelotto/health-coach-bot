@@ -208,7 +208,14 @@ async def weekly_summary_dispatcher_job(
     tasks: list[asyncio.Future[Any] | Any] = []
 
     for user in await db.list_users():
-        if not user.weekly_summary_enabled or not user.iana_timezone or not user.language_code:
+        if (
+            not user.weekly_summary_enabled
+            or not user.iana_timezone
+            or not user.language_code
+            or user.weekly_summary_day_of_week is None
+            or user.weekly_summary_hour is None
+            or user.weekly_summary_minute is None
+        ):
             continue
         try:
             user_tz = ZoneInfo(user.iana_timezone)
@@ -221,21 +228,9 @@ async def weekly_summary_dispatcher_job(
             continue
 
         now_local = base_now.astimezone(user_tz)
-        target_day = (
-            user.weekly_summary_day_of_week
-            if user.weekly_summary_day_of_week is not None
-            else settings.weekly_summary_day_of_week
-        )
-        target_hour = (
-            user.weekly_summary_hour
-            if user.weekly_summary_hour is not None
-            else settings.weekly_summary_hour
-        )
-        target_minute = (
-            user.weekly_summary_minute
-            if user.weekly_summary_minute is not None
-            else settings.weekly_summary_minute
-        )
+        target_day = user.weekly_summary_day_of_week
+        target_hour = user.weekly_summary_hour
+        target_minute = user.weekly_summary_minute
 
         iso = now_local.isocalendar()
         week_key = f"{iso.year}-W{iso.week:02d}"

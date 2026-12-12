@@ -46,9 +46,6 @@ class Settings(BaseSettings):
     oauth_port: int = Field(default=8080)
 
     # Scheduling & Multi-user Invites
-    weekly_summary_day_of_week: int = Field(default=6, ge=0, le=6)
-    weekly_summary_hour: int = Field(default=20, ge=0, le=23)
-    weekly_summary_minute: int = Field(default=0, ge=0, le=59)
     oauth_testing_expiry_alert: bool = Field(
         default=False,
         description="Enable 6-day OAuth expiry reminders (only needed in Google Cloud Testing mode)",

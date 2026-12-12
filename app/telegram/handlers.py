@@ -1015,6 +1015,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         time_states.pop(user_id, None)
         updated_user = await db.update_user_weekly_summary(
             user_id,
+            enabled=True,
             day_of_week=day_idx,
             hour=hour_val,
             minute=min_val,

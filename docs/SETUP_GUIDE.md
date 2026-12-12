@@ -1,119 +1,234 @@
-# Setup Guide — Mini Health Coach (Multi-User BYOK)
+# Setup & Deployment Guide — Mini Health Coach (VPS + Docker + Tailscale Funnel)
 
-This guide covers deploying **Mini Health Coach** as a private, invite-only multi-user BYOK (Bring Your Own Key) service on a VPS using **Docker Compose**, **Tailscale Funnel**, and **Google Health API v4**.
+This guide covers provisioning, securing, deploying, and operating **Mini Health Coach** as a private, invite-only multi-user BYOK (Bring Your Own Key) platform (up to 100 users) on a Linux VPS.
 
----
-
-## 1. Prerequisites
-
-- A Linux VPS (e.g., Oracle Cloud Always Free ARM64/AMD64, Hetzner, or DigitalOcean) with **Docker** and **Docker Compose** installed.
-- A **Tailscale** account with Funnel enabled on your tailnet (used to expose **only** `/oauth/callback` over HTTPS without opening public firewall ports).
-- A **Telegram Bot** created via [@BotFather](https://t.me/BotFather) and your numeric Telegram ID from [@userinfobot](https://t.me/userinfobot).
-- A **Google Cloud** project with **Google Health API v4** enabled.
+> Looking for end-user instructions? See the **[User Guide](USER_GUIDE.md)**.
 
 ---
 
-## 2. Expose `/oauth/callback` with Tailscale Funnel
+## 1. Deployment Architecture & Prerequisites
 
-The FastAPI OAuth server binds strictly to `127.0.0.1:8080` on the host. Expose **only** the OAuth callback path via Tailscale Funnel (do not expose `/` or any other path):
+```text
+Telegram Users (<=100) ──► Telegram Bot API ◄──(Long Polling)──┐
+                                                               │
+Users' Browsers ──► Tailscale Funnel (/oauth/callback only) ───┼─► Docker Container (appuser 10001)
+                                                               │     • FastAPI (127.0.0.1:8080)
+Google OAuth 2.0 & Health API v4 ◄─────────────────────────────┘     • SQLite WAL + Fernet
+BYOK LLM Providers (Allowlist)  ◄────────────────────────────────────• Ephemeral /app/locales
+```
+
+### Prerequisites
+- **Linux VPS** (Ubuntu 22.04/24.04 or Debian 12+, `x86_64` or `arm64`, e.g., Oracle Cloud Always Free, Hetzner, DigitalOcean).
+- **Docker** and **Docker Compose v2** (`docker compose version`).
+- **Tailscale** installed on the VPS with **Funnel** enabled on your tailnet.
+- **Telegram Bot Token** from [@BotFather](https://t.me/BotFather) and your numeric Telegram ID from [@userinfobot](https://t.me/userinfobot).
+- **Google Cloud Project** with **Google Health API v4** enabled.
+
+> **Zero Public Firewall Ports:** Telegram uses outbound long polling, and Docker binds FastAPI strictly to `127.0.0.1:8080` on the host. Tailscale Funnel proxies HTTPS traffic **only** to `/oauth/callback`. You do not need to open ports `80`, `443`, or `8080` in your VPS firewall.
+
+---
+
+## 2. Prepare the VPS & Docker
+
+On a fresh Ubuntu/Debian VPS:
 
 ```bash
-tailscale funnel --bg --set-path /oauth/callback http://127.0.0.1:8080/oauth/callback
-tailscale funnel status
+sudo apt-get update && sudo apt-get install -y ca-certificates curl git python3
+curl -fsSL https://get.docker.com | sh
+sudo usermod -aG docker "$USER"
+# Log out and back in (or run `newgrp docker`) so group membership takes effect
+docker compose version
 ```
 
-Your callback URL will look like:
-```text
-https://<your-machine>.<your-tailnet>.ts.net/oauth/callback
-```
-
-> `/healthz` remains strictly local on `127.0.0.1:8080/healthz` for Docker healthchecks and local diagnostics.
-
----
-
-## 3. Google Cloud OAuth 2.0 (Google Health API v4)
-
-Official documentation:
-- Setup guide: https://developers.google.com/health/setup
-- Identity verification endpoint (`users.getIdentity`): https://developers.google.com/health/reference/rest/v4/users/getIdentity
-
-1. **Enable the API:**
-   - Open https://console.developers.google.com/apis/library/health.googleapis.com and enable **Google Health API**.
-2. **Create OAuth 2.0 Credentials:**
-   - Open https://console.developers.google.com/apis/credentials → **+ Create Credentials → OAuth client ID** → **Web application**.
-   - Add your Tailscale Funnel URL under **Authorized redirect URIs**:
-     `https://<your-machine>.<your-tailnet>.ts.net/oauth/callback`
-   - Copy the **Client ID** and **Client Secret**.
-3. **Consent Screen & User Cap (`In Production` vs `Testing`):**
-   - For friends & family (up to **100 unverified users** without 7-day token expiry), publish the OAuth consent screen to **In Production** (External) and leave `OAUTH_TESTING_EXPIRY_ALERT=false` in `.env`.
-   - If you keep the app in **Testing** mode, you must manually add each friend's Google account under *Test users* and tokens expire after 7 days (set `OAUTH_TESTING_EXPIRY_ALERT=true` to enable 6-day renewal reminders).
-4. **Google Health Account Linking (`ACCOUNT_NOT_LINKED`):**
-   - Each user's Google account must complete Google Health onboarding (or link in the Google Health app) before OAuth tokens are accepted.
-   - During `/oauth/callback`, the bot automatically calls [`users.getIdentity`](https://developers.google.com/health/reference/rest/v4/users/getIdentity). If Google returns `400 ACCOUNT_NOT_LINKED`, the bot revokes the temporary token immediately, stores nothing, and sends the user the `redirect_uri` link to complete Google Health onboarding first.
-
----
-
-## 4. Configure `.env`
+Clone the repository:
 
 ```bash
 git clone https://github.com/frbelotto/health-coach-bot.git
 cd health-coach-bot
+```
+
+---
+
+## 3. Configure Tailscale Funnel (`/oauth/callback` Only)
+
+1. Install and authenticate Tailscale on the VPS:
+   ```bash
+   curl -fsSL https://tailscale.com/install.sh | sh
+   sudo tailscale up
+   ```
+2. In the [Tailscale Admin Console](https://login.tailscale.com/admin/dns):
+   - Enable **MagicDNS**.
+   - Enable **HTTPS Certificates**.
+   - Ensure your ACL policy allows **Funnel** for this node (if not yet enabled, `tailscale funnel` will print a direct one-click URL to enable it).
+3. Clear any legacy Serve/Funnel rules and expose **only** `/oauth/callback`:
+   ```bash
+   tailscale serve reset
+   tailscale funnel reset
+   tailscale funnel --bg --set-path /oauth/callback http://127.0.0.1:8080/oauth/callback
+   tailscale funnel status
+   ```
+4. Note your public HTTPS callback URL:
+   ```text
+   https://<your-machine>.<your-tailnet>.ts.net/oauth/callback
+   ```
+
+> **Security check:** `/healthz` and `/oauth/start` (removed) are **not** reachable via Funnel. Only `/oauth/callback` is exposed externally.
+
+---
+
+## 4. Google Cloud OAuth 2.0 & Google Health API v4
+
+Official references:
+- Google Health API Setup: https://developers.google.com/health/setup
+- `users.getIdentity` Reference: https://developers.google.com/health/reference/rest/v4/users/getIdentity
+
+### 4.1 Enable the API & Create Credentials
+1. Open https://console.developers.google.com/apis/library/health.googleapis.com and click **Enable**.
+2. Open https://console.developers.google.com/apis/credentials → **+ Create Credentials → OAuth client ID**.
+3. Select **Web application**, name it (e.g., `Mini Health Coach`), and add your Funnel URL under **Authorized redirect URIs**:
+   ```text
+   https://<your-machine>.<your-tailnet>.ts.net/oauth/callback
+   ```
+4. Save the **Client ID** and **Client Secret**.
+
+### 4.2 Consent Screen (`In Production` vs `Testing`)
+- **Recommended (`In Production` — External, up to 100 unverified users):**
+  - Under **Google Auth Platform → Audience**, click **Publish App**.
+  - Unverified external apps support up to **100 users** without 7-day refresh token expiration. Users will see Google's *"Google hasn't verified this app"* screen and click **Advanced → Continue**.
+  - Keep `OAUTH_TESTING_EXPIRY_ALERT=false` in `.env`.
+- **Alternative (`Testing` mode):**
+  - Keep the app in **Testing**, manually add each friend's Google email under **Test users**, and set `OAUTH_TESTING_EXPIRY_ALERT=true` in `.env` so users receive 6th-day renewal reminders before their 7-day token expires.
+
+### 4.3 Requested Scopes & Account Linking
+The bot requests these 5 Google Health scopes:
+- `https://www.googleapis.com/auth/googlehealth.nutrition.writeonly`
+- `https://www.googleapis.com/auth/googlehealth.nutrition.readonly`
+- `https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly`
+- `https://www.googleapis.com/auth/googlehealth.sleep.readonly`
+- `https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly`
+
+During `/oauth/callback`, the bot calls [`users.getIdentity`](https://developers.google.com/health/reference/rest/v4/users/getIdentity). If a user's Google account has not completed Google Health onboarding (`400 ACCOUNT_NOT_LINKED`), the bot revokes the token immediately, persists nothing, and instructs the user to finish linking first.
+
+---
+
+## 5. Configure `.env`
+
+Copy `.env.example` and lock down permissions:
+
+```bash
 cp .env.example .env
 chmod 600 .env
 ```
 
-Generate a **mandatory** Fernet encryption key:
+Generate the **mandatory** Fernet encryption key:
 
 ```bash
 python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
-Edit `.env` with:
-- `TELEGRAM_BOT_TOKEN` — token from `@BotFather`
-- `ADMIN_TELEGRAM_USER_ID` — your numeric Telegram ID (`@userinfobot`)
-- `TOKEN_ENCRYPTION_KEY` — the generated Fernet key (required; startup fails fast if missing or invalid)
-- `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` — from Step 3 (`https://<your-machine>.<your-tailnet>.ts.net/oauth/callback`)
-- Optional defaults: `MAX_USERS=100`, `INVITE_TTL_DAYS=7`, `OAUTH_TESTING_EXPIRY_ALERT=false`, `WEEKLY_SUMMARY_DAY_OF_WEEK=6`, `WEEKLY_SUMMARY_HOUR=20`, `WEEKLY_SUMMARY_MINUTE=0`.
+### Environment Variable Reference
 
-> **BYOK Note:** No global LLM API keys are configured in `.env`. Each user brings their own API key in Telegram via `/llm` from the SSRF-safe allowlist (`google`, `openai`, `anthropic`, `openrouter`, `groq`, `mistral`).
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `TELEGRAM_BOT_TOKEN` | **Yes** | — | Bot token from `@BotFather`. |
+| `ADMIN_TELEGRAM_USER_ID` | **Yes** | — | Numeric Telegram ID of the administrator (`@userinfobot`). |
+| `TOKEN_ENCRYPTION_KEY` | **Yes** | — | Fernet key encrypting OAuth tokens and BYOK API keys in SQLite. Startup aborts if missing/invalid. |
+| `GOOGLE_CLIENT_ID` | **Yes** | — | Google Cloud OAuth 2.0 Web Client ID. |
+| `GOOGLE_CLIENT_SECRET` | **Yes** | — | Google Cloud OAuth 2.0 Web Client Secret. |
+| `GOOGLE_REDIRECT_URI` | **Yes** | `http://127.0.0.1:8080/oauth/callback` | Set to `https://<your-machine>.<your-tailnet>.ts.net/oauth/callback`. |
+| `OAUTH_HOST` | No | `127.0.0.1` | Set to `0.0.0.0` automatically inside `docker-compose.yml` (host port still binds `127.0.0.1:8080:8080`). |
+| `OAUTH_PORT` | No | `8080` | Local FastAPI port. |
+| `MAX_USERS` | No | `100` | Hard cap on registered users (`1..100`). |
+| `INVITE_TTL_DAYS` | No | `7` | Expiration window in days for `/invite` links (`1..30`). |
+| `OAUTH_TESTING_EXPIRY_ALERT` | No | `false` | Enable 6-day OAuth renewal alerts (only needed in Google Cloud *Testing* mode). |
+| `DRAFT_TTL_MINUTES` | No | `30` | Expiration window for unconfirmed meal drafts (`5..180`). |
+| `COACH_HISTORY_LIMIT` | No | `14` | Per-user Coach short-term memory message limit (`2..40`). |
+| `OPENFOODFACTS_USER_AGENT` | No | `MiniHealthCoach/0.1 (...)` | Descriptive `User-Agent` sent to Open Food Facts API v2. |
+
+> **No `.env` LLM or Weekly Schedule Variables:** LLM keys are configured per user via `/llm` (BYOK), and weekly summaries are opt-in per user via `/profile`.
 
 ---
 
-## 5. Start with Docker Compose & Backups
+## 6. Start, Verify & Update with Docker Compose
+
+Build and start the container:
 
 ```bash
 docker compose up -d --build
 docker compose logs -f
+```
+
+Verify network isolation and health:
+
+```bash
+# Local healthcheck on VPS (expected: {"status":"ok"})
 curl http://127.0.0.1:8080/healthz
 ```
 
-### Backups (`health-coach-data` + `TOKEN_ENCRYPTION_KEY`)
+From an external device (e.g., phone on cellular with Tailscale OFF):
+- `https://<your-machine>.<your-tailnet>.ts.net/healthz` → **404**
+- `https://<your-machine>.<your-tailnet>.ts.net/oauth/callback` → **400** (*"Missing OAuth parameters"*)
 
-Persistent state (`health_coach.db` and temporary `media_cache/`) lives in the Docker named volume `health-coach-data` mounted at `/app/data`. `/app/locales` is intentionally **ephemeral** inside the container and regenerates lazily on demand.
+### Container Security Hardening
+The image and Compose stack enforce:
+- Unprivileged runtime user `appuser` (`10001:10001`)
+- `cap_drop: [ALL]` and `no-new-privileges:true`
+- Persistent named volume `health-coach-data` mounted at `/app/data` (`health_coach.db` + `media_cache/<user_id>/`)
+- Ephemeral `/app/locales` inside the container (regenerated lazily on demand per language)
 
-> **Important:** Back up **both** `TOKEN_ENCRYPTION_KEY` (from `.env`) and the `health-coach-data` volume. Without `TOKEN_ENCRYPTION_KEY`, encrypted OAuth tokens and BYOK keys in SQLite cannot be decrypted.
-
-Example volume backup:
+### Updating to a New Version
 
 ```bash
-docker run --rm -v health-coach-data:/data -v "$(pwd)":/backup alpine \
-  tar czf /backup/health-coach-data-$(date +%F).tar.gz -C /data .
+git pull
+docker compose up -d --build
 ```
 
 ---
 
-## 6. First-Run Onboarding & User Management
+## 7. Admin Operations
 
-1. **Admin Onboarding (3 Steps):**
-   - Send `/start` to your bot on Telegram.
-   - **Step 1 (`/llm`):** Pick an AI provider (e.g., Google Gemini Free Tier) and paste your API key. The bot immediately deletes your key message from chat, validates it, and stores it encrypted.
-   - **Step 2 (Language & Timezone):** Reply in natural language (e.g., *"English, New York"* or *"Português do Brasil, São Paulo"*).
-   - **Step 3 (`/auth`):** Accept the Privacy & Non-Medical Notice and tap **Authorize with Google** to complete 1-tap OAuth via Tailscale Funnel.
-2. **Inviting Friends & Family (Admin):**
-   - `/invite [label]` — generates a single-use 7-day deep-link (`t.me/<bot>?start=inv_<token>`), capped at `MAX_USERS=100`.
-   - `/users` — lists registered users, locales, and active capacity (`X/100`).
-   - `/revoke <telegram_user_id>` — removes a member, revokes their Google token, cancels retries, wipes media, clears `BotCommandScopeChat`, and cascade-deletes all SQLite rows.
-3. **Self-Service Commands (All Users):**
-   - `/profile` — view/clear Coach profile, toggle weekly summary ON/OFF, customize weekday & `HH:MM` time in your `ZoneInfo`, update language/timezone, or open `/llm`.
-   - `/disconnect` — revoke and delete your Google Health OAuth tokens.
-   - `/delete_data` — permanently delete all your data (members are offboarded and need a new `/invite` to return; the admin keeps `role='admin'`).
+1. **Complete your own 3-step onboarding** in Telegram (`/start` → `/llm` → language/timezone → `/auth`).
+2. **Invite users:**
+   - `/invite [label]` — creates a single-use 7-day invite link (`https://t.me/<bot>?start=inv_<token>`), enforcing `MAX_USERS`.
+   - You receive a Telegram notification whenever an invite is redeemed, showing the user's identity and updated capacity (`X/100`).
+3. **List users:**
+   - `/users` — shows all registered users, roles, languages/timezones, and pending invite count.
+4. **Revoke a member:**
+   - `/revoke <telegram_user_id>` — revokes their Google OAuth token, cancels pending retries, wipes `media_cache/<user_id>/`, clears `BotCommandScopeChat`, and cascade-deletes all SQLite rows. (Admin self-revocation is blocked.)
+
+---
+
+## 8. Backup & Restore
+
+> **Critical:** Encrypted tokens and BYOK keys in SQLite **cannot** be decrypted without the exact `TOKEN_ENCRYPTION_KEY` used to write them. Always back up `.env` (or `TOKEN_ENCRYPTION_KEY`) and the `health-coach-data` volume together.
+
+**Create a backup:**
+
+```bash
+docker compose stop
+docker run --rm -v health-coach-data:/data -v "$(pwd)":/backup alpine \
+  tar czf /backup/health-coach-data-$(date +%F).tar.gz -C /data .
+docker compose start
+```
+
+**Restore a backup onto a new host:**
+
+```bash
+docker volume create health-coach-data
+docker run --rm -v health-coach-data:/data -v "$(pwd)":/backup alpine \
+  tar xzf /backup/health-coach-data-YYYY-MM-DD.tar.gz -C /data
+# Ensure .env contains the matching TOKEN_ENCRYPTION_KEY, then:
+docker compose up -d --build
+```
+
+---
+
+## 9. Operational Troubleshooting
+
+| Symptom | Cause | Resolution |
+| --- | --- | --- |
+| Startup fails: `TOKEN_ENCRYPTION_KEY is required` | Missing or invalid Fernet key in `.env` | Generate a key with `Fernet.generate_key()` and set `TOKEN_ENCRYPTION_KEY` in `.env`. |
+| `InvalidToken` / decryption error on startup or read | `TOKEN_ENCRYPTION_KEY` changed after DB creation | Restore the original `TOKEN_ENCRYPTION_KEY` or reset with `docker compose down -v` (fresh DB). |
+| `/oauth/callback` unreachable from phone | Tailscale Funnel not running or wrong path | Run `tailscale funnel status` and ensure `--set-path /oauth/callback http://127.0.0.1:8080/oauth/callback` is active. |
+| Google `redirect_uri_mismatch` | `GOOGLE_REDIRECT_URI` differs from Google Cloud Console | Match `https://<node>.ts.net/oauth/callback` identically in both `.env` and Google Cloud Credentials. |
+| Users hit 7-day OAuth expiry | Google Cloud app is still in *Testing* mode | Publish app to **In Production** (<=100 users) or set `OAUTH_TESTING_EXPIRY_ALERT=true`. |

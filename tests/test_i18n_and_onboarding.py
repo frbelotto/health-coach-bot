@@ -281,9 +281,10 @@ async def test_profile_inline_settings_and_custom_weekly_schedule(tmp_path: Path
     )
     prof_text = reply_html.await_args.args[0]
     assert "Account Settings" in prof_text
-    assert "Sun at 20:00" in prof_text
+    assert "OFF (not configured)" in prof_text
+    assert (await db.get_user(555)).weekly_summary_enabled is False  # type: ignore[union-attr]
 
-    # 2. Toggle weekly summary OFF
+    # 2. Tapping toggle_weekly without a schedule redirects to day picker
     edit_mock = AsyncMock()
     await handle_callback_query(
         SimpleNamespace(
@@ -296,10 +297,10 @@ async def test_profile_inline_settings_and_custom_weekly_schedule(tmp_path: Path
         ),
         ctx,
     )
-    assert "OFF (Sun at 20:00)" in edit_mock.await_args.kwargs["text"]
+    assert "Select the day of the week" in edit_mock.await_args.kwargs["text"]
     assert (await db.get_user(555)).weekly_summary_enabled is False  # type: ignore[union-attr]
 
-    # 3. Pick Wednesday (day=2), then send custom time 07:45 via text
+    # 3. Pick Wednesday (day=2), then send custom time 07:45 via text -> auto-enables!
     await handle_callback_query(
         SimpleNamespace(
             effective_user=SimpleNamespace(id=555),
@@ -324,29 +325,57 @@ async def test_profile_inline_settings_and_custom_weekly_schedule(tmp_path: Path
         ),
         ctx,
     )
-    assert "Wed at 07:45" in time_reply_html.await_args.args[0]
+    assert "ON (Wed at 07:45)" in time_reply_html.await_args.args[0]
     u = await db.get_user(555)
     assert u is not None
+    assert u.weekly_summary_enabled is True
     assert (u.weekly_summary_day_of_week, u.weekly_summary_hour, u.weekly_summary_minute) == (
         2,
         7,
         45,
     )
 
-    # 4. Reset schedule back to .env defaults
-    reset_edit = AsyncMock()
+    # 4. Toggle weekly summary OFF preserves chosen day/time
+    toggle_off_edit = AsyncMock()
     await handle_callback_query(
         SimpleNamespace(
             effective_user=SimpleNamespace(id=555),
             callback_query=SimpleNamespace(
-                data="prof:wreset",
+                data="prof:toggle_weekly",
                 answer=AsyncMock(),
-                edit_message_text=reset_edit,
+                edit_message_text=toggle_off_edit,
             ),
         ),
         ctx,
     )
-    assert "Sun at 20:00" in reset_edit.await_args.kwargs["text"]
+    assert "OFF (Wed at 07:45)" in toggle_off_edit.await_args.kwargs["text"]
+    u_off = await db.get_user(555)
+    assert u_off is not None and u_off.weekly_summary_enabled is False
+    assert (
+        u_off.weekly_summary_day_of_week,
+        u_off.weekly_summary_hour,
+        u_off.weekly_summary_minute,
+    ) == (
+        2,
+        7,
+        45,
+    )
+
+    # 5. Preset hour selection (prof:whour:0:9) also auto-enables
+    preset_edit = AsyncMock()
+    await handle_callback_query(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=555),
+            callback_query=SimpleNamespace(
+                data="prof:whour:0:9",
+                answer=AsyncMock(),
+                edit_message_text=preset_edit,
+            ),
+        ),
+        ctx,
+    )
+    assert "ON (Mon at 09:00)" in preset_edit.await_args.kwargs["text"]
+    assert (await db.get_user(555)).weekly_summary_enabled is True  # type: ignore[union-attr]
 
 
 @pytest.mark.asyncio
