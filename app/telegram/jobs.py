@@ -57,6 +57,17 @@ async def check_oauth_expiry_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if settings.admin_telegram_user_id <= 0:
         return
 
+    admin_user = await db.get_user(settings.admin_telegram_user_id)
+    user_i18n = (
+        i18n.for_user(
+            admin_user.language_code,
+            language_name=admin_user.language_name,
+            iana_timezone=admin_user.iana_timezone,
+        )
+        if admin_user is not None
+        else i18n.for_user("en-US")
+    )
+
     tokens = await db.get_oauth_tokens()
     if not tokens or tokens.expiry_alert_sent:
         return
@@ -68,7 +79,7 @@ async def check_oauth_expiry_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         google_url = await build_authorization_url(settings, db)
         await context.bot.send_message(
             chat_id=settings.admin_telegram_user_id,
-            text=i18n.msg(
+            text=user_i18n.msg(
                 "jobs.oauth_expiry_alert",
                 tailscale_url=html.escape(tailscale_link),
                 google_url=html.escape(google_url),
@@ -89,6 +100,17 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if settings.admin_telegram_user_id <= 0:
         return
 
+    admin_user = await db.get_user(settings.admin_telegram_user_id)
+    user_i18n = (
+        i18n.for_user(
+            admin_user.language_code,
+            language_name=admin_user.language_name,
+            iana_timezone=admin_user.iana_timezone,
+        )
+        if admin_user is not None
+        else i18n.for_user("en-US")
+    )
+
     llm_config = await db.get_user_llm_config(settings.admin_telegram_user_id)
     if llm_config is None:
         logger.info("Skipping weekly_summary_job: admin BYOK LLM is not configured.")
@@ -100,19 +122,19 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         db=db,
         gh_client=gh_client,
         telegram_user_id=settings.admin_telegram_user_id,
-        language=i18n.language_code,
-        tz=i18n.tz,
+        language=user_i18n.language_code,
+        tz=user_i18n.tz,
     )
 
     async def _run_weekly_summary(_is_retry: bool) -> None:
-        end_d = datetime.now(i18n.tz).date()
+        end_d = datetime.now(user_i18n.tz).date()
         start_d = end_d - timedelta(days=6)
         try:
             weekly_summary = await get_health_range_summary(
                 gh_client,
                 start_date=start_d,
                 end_date=end_d,
-                tz=i18n.tz,
+                tz=user_i18n.tz,
                 include_meal_details=False,
                 include_body_lookback=True,
             )
@@ -120,14 +142,14 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             await send_message_safe(
                 context.bot,
                 chat_id=settings.admin_telegram_user_id,
-                text=f"🔐 {i18n.msg(f'auth_errors.{exc.error_key}')}",
+                text=f"🔐 {user_i18n.msg(f'auth_errors.{exc.error_key}')}",
             )
             return
         summary_text = await generate_weekly_summary_text(deps, preloaded_summary=weekly_summary)
         await send_message_safe(
             context.bot,
             chat_id=settings.admin_telegram_user_id,
-            text=i18n.msg("jobs.weekly_summary_header", summary=summary_text),
+            text=user_i18n.msg("jobs.weekly_summary_header", summary=summary_text),
         )
 
     retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
@@ -137,7 +159,7 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 operation=_run_weekly_summary,
                 bot=context.bot,
                 job_queue=context.job_queue,
-                i18n=i18n,
+                i18n=user_i18n,
                 telegram_user_id=settings.admin_telegram_user_id,
                 chat_id=settings.admin_telegram_user_id,
                 task_label="weekly_summary",
@@ -149,7 +171,7 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.exception("Error in weekly summary job")
         await context.bot.send_message(
             chat_id=settings.admin_telegram_user_id,
-            text=i18n.msg("jobs.weekly_summary_error"),
+            text=user_i18n.msg("jobs.weekly_summary_error"),
         )
 
 
@@ -187,6 +209,3 @@ def register_jobs(application, settings: Settings, i18n: I18nService) -> None:
 
     job_queue.run_repeating(cleanup_stale_media_job, interval=300, first=60)
     job_queue.run_repeating(check_oauth_expiry_job, interval=6 * 3600, first=30)
-
-    if i18n.is_configured:
-        schedule_weekly_summary_job(application, settings, i18n)

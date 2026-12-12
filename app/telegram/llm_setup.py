@@ -399,6 +399,13 @@ async def handle_llm_text_input(update: Update, context: ContextTypes.DEFAULT_TY
             f"{notice}{format_llm_panel_html(candidate)}",
             reply_markup=build_llm_panel_keyboard(),
         )
+
+        # Seamlessly advance new users from Step 1 (/llm) to Step 2 (language & timezone)
+        user = await db.get_user(user_id)
+        if user is not None and (not user.language_code or not user.iana_timezone):
+            from app.telegram.onboarding import prompt_step2_language_timezone
+
+            await prompt_step2_language_timezone(update, context, user_id)
         return True
 
     if state.stage == "editing_tier" and state.tier is not None:

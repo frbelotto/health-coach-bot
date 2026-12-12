@@ -49,7 +49,6 @@ async def test_oauth_callback_escapes_xss_and_sets_security_headers(tmp_path: Pa
     settings = Settings(
         _env_file=None,
         database_path=tmp_path / "test.db",
-        i18n_config_dir=tmp_path / "i18n",
         i18n_locales_dir=tmp_path / "locales",
     )
     app = create_oauth_app(settings, db)
@@ -191,11 +190,9 @@ async def test_partial_save_failure_rolls_back_created_entries_and_sanitizes_rep
         admin_telegram_user_id=777,
         database_path=tmp_path / "test.db",
         media_cache_dir=tmp_path / "cache",
-        i18n_config_dir=tmp_path / "i18n",
         i18n_locales_dir=tmp_path / "locales",
     )
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
 
     reply_mock = AsyncMock()
     query_mock = SimpleNamespace(
@@ -250,11 +247,9 @@ def test_telegram_app_registers_expected_commands_and_onboarding_gate(tmp_path: 
         admin_telegram_user_id=555,
         token_encryption_key=TEST_FERNET_KEY,
         database_path=tmp_path / "test.db",
-        i18n_config_dir=tmp_path / "i18n",
         i18n_locales_dir=tmp_path / "locales",
     )
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
     gh_client = GoogleHealthClient(settings, db, i18n=i18n)
     app = build_telegram_application(settings, db, gh_client, i18n)
 
@@ -287,11 +282,9 @@ def _load_en_i18n(tmp_path: Path) -> tuple[Settings, I18nService]:
         admin_telegram_user_id=777,
         database_path=tmp_path / "test.db",
         media_cache_dir=tmp_path / "cache",
-        i18n_config_dir=tmp_path / "i18n",
         i18n_locales_dir=tmp_path / "locales",
     )
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
     return settings, i18n
 
 

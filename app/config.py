@@ -39,8 +39,7 @@ class Settings(BaseSettings):
     )
     database_path: Path = Field(default=Path("data/health_coach.db"))
     media_cache_dir: Path = Field(default=Path("data/media_cache"))
-    i18n_config_dir: Path = Field(default=Path("data/i18n"))
-    i18n_locales_dir: Path = Field(default=Path("data/i18n/locales"))
+    i18n_locales_dir: Path = Field(default=Path("locales"))
 
     # Local OAuth Server
     oauth_host: str = Field(default="127.0.0.1")

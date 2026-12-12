@@ -49,11 +49,9 @@ async def test_oauth_expiry_alert_fires_on_day_6_once(tmp_path: Path) -> None:
         google_client_id="client-id",
         public_base_url="https://vps.tail.ts.net",
         database_path=tmp_path / "test.db",
-        i18n_config_dir=tmp_path / "i18n",
         i18n_locales_dir=tmp_path / "locales",
     )
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
     bot_mock = SimpleNamespace(send_message=AsyncMock())
     ctx = SimpleNamespace(
         bot=bot_mock,

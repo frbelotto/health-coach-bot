@@ -90,14 +90,12 @@ async def test_llm_full_chat_flow_customize_reset_and_remove(
         admin_telegram_user_id=100,
         token_encryption_key=TEST_FERNET_KEY,
         database_path=tmp_path / "test.db",
-        i18n_config_dir=tmp_path / "i18n",
         i18n_locales_dir=tmp_path / "locales",
     )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
 
     bot_data = {"settings": settings, "db": db, "i18n": i18n}
     ctx = SimpleNamespace(bot_data=bot_data, args=[])
@@ -150,7 +148,7 @@ async def test_llm_full_chat_flow_customize_reset_and_remove(
     )
     assert handled is True
     delete_mock.assert_awaited_once()
-    saved_panel = key_reply_html.await_args.args[0]
+    saved_panel = key_reply_html.await_args_list[0].args[0]
     assert mask_api_key(raw_key) in saved_panel
     assert raw_key not in saved_panel
 

@@ -64,7 +64,6 @@ def _make_settings(tmp_path: Path) -> Settings:
         gemini_api_key="test-key",
         database_path=tmp_path / "health_coach.db",
         media_cache_dir=tmp_path / "media_cache",
-        i18n_config_dir=tmp_path / "i18n",
         i18n_locales_dir=tmp_path / "locales",
     )
 
@@ -340,8 +339,7 @@ async def test_barcode_handlers_unauthorized_and_zero_llm_caption_flow(
     await db.init()
     await db.ensure_admin_user(555)
     await db.save_user_llm_config(555, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
 
     bot_data: dict[str, Any] = {"settings": settings, "db": db, "i18n": i18n}
     ctx = SimpleNamespace(bot_data=bot_data, args=[])
@@ -409,8 +407,7 @@ async def test_barcode_two_step_with_consumption_text_and_image_document(
     await db.init()
     await db.ensure_admin_user(555)
     await db.save_user_llm_config(555, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
 
     bot_data: dict[str, Any] = {"settings": settings, "db": db, "i18n": i18n}
     ctx = SimpleNamespace(bot_data=bot_data, args=["ate", "half"])
@@ -482,8 +479,7 @@ async def test_barcode_error_branches_and_expired_pending_fallback(
     await db.init()
     await db.ensure_admin_user(555)
     await db.save_user_llm_config(555, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
 
     bot_data: dict[str, Any] = {"settings": settings, "db": db, "i18n": i18n}
     ctx = SimpleNamespace(bot_data=bot_data)
@@ -600,7 +596,7 @@ def test_analyzer_prompt_includes_nutrition_label_and_reference_rules() -> None:
 
 def test_telegram_html_validation_and_catalog_fallback(tmp_path: Path) -> None:
     """Validate all base HTML templates and verify malformed LLM HTML falls back to English."""
-    i18n = I18nService(tmp_path / "i18n", tmp_path / "locales")
+    i18n = I18nService(tmp_path / "locales")
     for key, base_text in i18n._base_messages.items():  # noqa: SLF001
         if key == "auth.code_usage":
             continue  # Plain-text placeholder <oauth_code>
@@ -673,8 +669,7 @@ async def test_barcode_reply_html_safe_falls_back_to_plain_text_on_bad_request(
     await db.init()
     await db.ensure_admin_user(555)
     await db.save_user_llm_config(555, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
 
     monkeypatch.setattr(
         "app.telegram.handlers.fetch_openfoodfacts_product",
@@ -728,7 +723,7 @@ async def test_localized_barcode_pt_br_replies_and_found_preview(
     await db.init()
     await db.ensure_admin_user(555)
     await db.save_user_llm_config(555, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    i18n = I18nService(settings.i18n_locales_dir)
 
     pt_buttons = {k: f"[pt-BR] {v}" for k, v in i18n._base_buttons.items()}  # noqa: SLF001
     pt_commands = {k: f"[pt-BR] {v}" for k, v in i18n._base_commands.items()}  # noqa: SLF001
@@ -763,12 +758,18 @@ async def test_localized_barcode_pt_br_replies_and_found_preview(
             ),
         }
     )
-    await i18n.complete_onboarding(
-        settings,
+    await i18n.ensure_locale(
         language_code="pt-BR",
         language_name="Português (Brasil)",
         iana_timezone="America/Sao_Paulo",
+        llm_config=TEST_LLM_CONFIG,
         translator=AsyncMock(return_value=(pt_buttons, pt_commands, pt_messages)),
+    )
+    await db.update_user_locale(
+        555,
+        language_code="pt-BR",
+        language_name="Português (Brasil)",
+        iana_timezone="America/Sao_Paulo",
     )
 
     png_file = SimpleNamespace(

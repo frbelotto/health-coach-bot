@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import aiosqlite
 from cryptography.fernet import Fernet, InvalidToken
@@ -621,6 +622,91 @@ class Database:
             )
             await conn.commit()
         return paths
+
+    async def update_user_locale(
+        self,
+        telegram_user_id: int,
+        *,
+        language_code: str,
+        language_name: str,
+        iana_timezone: str,
+    ) -> UserRecord:
+        """Persist a user's preferred language and validated IANA timezone."""
+        ZoneInfo(iana_timezone)
+        now = _iso(_utc_now())
+        async with self._connect() as conn:
+            await conn.execute(
+                """
+                UPDATE users
+                SET language_code = ?,
+                    language_name = ?,
+                    iana_timezone = ?,
+                    updated_at = ?
+                WHERE telegram_user_id = ?
+                """,
+                (
+                    language_code.strip(),
+                    language_name.strip(),
+                    iana_timezone.strip(),
+                    now,
+                    telegram_user_id,
+                ),
+            )
+            await conn.commit()
+        user = await self.get_user(telegram_user_id)
+        assert user is not None
+        return user
+
+    async def update_user_weekly_summary(
+        self,
+        telegram_user_id: int,
+        *,
+        enabled: bool | None = None,
+        day_of_week: int | None = None,
+        hour: int | None = None,
+        minute: int | None = None,
+        reset_schedule: bool = False,
+    ) -> UserRecord:
+        """Update per-user weekly summary toggle and/or custom local day and time."""
+        fields: list[str] = ["updated_at = ?"]
+        values: list[Any] = [_iso(_utc_now())]
+
+        if enabled is not None:
+            fields.append("weekly_summary_enabled = ?")
+            values.append(1 if enabled else 0)
+        if reset_schedule:
+            fields.extend(
+                [
+                    "weekly_summary_day_of_week = NULL",
+                    "weekly_summary_hour = NULL",
+                    "weekly_summary_minute = NULL",
+                ]
+            )
+        else:
+            if day_of_week is not None:
+                if not 0 <= day_of_week <= 6:
+                    raise ValueError("day_of_week must be between 0 and 6.")
+                fields.append("weekly_summary_day_of_week = ?")
+                values.append(day_of_week)
+            if hour is not None:
+                if not 0 <= hour <= 23:
+                    raise ValueError("hour must be between 0 and 23.")
+                fields.append("weekly_summary_hour = ?")
+                values.append(hour)
+            if minute is not None:
+                if not 0 <= minute <= 59:
+                    raise ValueError("minute must be between 0 and 59.")
+                fields.append("weekly_summary_minute = ?")
+                values.append(minute)
+
+        values.append(telegram_user_id)
+        sql = f"UPDATE users SET {', '.join(fields)} WHERE telegram_user_id = ?"
+        async with self._connect() as conn:
+            await conn.execute(sql, values)
+            await conn.commit()
+        user = await self.get_user(telegram_user_id)
+        assert user is not None
+        return user
 
     # ------------------------------------------------------------------
     # Per-user BYOK LLM Config

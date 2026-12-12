@@ -5,7 +5,7 @@ import logging
 import re
 from typing import TYPE_CHECKING, Any
 
-from telegram import BotCommand, BotCommandScopeChat, Update
+from telegram import BotCommandScopeChat, Update
 from telegram.ext import ContextTypes
 
 from app.config import Settings
@@ -13,19 +13,13 @@ from app.db import Database, UserRecord
 from app.telegram.media import cleanup_media_files as _cleanup_media_files
 
 if TYPE_CHECKING:
-    from app.i18n.service import I18nService
+    from app.i18n.service import I18nService, UserI18nView
     from app.telegram.retry_queue import RetryQueueService
 
 logger = logging.getLogger(__name__)
 
 INVITE_START_PREFIX = "inv_"
 _START_INVITE_RE = re.compile(r"^/start(?:@\w+)?\s+inv_([^\s]+)\s*$", re.IGNORECASE)
-
-ADMIN_EXTRA_COMMANDS: tuple[tuple[str, str], ...] = (
-    ("invite", "Generate a 7-day single-use invite link"),
-    ("users", "List active users and capacity"),
-    ("revoke", "Revoke a user's access and purge their data"),
-)
 
 
 def extract_invite_token(text_or_args: str | list[str] | None) -> str | None:
@@ -87,16 +81,12 @@ async def sync_user_commands(
     telegram_user_id: int,
     *,
     is_admin_user: bool,
-    i18n: I18nService,
+    i18n: I18nService | UserI18nView,
 ) -> None:
     """Register per-user BotCommandScopeChat menu, exposing admin commands only to the admin."""
     if not hasattr(bot, "set_my_commands"):
         return
-    commands = list(i18n.bot_commands())
-    if is_admin_user:
-        commands.extend(
-            BotCommand(command=cmd, description=desc[:256]) for cmd, desc in ADMIN_EXTRA_COMMANDS
-        )
+    commands = i18n.bot_commands(is_admin=is_admin_user)
     try:
         await bot.set_my_commands(
             commands,

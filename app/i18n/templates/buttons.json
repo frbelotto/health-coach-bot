@@ -5,5 +5,19 @@
   "cancel": "❌ Cancel",
   "undo": "↩️ Undo",
   "retry_now": "🔄 Try again now",
-  "cancel_retry": "❌ Cancel retry"
+  "cancel_retry": "❌ Cancel retry",
+  "profile_lang_tz": "🌐 Language & Timezone",
+  "profile_weekly_on": "📊 Weekly Summary: ON",
+  "profile_weekly_off": "📊 Weekly Summary: OFF",
+  "profile_weekly_schedule": "🗓️ Weekly Schedule",
+  "profile_llm": "🤖 AI Provider (/llm)",
+  "profile_back": "⬅️ Back to Profile",
+  "weekly_reset_default": "↩️ Default Schedule",
+  "day_0": "Mon",
+  "day_1": "Tue",
+  "day_2": "Wed",
+  "day_3": "Thu",
+  "day_4": "Fri",
+  "day_5": "Sat",
+  "day_6": "Sun"
 }

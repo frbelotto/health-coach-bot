@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 
 import uvicorn
@@ -40,7 +39,6 @@ from app.telegram.llm_setup import cmd_llm
 from app.telegram.onboarding import (
     handle_onboarding_callback,
     handle_onboarding_message,
-    run_startup_locale_regeneration,
 )
 from app.telegram.retry_queue import RetryQueueService
 
@@ -120,8 +118,7 @@ async def run() -> None:
             "TOKEN_ENCRYPTION_KEY is required in .env to encrypt tokens and API keys at rest."
         )
 
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
 
     try:
         db = Database(settings.database_path, encryption_key)
@@ -156,14 +153,10 @@ async def run() -> None:
         await tg_app.start()
         await updater.start_polling(drop_pending_updates=True)
 
-        regen_task = asyncio.create_task(run_startup_locale_regeneration(tg_app, settings, i18n))
         try:
             await oauth_server.serve()
         finally:
             logger.info("Shutting down Mini Health Coach...")
-            regen_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await regen_task
             await updater.stop()
             await tg_app.stop()
             await gh_client.close()

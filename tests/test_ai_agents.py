@@ -240,8 +240,7 @@ async def test_analyzer_and_refine_with_user_profile_context_and_coach_tip(
 
 def test_format_meal_preview_escapes_coach_tip_and_omits_when_empty(tmp_path: Path) -> None:
     """Verify format_meal_preview renders escaped coach_tip and omits empty/blank tips."""
-    i18n = I18nService(tmp_path / "i18n", tmp_path / "locales")
-    i18n.load()
+    i18n = I18nService(tmp_path / "locales")
     tz = ZoneInfo("America/Sao_Paulo")
     items = [
         MealItem(

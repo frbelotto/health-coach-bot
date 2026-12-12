@@ -17,13 +17,14 @@ from app.ai.factory import build_model
 from app.ai.providers import AllowedProvider, KeyValidationStatus, UserLLMConfig
 from app.config import Settings
 from app.db import Database, hash_invite_token
-from app.i18n.service import I18nService
+from app.i18n.service import I18nService, normalize_language_code
 from app.telegram.admin import cmd_invite, cmd_revoke, cmd_users
 from app.telegram.callbacks import handle_callback_query
+from app.telegram.formatters import format_profile
 from app.telegram.handlers import cmd_profile, cmd_start, cmd_today, handle_text
 from app.telegram.llm_setup import handle_llm_callback, handle_llm_text_input
-from app.telegram.onboarding import handle_onboarding_message
-from tests.conftest import TEST_FERNET_KEY
+from app.telegram.onboarding import get_user_onboarding_state, handle_onboarding_message
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
 
 
 def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
@@ -34,7 +35,6 @@ def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
         "token_encryption_key": TEST_FERNET_KEY,
         "database_path": tmp_path / "health_coach.db",
         "media_cache_dir": tmp_path / "media_cache",
-        "i18n_config_dir": tmp_path / "i18n",
         "i18n_locales_dir": tmp_path / "locales",
         "invite_ttl_days": 7,
         "max_users": 100,
@@ -119,8 +119,7 @@ async def test_stranger_is_silently_rejected_across_all_surfaces(tmp_path: Path)
     await db.init()
     await db.ensure_admin_user(100)
 
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
     bot = _make_bot_mock()
     bot_data = {"settings": settings, "db": db, "i18n": i18n, "gh_client": SimpleNamespace()}
 
@@ -184,8 +183,7 @@ async def test_member_cannot_escalate_to_admin_commands(tmp_path: Path) -> None:
     raw_token, _ = await db.create_invite_token(created_by=100, ttl_days=7)
     await db.redeem_invite_token(raw_token, telegram_user_id=202, username="member")
 
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
     bot = _make_bot_mock()
     bot_data = {"settings": settings, "db": db, "i18n": i18n}
 
@@ -213,8 +211,7 @@ async def test_admin_cannot_self_revoke(tmp_path: Path) -> None:
     await db.init()
     await db.ensure_admin_user(100)
 
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
     reply_text = AsyncMock()
     admin_update = SimpleNamespace(
         effective_user=SimpleNamespace(id=100),
@@ -257,8 +254,7 @@ async def test_invite_token_stores_only_sha256_hash_and_uniform_error_oracle(
     assert len(stored_hashes[0]) == 64
 
     # Uniform error responses for forged, used, and expired tokens (anti-oracle)
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
     bot = _make_bot_mock()
     bot_data = {"settings": settings, "db": db, "i18n": i18n}
 
@@ -324,8 +320,7 @@ async def test_concurrent_invite_redemption_race_and_capacity_cap(tmp_path: Path
     assert await db.count_users() == 3
 
     # /invite refuses generation when capacity is full
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
     reply_html = AsyncMock()
     admin_update = SimpleNamespace(
         effective_user=SimpleNamespace(id=100),
@@ -406,8 +401,7 @@ async def test_cascade_purge_and_cross_tenant_idor_protection(tmp_path: Path) ->
     await db.save_coach_messages_json(202, '[{"msg": "B"}]')
 
     # Cross-user callback IDOR: User B tries toggle/save/cancel/undo against User A's resources
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
     gh_mock = SimpleNamespace(
         create_nutrition_log=AsyncMock(),
         create_hydration_log=AsyncMock(),
@@ -479,8 +473,7 @@ async def test_html_xss_escaping_in_invite_users_and_admin_notifications(tmp_pat
     await db.init()
     await db.ensure_admin_user(100, username="admin", display_name="Admin")
 
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
     bot = _make_bot_mock()
     bot_data = {"settings": settings, "db": db, "i18n": i18n}
 
@@ -637,7 +630,8 @@ async def test_byok_key_encrypted_at_rest_deleted_from_chat_and_never_logged(
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
-    ctx = SimpleNamespace(bot_data={"settings": settings, "db": db})
+    i18n = I18nService(settings.i18n_locales_dir)
+    ctx = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
 
     await handle_llm_callback(
         SimpleNamespace(
@@ -740,3 +734,112 @@ async def test_cross_user_llm_callback_cannot_modify_other_user_config(tmp_path:
     still_a = await db.get_user_llm_config(100)
     assert still_a is not None
     assert still_a.api_key.get_secret_value() == "AIzaUserAKey11111111"
+
+
+# ------------------------------------------------------------------
+# 6. Slice 3 — Locale Path Traversal, Cross-User Profile/Onboarding & XSS
+# ------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_language_code_path_traversal_is_blocked(tmp_path: Path) -> None:
+    locales_dir = tmp_path / "locales"
+    i18n = I18nService(locales_dir)
+
+    for bad_lang in (
+        "../../etc/passwd",
+        "../data",
+        "pt-BR/../../x",
+        "pt BR",
+        "pt\x00BR",
+        ".hidden",
+        "",
+    ):
+        with pytest.raises(ValueError):
+            normalize_language_code(bad_lang)
+        with pytest.raises(ValueError):
+            i18n.locale_dir_for(bad_lang)
+        with pytest.raises(ValueError):
+            await i18n.ensure_locale(
+                bad_lang,
+                language_name="Evil",
+                iana_timezone="UTC",
+                llm_config=TEST_LLM_CONFIG,
+                translator=AsyncMock(),
+            )
+        # for_user defensively falls back to en-US without reading outside locales_dir
+        view = i18n.for_user(bad_lang)
+        assert view.language_code == "en-US"
+
+
+@pytest.mark.asyncio
+async def test_cross_user_profile_and_onboarding_callbacks_are_isolated(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    await db.update_user_locale(
+        100,
+        language_code="en-US",
+        language_name="English",
+        iana_timezone="America/Sao_Paulo",
+    )
+
+    t_b, _ = await db.create_invite_token(created_by=100)
+    await db.redeem_invite_token(t_b, telegram_user_id=202)
+    await db.update_user_locale(
+        202,
+        language_code="en-US",
+        language_name="English",
+        iana_timezone="Europe/London",
+    )
+
+    i18n = I18nService(settings.i18n_locales_dir)
+    ctx = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
+
+    # User 202 changes their own schedule; User 100 must remain untouched
+    await handle_callback_query(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=202),
+            callback_query=SimpleNamespace(
+                data="prof:whour:3:11",
+                answer=AsyncMock(),
+                edit_message_text=AsyncMock(),
+            ),
+        ),
+        ctx,
+    )
+    user_100 = await db.get_user(100)
+    user_202 = await db.get_user(202)
+    assert user_100 is not None and user_202 is not None
+    assert user_100.weekly_summary_day_of_week is None
+    assert user_202.weekly_summary_day_of_week == 3
+    assert user_202.weekly_summary_hour == 11
+
+    # User 202's onboarding state is isolated from User 100
+    state_100 = get_user_onboarding_state(ctx, 100)
+    state_202 = get_user_onboarding_state(ctx, 202)
+    state_100.stage = "awaiting_confirmation"
+    state_100.language_code = "pt-BR"
+    assert state_202.stage == "idle"
+    assert state_202.language_code is None
+
+
+@pytest.mark.asyncio
+async def test_profile_rendering_escapes_malicious_html(tmp_path: Path) -> None:
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    user = await db.ensure_admin_user(100)
+    profile = await db.upsert_user_profile(
+        100,
+        goal="<script>alert(1)</script>",
+        dietary_preferences='<img src=x onerror="alert(2)">',
+        restrictions="<b>peanuts</b>",
+        notes="test & <tag>",
+    )
+    i18n = I18nService(tmp_path / "locales")
+    rendered = format_profile(profile, i18n=i18n, user=user)
+    assert "<script>" not in rendered
+    assert "<img" not in rendered
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered
+    assert "&lt;img src=x onerror=&quot;alert(2)&quot;&gt;" in rendered

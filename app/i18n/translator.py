@@ -34,7 +34,7 @@ Strict rules:
 - Keep the exact `key` string unchanged for every entry and return every single key provided in the input.
 - Use natural, idiomatic, typo-free UI phrasing. Keep inline `buttons` concise and action-oriented.
 - Preserve ALL Python `.format(...)` placeholders (such as `{status}`, `{calories}`, `{title}`, `{rollback_note}`) EXACTLY as written — do NOT translate or rename placeholder keys inside `{...}`.
-- Preserve ALL literal Telegram slash commands (`/start`, `/barcode`, `/auth`, `/authcode`, `/today`, `/summary`, `/profile`, `/profile clear`) verbatim.
+- Preserve ALL literal Telegram slash commands (`/start`, `/barcode`, `/today`, `/summary`, `/profile`, `/profile clear`, `/llm`, `/auth`, `/disconnect`, `/delete_data`, `/invite`, `/users`, `/revoke`) verbatim.
 - Preserve ALL Telegram HTML tags (`<b>`, `</b>`, `<i>`, `</i>`, `<code>`, `</code>`, `<a href="...">`, `</a>`) and emojis intact.
 - NEVER convert HTML `<a href="...">...</a>` tags into Markdown `[label](url)` links, and ensure every opening HTML tag is properly closed with matching `>` and `</tag>`.
 - Use actual newline characters for line breaks — NEVER double-escape newlines or quotes as literal `\\n` or `\\"`.

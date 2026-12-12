@@ -32,7 +32,6 @@ def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
         "token_encryption_key": TEST_FERNET_KEY,
         "database_path": tmp_path / "health_coach.db",
         "media_cache_dir": tmp_path / "media_cache",
-        "i18n_config_dir": tmp_path / "i18n",
         "i18n_locales_dir": tmp_path / "locales",
         "invite_ttl_days": 7,
         "max_users": 100,
@@ -74,8 +73,7 @@ async def test_invite_redemption_notifies_admin_and_lists_in_users(tmp_path: Pat
     await db.init()
     await db.ensure_admin_user(100, username="admin_user", display_name="Admin")
 
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
     bot = _make_bot_mock()
     bot_data = {"settings": settings, "db": db, "i18n": i18n}
 
@@ -160,9 +158,7 @@ async def test_invite_redemption_works_during_group_minus_one_gate(tmp_path: Pat
     await db.ensure_admin_user(100)
     raw_token, _ = await db.create_invite_token(created_by=100, label="GateTest", ttl_days=7)
 
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
-    assert not i18n.is_ready
+    i18n = I18nService(settings.i18n_locales_dir)
 
     bot = _make_bot_mock()
     reply_html = AsyncMock()
@@ -187,8 +183,7 @@ async def test_invite_redemption_works_during_group_minus_one_gate(tmp_path: Pat
 @pytest.mark.asyncio
 async def test_bot_command_scope_chat_isolates_admin_commands(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
     bot = _make_bot_mock()
 
     await sync_user_commands(bot, 100, is_admin_user=True, i18n=i18n)
@@ -226,8 +221,7 @@ async def test_revoke_purges_user_retries_media_and_clears_commands(tmp_path: Pa
     )
 
     retry_queue = RetryQueueService()
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
     bot = _make_bot_mock()
 
     # Queue a retry task for user 202

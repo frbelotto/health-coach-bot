@@ -55,7 +55,6 @@ def _make_settings(tmp_path: Path) -> Settings:
         token_encryption_key=TEST_FERNET_KEY,
         database_path=tmp_path / "test.db",
         media_cache_dir=tmp_path / "media_cache",
-        i18n_config_dir=tmp_path / "i18n",
         i18n_locales_dir=tmp_path / "i18n" / "locales",
     )
 
@@ -132,8 +131,7 @@ async def env_bundle(tmp_path: Path):
     await db.init()
     await db.ensure_admin_user(555)
     await db.save_user_llm_config(555, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
     bot, job_queue, gh_client = FakeBot(), FakeJobQueue(), SimpleNamespace()
     retry_queue = RetryQueueService(rng=random.Random(42))
     bot_data = {

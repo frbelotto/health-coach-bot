@@ -10,23 +10,31 @@ from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from app.ai.models import MealAnalysisResult
+from app.ai.providers import PROVIDER_PRESETS
 from app.config import Settings
-from app.db import Database
+from app.db import Database, UserRecord
 from app.google_health.client import GoogleHealthAPIError, GoogleHealthAuthError, GoogleHealthClient
 from app.google_health.models import (
     build_hydration_log_payload,
     build_nutrition_log_payload,
 )
 from app.google_health.queries import get_today_meal_context
-from app.i18n.service import I18nService
+from app.i18n.service import I18nService, UserI18nView
 from app.telegram.admin import get_authorized_user
-from app.telegram.formatters import format_meal_preview, format_post_save_daily_totals
+from app.telegram.formatters import (
+    format_meal_preview,
+    format_post_save_daily_totals,
+    format_profile,
+    format_weekly_schedule_label,
+)
 from app.telegram.media import cleanup_media_files as _cleanup_media_files
 
 if TYPE_CHECKING:
     from app.telegram.retry_queue import RetryQueueService
 
 logger = logging.getLogger(__name__)
+I18nLike = I18nService | UserI18nView
+WEEKLY_TIME_STATES_KEY = "weekly_time_states"
 
 
 async def answer_callback_safe(
@@ -49,7 +57,7 @@ def build_draft_keyboard(
     draft_id: int,
     granularity_mode: str,
     has_multiple_items: bool,
-    i18n: I18nService,
+    i18n: I18nLike,
 ) -> InlineKeyboardMarkup:
     """Build the inline keyboard for confirming, toggling granularity, or cancelling a meal draft."""
     buttons: list[list[InlineKeyboardButton]] = [
@@ -68,12 +76,97 @@ def build_draft_keyboard(
     return InlineKeyboardMarkup(buttons)
 
 
-def build_undo_keyboard(entry_ids: list[int], i18n: I18nService) -> InlineKeyboardMarkup:
+def build_undo_keyboard(entry_ids: list[int], i18n: I18nLike) -> InlineKeyboardMarkup:
     """Build the inline Undo keyboard for recently logged entries."""
     joined = ",".join(str(eid) for eid in entry_ids)
     return InlineKeyboardMarkup(
         [[InlineKeyboardButton(i18n.button("undo"), callback_data=f"undo:{joined}")]]
     )
+
+
+def build_profile_keyboard(user: UserRecord, *, i18n: I18nLike) -> InlineKeyboardMarkup:
+    """Build the inline account-settings keyboard attached to /profile."""
+    weekly_btn = (
+        i18n.button("profile_weekly_on")
+        if user.weekly_summary_enabled
+        else i18n.button("profile_weekly_off")
+    )
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(i18n.button("profile_lang_tz"), callback_data="prof:lang_tz"),
+                InlineKeyboardButton(weekly_btn, callback_data="prof:toggle_weekly"),
+            ],
+            [
+                InlineKeyboardButton(
+                    i18n.button("profile_weekly_schedule"), callback_data="prof:schedule"
+                ),
+                InlineKeyboardButton(i18n.button("profile_llm"), callback_data="prof:llm"),
+            ],
+        ]
+    )
+
+
+def build_weekly_days_keyboard(i18n: I18nLike) -> InlineKeyboardMarkup:
+    """Build day-of-week selector buttons for custom weekly summary scheduling."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(i18n.button(f"day_{d}"), callback_data=f"prof:wday:{d}")
+                for d in range(4)
+            ],
+            [
+                InlineKeyboardButton(i18n.button(f"day_{d}"), callback_data=f"prof:wday:{d}")
+                for d in range(4, 7)
+            ],
+            [
+                InlineKeyboardButton(
+                    i18n.button("weekly_reset_default"), callback_data="prof:wreset"
+                ),
+                InlineKeyboardButton(i18n.button("profile_back"), callback_data="prof:back"),
+            ],
+        ]
+    )
+
+
+def build_weekly_hours_keyboard(day: int, i18n: I18nLike) -> InlineKeyboardMarkup:
+    """Build preset hour buttons for a chosen weekly summary day."""
+    preset_hours = (7, 8, 9, 12, 18, 19, 20, 21, 22)
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(f"{h:02d}:00", callback_data=f"prof:whour:{day}:{h}")
+            for h in preset_hours[idx : idx + 3]
+        ]
+        for idx in range(0, len(preset_hours), 3)
+    ]
+    rows.append([InlineKeyboardButton(i18n.button("profile_back"), callback_data="prof:back")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def render_profile_message(
+    db: Database,
+    settings: Settings,
+    user: UserRecord,
+    i18n: I18nLike,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build localized /profile HTML and inline settings keyboard for a user."""
+    profile = await db.get_user_profile(user.telegram_user_id)
+    llm_cfg = await db.get_user_llm_config(user.telegram_user_id)
+    llm_label = (
+        f"{PROVIDER_PRESETS[llm_cfg.provider].display_name} ({llm_cfg.masked_api_key})"
+        if llm_cfg is not None
+        else None
+    )
+    has_oauth = (await db.get_oauth_tokens()) is not None
+    text = format_profile(
+        profile,
+        i18n=i18n,
+        user=user,
+        settings=settings,
+        llm_provider_label=llm_label,
+        has_oauth=has_oauth,
+    )
+    return text, build_profile_keyboard(user, i18n=i18n)
 
 
 async def _rollback_created_entries(
@@ -110,14 +203,22 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     settings: Settings = context.bot_data["settings"]
     db: Database = context.bot_data["db"]
-    gh_client: GoogleHealthClient = context.bot_data["gh_client"]
-    i18n: I18nService = context.bot_data["i18n"]
+    gh_client: GoogleHealthClient | None = context.bot_data.get("gh_client")
+    i18n_service: I18nService = context.bot_data["i18n"]
 
     user = update.effective_user
     active_user = await get_authorized_user(update, db)
     if not user or active_user is None:
-        await answer_callback_safe(query, i18n.msg("callbacks.unauthorized"), show_alert=True)
+        await answer_callback_safe(
+            query, i18n_service.msg("callbacks.unauthorized"), show_alert=True
+        )
         return
+
+    i18n: UserI18nView | I18nService = i18n_service.for_user(
+        active_user.language_code,
+        language_name=active_user.language_name,
+        iana_timezone=active_user.iana_timezone,
+    )
 
     if query.data.startswith("llm:"):
         from app.telegram.llm_setup import handle_llm_callback
@@ -128,6 +229,120 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     await answer_callback_safe(query)
     action, _, target = query.data.partition(":")
     logger.info("Callback action=%s target=%s (user=%s)", action, target, user.id)
+
+    if action == "prof":
+        time_states: dict[int, int] = context.bot_data.setdefault(WEEKLY_TIME_STATES_KEY, {})
+        if target == "toggle_weekly":
+            updated_user = await db.update_user_weekly_summary(
+                user.id,
+                enabled=not active_user.weekly_summary_enabled,
+            )
+            text, kb = await render_profile_message(db, settings, updated_user, i18n)
+            await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=kb)
+            return
+
+        if target == "schedule":
+            time_states.pop(user.id, None)
+            day_label, time_str = format_weekly_schedule_label(active_user, settings, i18n=i18n)
+            await query.edit_message_text(
+                text=i18n.msg(
+                    "profile.weekly_pick_day",
+                    current=f"{html.escape(day_label)} {time_str}",
+                    timezone=html.escape(i18n.iana_timezone),
+                ),
+                parse_mode="HTML",
+                reply_markup=build_weekly_days_keyboard(i18n),
+            )
+            return
+
+        if target.startswith("wday:"):
+            try:
+                day_idx = int(target.split(":", 1)[1])
+                if not 0 <= day_idx <= 6:
+                    raise ValueError
+            except ValueError:
+                return
+            time_states[user.id] = day_idx
+            await query.edit_message_text(
+                text=i18n.msg(
+                    "profile.weekly_pick_hour",
+                    day=html.escape(i18n.button(f"day_{day_idx}")),
+                    timezone=html.escape(i18n.iana_timezone),
+                ),
+                parse_mode="HTML",
+                reply_markup=build_weekly_hours_keyboard(day_idx, i18n),
+            )
+            return
+
+        if target.startswith("whour:"):
+            parts = target.split(":")
+            if len(parts) != 3:
+                return
+            try:
+                day_idx = int(parts[1])
+                hour_val = int(parts[2])
+                updated_user = await db.update_user_weekly_summary(
+                    user.id,
+                    day_of_week=day_idx,
+                    hour=hour_val,
+                    minute=0,
+                )
+            except ValueError:
+                return
+            time_states.pop(user.id, None)
+            text, kb = await render_profile_message(db, settings, updated_user, i18n)
+            await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=kb)
+            return
+
+        if target == "wreset":
+            time_states.pop(user.id, None)
+            updated_user = await db.update_user_weekly_summary(user.id, reset_schedule=True)
+            text, kb = await render_profile_message(db, settings, updated_user, i18n)
+            await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=kb)
+            return
+
+        if target == "lang_tz":
+            time_states.pop(user.id, None)
+            if await db.get_user_llm_config(user.id) is None:
+                await query.edit_message_text(text=i18n.msg("llm.not_configured"))
+                return
+            from app.telegram.onboarding import start_locale_reconfiguration
+
+            start_locale_reconfiguration(context, user.id)
+            await query.edit_message_text(
+                text=i18n.msg("profile.lang_tz_prompt"),
+                parse_mode="HTML",
+            )
+            return
+
+        if target == "llm":
+            time_states.pop(user.id, None)
+            from app.telegram.llm_setup import (
+                build_llm_panel_keyboard,
+                build_provider_selection_keyboard,
+                format_llm_panel_html,
+            )
+
+            existing_llm = await db.get_user_llm_config(user.id)
+            if existing_llm is None:
+                await query.edit_message_text(
+                    text="🤖 <b>Configure Your AI Provider (BYOK)</b>\n\nSelect an official cloud provider below:",
+                    parse_mode="HTML",
+                    reply_markup=build_provider_selection_keyboard(show_back=False),
+                )
+            else:
+                await query.edit_message_text(
+                    text=format_llm_panel_html(existing_llm),
+                    parse_mode="HTML",
+                    reply_markup=build_llm_panel_keyboard(),
+                )
+            return
+
+        if target == "back":
+            time_states.pop(user.id, None)
+            text, kb = await render_profile_message(db, settings, active_user, i18n)
+            await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=kb)
+            return
 
     if action == "toggle":
         try:

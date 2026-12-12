@@ -7,14 +7,12 @@ import os
 import re
 import tempfile
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from dataclasses import dataclass
 from pathlib import Path
 from string import Formatter
-from typing import Any, Literal
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, field_validator
 from telegram import BotCommand
 
 from app.ai.factory import ModelRole
@@ -26,55 +24,43 @@ _DEFAULT_TRANSLATE_ALL_CATALOGS = translate_all_catalogs
 logger = logging.getLogger(__name__)
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
-COMMAND_ORDER = ("start", "barcode", "auth", "authcode", "today", "summary", "profile")
+COMMAND_ORDER = (
+    "start",
+    "barcode",
+    "today",
+    "summary",
+    "profile",
+    "llm",
+    "auth",
+    "disconnect",
+    "delete_data",
+)
+ADMIN_COMMAND_ORDER = ("invite", "users", "revoke")
+
+_SAFE_LANG_CODE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
 
 CatalogTranslatorFn = Callable[
     ..., Awaitable[tuple[dict[str, str], dict[str, str], dict[str, str]]]
 ]
 
 
-class InstanceI18nConfig(BaseModel):
-    """Persisted instance localization configuration locked after onboarding."""
-
-    schema_version: int = 1
-    language_code: str
-    language_name: str
-    iana_timezone: str
-    onboarding_completed_at: str
-
-    @field_validator("iana_timezone")
-    @classmethod
-    def _validate_timezone(cls, value: str) -> str:
-        ZoneInfo(value)
-        return value
-
-
-@dataclass(slots=True)
-class OnboardingState:
-    """Ephemeral onboarding state kept in memory until setup is confirmed."""
-
-    stage: Literal["idle", "awaiting_input", "awaiting_confirmation"] = "idle"
-    language_code: str | None = None
-    language_name: str | None = None
-    iana_timezone: str | None = None
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
-    def reset(self) -> None:
-        self.stage = "idle"
-        self.language_code = None
-        self.language_name = None
-        self.iana_timezone = None
-
-
-@dataclass(slots=True)
-class LocaleRegenState:
-    """Tracks background locale regeneration progress and failures after container rebuilds."""
-
-    status: Literal["ready", "regenerating", "failed"] = "ready"
-    attempt: int = 0
-    max_attempts: int = 4
-    notified_failure: bool = False
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+def normalize_language_code(raw: str) -> str:
+    """Validate and normalize a BCP-47 language tag, preventing path traversal."""
+    cleaned = raw.strip().replace("_", "-")
+    if (
+        not cleaned
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "\x00" in cleaned
+        or not _SAFE_LANG_CODE_RE.match(cleaned)
+    ):
+        raise ValueError(f"Invalid or unsafe language code: {raw!r}")
+    parts = cleaned.split("-")
+    normalized = [parts[0].lower()]
+    for sub in parts[1:]:
+        normalized.append(sub.upper() if len(sub) == 2 and sub.isalpha() else sub)
+    return "-".join(normalized)
 
 
 def is_english_code(language_code: str) -> bool:
@@ -127,6 +113,17 @@ _UNTRANSLATED_STOPWORDS = frozenset(
         "tailscale",
         "ean",
         "ref",
+        "openai",
+        "anthropic",
+        "gemini",
+        "openrouter",
+        "groq",
+        "mistral",
+        "byok",
+        "api",
+        "llm",
+        "utc",
+        "iana",
     }
 )
 _HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
@@ -353,57 +350,25 @@ def _load_json_dict(path: Path) -> dict[str, str] | None:
     return raw
 
 
-class I18nService:
-    """Manages onboarding state, atomic locale persistence, validation, and catalog lookups."""
+@dataclass(frozen=True, slots=True)
+class LocaleCatalog:
+    """Validated UI translation catalogs for a single language."""
 
-    def __init__(self, config_dir: Path, locales_dir: Path) -> None:
-        self.config_dir = config_dir
-        self.locales_dir = locales_dir
+    buttons: dict[str, str]
+    commands: dict[str, str]
+    messages: dict[str, str]
 
-        self._onboarding_templates = _load_json_dict(TEMPLATES_DIR / "onboarding.json") or {}
-        self._base_buttons = _load_json_dict(TEMPLATES_DIR / "buttons.json") or {}
-        self._base_commands = _load_json_dict(TEMPLATES_DIR / "commands.json") or {}
-        self._base_messages = _load_json_dict(TEMPLATES_DIR / "messages.json") or {}
 
-        self._buttons: dict[str, str] = dict(self._base_buttons)
-        self._commands: dict[str, str] = dict(self._base_commands)
-        self._messages: dict[str, str] = dict(self._base_messages)
+@dataclass(frozen=True, slots=True)
+class UserI18nView:
+    """Immutable per-user localization view bound to a language and ZoneInfo timezone."""
 
-        self._config: InstanceI18nConfig | None = None
-        self._locales_ready: bool = False
-        self.onboarding_state = OnboardingState()
-        self.regen_state = LocaleRegenState()
-
-    @property
-    def config_path(self) -> Path:
-        return self.config_dir / "config.json"
-
-    def locale_dir_for(self, language_code: str) -> Path:
-        return self.locales_dir / language_code
-
-    @property
-    def is_configured(self) -> bool:
-        return self._config is not None
-
-    @property
-    def is_ready(self) -> bool:
-        return self._config is not None and self._locales_ready
-
-    @property
-    def config(self) -> InstanceI18nConfig | None:
-        return self._config
-
-    @property
-    def language_code(self) -> str:
-        return self._config.language_code if self._config else "en-US"
-
-    @property
-    def language_name(self) -> str:
-        return self._config.language_name if self._config else "English"
-
-    @property
-    def iana_timezone(self) -> str:
-        return self._config.iana_timezone if self._config else "UTC"
+    language_code: str
+    language_name: str
+    iana_timezone: str
+    catalog: LocaleCatalog
+    base_catalog: LocaleCatalog
+    onboarding_templates: dict[str, str]
 
     @property
     def tz(self) -> ZoneInfo:
@@ -412,39 +377,91 @@ class I18nService:
         except ZoneInfoNotFoundError:
             return ZoneInfo("UTC")
 
-    def _set_english_fallback_catalogs(self) -> None:
-        self._buttons = dict(self._base_buttons)
-        self._commands = dict(self._base_commands)
-        self._messages = dict(self._base_messages)
+    def onboarding(self, key: str, **kwargs: Any) -> str:
+        """Render an English-only onboarding template string."""
+        template = self.onboarding_templates.get(key, key)
+        if not kwargs:
+            return template
+        try:
+            return template.format(**kwargs)
+        except Exception:
+            return template
 
-    def _write_locale_files(
-        self,
-        language_code: str,
-        buttons: dict[str, str],
-        commands: dict[str, str],
-        messages: dict[str, str],
-    ) -> None:
-        target_dir = self.locale_dir_for(language_code)
-        _atomic_write_json(target_dir / "buttons.json", buttons)
-        _atomic_write_json(target_dir / "commands.json", commands)
-        _atomic_write_json(target_dir / "messages.json", messages)
+    def button(self, key: str) -> str:
+        """Return a localized inline button label."""
+        return self.catalog.buttons.get(key) or self.base_catalog.buttons.get(key, key)
 
-    def _try_load_persisted_locales(self, language_code: str) -> bool:
-        target_dir = self.locale_dir_for(language_code)
+    def command(self, key: str) -> str:
+        """Return a localized Telegram slash command description."""
+        return self.catalog.commands.get(key) or self.base_catalog.commands.get(key, key)
+
+    def msg(self, key: str, **kwargs: Any) -> str:
+        """Render a localized structural message with defensive English fallback."""
+        template = self.catalog.messages.get(key) or self.base_catalog.messages.get(key, key)
+        if not kwargs:
+            return template
+        try:
+            return template.format(**kwargs)
+        except Exception:
+            fallback = self.base_catalog.messages.get(key, key)
+            try:
+                return fallback.format(**kwargs)
+            except Exception:
+                return fallback
+
+    def bot_commands(self, *, is_admin: bool = False) -> list[BotCommand]:
+        """Build Telegram BotCommand entries using localized descriptions."""
+        order = COMMAND_ORDER + ADMIN_COMMAND_ORDER if is_admin else COMMAND_ORDER
+        return [BotCommand(command=cmd, description=self.command(cmd)[:256]) for cmd in order]
+
+
+class I18nService:
+    """Thread/async-safe shared lazy-cache localization service keyed by language_code."""
+
+    def __init__(self, locales_dir: Path) -> None:
+        self.locales_dir = locales_dir
+
+        self._onboarding_templates = _load_json_dict(TEMPLATES_DIR / "onboarding.json") or {}
+        self._base_buttons = _load_json_dict(TEMPLATES_DIR / "buttons.json") or {}
+        self._base_commands = _load_json_dict(TEMPLATES_DIR / "commands.json") or {}
+        self._base_messages = _load_json_dict(TEMPLATES_DIR / "messages.json") or {}
+
+        self._base_catalog = LocaleCatalog(
+            buttons=dict(self._base_buttons),
+            commands=dict(self._base_commands),
+            messages=dict(self._base_messages),
+        )
+        self._cache: dict[str, LocaleCatalog] = {}
+        self._lang_locks: dict[str, asyncio.Lock] = {}
+        self._english_view = self.for_user("en-US", language_name="English", iana_timezone="UTC")
+
+    def locale_dir_for(self, language_code: str) -> Path:
+        """Resolve the on-disk locale directory safely inside locales_dir."""
+        safe_code = normalize_language_code(language_code)
+        base_dir = self.locales_dir.resolve()
+        candidate = (base_dir / safe_code).resolve()
+        if not candidate.is_relative_to(base_dir) or candidate == base_dir:
+            raise ValueError(f"Unsafe locale directory outside locales_dir: {language_code!r}")
+        return candidate
+
+    def _try_load_persisted_locales(self, language_code: str) -> LocaleCatalog | None:
+        try:
+            target_dir = self.locale_dir_for(language_code)
+        except ValueError:
+            return None
+
         loaded_buttons = _load_json_dict(target_dir / "buttons.json")
         loaded_commands = _load_json_dict(target_dir / "commands.json")
         loaded_messages = _load_json_dict(target_dir / "messages.json")
-
         if loaded_buttons is None or loaded_commands is None or loaded_messages is None:
-            return False
+            return None
 
-        # Detect template additions/removals on local updates without _meta/hash files
         if (
             set(loaded_buttons.keys()) != set(self._base_buttons.keys())
             or set(loaded_commands.keys()) != set(self._base_commands.keys())
             or set(loaded_messages.keys()) != set(self._base_messages.keys())
         ):
-            return False
+            return None
 
         if not is_english_code(language_code) and (
             _has_invalid_entries(loaded_buttons, self._base_buttons)
@@ -455,227 +472,219 @@ class I18nService:
                 "Persisted locale %s contains invalid HTML or placeholder entries; scheduling regeneration.",
                 language_code,
             )
-            return False
+            return None
 
-        self._buttons = _validate_catalog(loaded_buttons, self._base_buttons, "buttons")
-        self._commands = _validate_catalog(loaded_commands, self._base_commands, "commands")
-        self._messages = _validate_catalog(loaded_messages, self._base_messages, "messages")
-        return True
-
-    def load(self) -> None:
-        """Load persisted config.json and locale catalogs from disk."""
-        if not self.config_path.is_file():
-            self._config = None
-            self._locales_ready = False
-            self._set_english_fallback_catalogs()
-            self.regen_state.status = "ready"
-            return
-
-        try:
-            raw = self.config_path.read_text(encoding="utf-8")
-            self._config = InstanceI18nConfig.model_validate_json(raw)
-        except Exception as exc:
-            logger.warning(
-                "Invalid i18n config at %s (%s); onboarding required.", self.config_path, exc
-            )
-            self._config = None
-            self._locales_ready = False
-            self._set_english_fallback_catalogs()
-            self.regen_state.status = "ready"
-            return
-
-        if self._try_load_persisted_locales(self._config.language_code):
-            self._locales_ready = True
-            self.regen_state.status = "ready"
-            return
-
-        if is_english_code(self._config.language_code):
-            self._set_english_fallback_catalogs()
-            self._write_locale_files(
-                self._config.language_code,
-                self._buttons,
-                self._commands,
-                self._messages,
-            )
-            self._locales_ready = True
-            self.regen_state.status = "ready"
-            return
-
-        self._set_english_fallback_catalogs()
-        self._locales_ready = False
-        self.regen_state.status = "regenerating"
-
-    async def generate_and_persist_locales(
-        self,
-        llm_config: UserLLMConfig | None,
-        *,
-        language_code: str,
-        language_name: str,
-        translator: CatalogTranslatorFn | None = None,
-    ) -> None:
-        """Generate (or copy for English), validate, and atomically persist the 3 JSON catalogs."""
-        if is_english_code(language_code):
-            buttons = dict(self._base_buttons)
-            commands = dict(self._base_commands)
-            messages = dict(self._base_messages)
-        else:
-            if llm_config is None and translator is None:
-                raise RuntimeError(
-                    "BYOK LLM configuration is required to translate non-English locales."
-                )
-            translate_fn = translator or translate_all_catalogs
-            raw_buttons, raw_commands, raw_messages = await translate_fn(
-                llm_config,
-                language_code=language_code,
-                language_name=language_name,
-                buttons=self._base_buttons,
-                commands=self._base_commands,
-                messages=self._base_messages,
-            )
-            retry_buttons, button_hints = _collect_repair_entries(
-                raw_buttons, self._base_buttons, "buttons"
-            )
-            retry_commands, command_hints = _collect_repair_entries(
-                raw_commands, self._base_commands, "commands"
-            )
-            retry_messages, message_hints = _collect_repair_entries(
-                raw_messages, self._base_messages, "messages"
-            )
-            repair_hints = {**button_hints, **command_hints, **message_hints}
-            if repair_hints:
-                logger.warning(
-                    "Targeted i18n repair retry triggered for %s keys: %s",
-                    language_code,
-                    ", ".join(sorted(repair_hints)),
-                )
-                try:
-                    if translator is None and translate_fn is _DEFAULT_TRANSLATE_ALL_CATALOGS:
-                        assert llm_config is not None
-                        rep_buttons, rep_commands, rep_messages = await translate_all_catalogs(
-                            llm_config,
-                            language_code=language_code,
-                            language_name=language_name,
-                            buttons=retry_buttons,
-                            commands=retry_commands,
-                            messages=retry_messages,
-                            repair_hints=repair_hints,
-                            role=ModelRole.DEFAULT,
-                        )
-                    else:
-                        rep_buttons, rep_commands, rep_messages = await translate_fn(
-                            llm_config,
-                            language_code=language_code,
-                            language_name=language_name,
-                            buttons=retry_buttons,
-                            commands=retry_commands,
-                            messages=retry_messages,
-                        )
-                    raw_buttons = _merge_repaired(raw_buttons, rep_buttons, retry_buttons)
-                    raw_commands = _merge_repaired(raw_commands, rep_commands, retry_commands)
-                    raw_messages = _merge_repaired(raw_messages, rep_messages, retry_messages)
-                except Exception as exc:
-                    logger.warning(
-                        "Targeted i18n repair retry failed for %s (%s); keeping valid partial translations.",
-                        language_code,
-                        exc,
-                    )
-
-            buttons = _validate_catalog(raw_buttons, self._base_buttons, "buttons")
-            commands = _validate_catalog(raw_commands, self._base_commands, "commands")
-            messages = _validate_catalog(raw_messages, self._base_messages, "messages")
-
-        self._write_locale_files(language_code, buttons, commands, messages)
-        self._buttons = buttons
-        self._commands = commands
-        self._messages = messages
-        self._locales_ready = True
-        self.regen_state.status = "ready"
-
-    async def complete_onboarding(
-        self,
-        llm_config: UserLLMConfig | None,
-        *,
-        language_code: str,
-        language_name: str,
-        iana_timezone: str,
-        translator: CatalogTranslatorFn | None = None,
-    ) -> InstanceI18nConfig:
-        """Translate/write locales first, then atomically persist config.json."""
-        ZoneInfo(iana_timezone)
-        await self.generate_and_persist_locales(
-            llm_config,
-            language_code=language_code,
-            language_name=language_name,
-            translator=translator,
+        return LocaleCatalog(
+            buttons=_validate_catalog(loaded_buttons, self._base_buttons, "buttons"),
+            commands=_validate_catalog(loaded_commands, self._base_commands, "commands"),
+            messages=_validate_catalog(loaded_messages, self._base_messages, "messages"),
         )
-        config = InstanceI18nConfig(
-            schema_version=1,
-            language_code=language_code,
-            language_name=language_name,
-            iana_timezone=iana_timezone,
-            onboarding_completed_at=datetime.now(UTC).isoformat(),
-        )
-        _atomic_write_json(
-            self.config_path,
-            config.model_dump(mode="json"),
-            restrict_permissions=True,
-        )
-        self._config = config
-        self._locales_ready = True
-        self.regen_state.status = "ready"
-        return config
 
-    async def ensure_locales_generated(
-        self,
-        llm_config: UserLLMConfig | None,
-        *,
-        translator: CatalogTranslatorFn | None = None,
-    ) -> bool:
-        """Regenerate missing/outdated locale catalogs for a configured instance."""
-        if not self._config or self._locales_ready:
+    def _write_locale_files(self, language_code: str, catalog: LocaleCatalog) -> None:
+        target_dir = self.locale_dir_for(language_code)
+        _atomic_write_json(target_dir / "buttons.json", catalog.buttons)
+        _atomic_write_json(target_dir / "commands.json", catalog.commands)
+        _atomic_write_json(target_dir / "messages.json", catalog.messages)
+
+    def has_cached_locale(self, language_code: str | None) -> bool:
+        """Return True when the locale is English or already cached validly in memory or on disk."""
+        if not language_code:
             return True
-        await self.generate_and_persist_locales(
-            llm_config,
-            language_code=self._config.language_code,
-            language_name=self._config.language_name,
-            translator=translator,
+        try:
+            norm = normalize_language_code(language_code)
+        except ValueError:
+            return False
+        if is_english_code(norm):
+            return True
+        if norm in self._cache:
+            return True
+        loaded = self._try_load_persisted_locales(norm)
+        if loaded is not None:
+            self._cache[norm] = loaded
+            return True
+        return False
+
+    def for_user(
+        self,
+        language_code: str | None = None,
+        *,
+        language_name: str | None = None,
+        iana_timezone: str | None = None,
+    ) -> UserI18nView:
+        """Return an isolated localization view for a user (falling back to English if uncached)."""
+        try:
+            norm = normalize_language_code(language_code) if language_code else "en-US"
+        except ValueError:
+            logger.warning(
+                "Rejecting unsafe language_code %r; falling back to en-US", language_code
+            )
+            norm = "en-US"
+
+        tz_str = iana_timezone.strip() if iana_timezone and iana_timezone.strip() else "UTC"
+        lang_label = (
+            language_name.strip()
+            if language_name and language_name.strip()
+            else ("English" if is_english_code(norm) else norm)
         )
-        return True
+
+        if is_english_code(norm):
+            catalog = self._base_catalog
+        elif norm in self._cache:
+            catalog = self._cache[norm]
+        else:
+            loaded = self._try_load_persisted_locales(norm)
+            if loaded is not None:
+                self._cache[norm] = loaded
+                catalog = loaded
+            else:
+                catalog = self._base_catalog
+
+        return UserI18nView(
+            language_code=norm,
+            language_name=lang_label,
+            iana_timezone=tz_str,
+            catalog=catalog,
+            base_catalog=self._base_catalog,
+            onboarding_templates=self._onboarding_templates,
+        )
+
+    async def ensure_locale(
+        self,
+        language_code: str,
+        *,
+        language_name: str,
+        iana_timezone: str = "UTC",
+        llm_config: UserLLMConfig | None,
+        translator: CatalogTranslatorFn | None = None,
+        raise_on_error: bool = False,
+    ) -> UserI18nView:
+        """Ensure a language's catalogs are cached (translating lazily under a per-language lock)."""
+        norm = normalize_language_code(language_code)
+        ZoneInfo(iana_timezone)
+
+        if is_english_code(norm):
+            return self.for_user(norm, language_name=language_name, iana_timezone=iana_timezone)
+
+        if self.has_cached_locale(norm):
+            return self.for_user(norm, language_name=language_name, iana_timezone=iana_timezone)
+
+        lock = self._lang_locks.setdefault(norm, asyncio.Lock())
+        async with lock:
+            if self.has_cached_locale(norm):
+                return self.for_user(norm, language_name=language_name, iana_timezone=iana_timezone)
+
+            if llm_config is None and translator is None:
+                if raise_on_error:
+                    raise RuntimeError(
+                        "BYOK LLM configuration is required to translate non-English locales."
+                    )
+                return self.for_user(norm, language_name=language_name, iana_timezone=iana_timezone)
+
+            try:
+                translate_fn = translator or translate_all_catalogs
+                raw_buttons, raw_commands, raw_messages = await translate_fn(
+                    llm_config,
+                    language_code=norm,
+                    language_name=language_name,
+                    buttons=self._base_buttons,
+                    commands=self._base_commands,
+                    messages=self._base_messages,
+                )
+                retry_buttons, button_hints = _collect_repair_entries(
+                    raw_buttons, self._base_buttons, "buttons"
+                )
+                retry_commands, command_hints = _collect_repair_entries(
+                    raw_commands, self._base_commands, "commands"
+                )
+                retry_messages, message_hints = _collect_repair_entries(
+                    raw_messages, self._base_messages, "messages"
+                )
+                repair_hints = {**button_hints, **command_hints, **message_hints}
+                if repair_hints:
+                    logger.warning(
+                        "Targeted i18n repair retry triggered for %s keys: %s",
+                        norm,
+                        ", ".join(sorted(repair_hints)),
+                    )
+                    try:
+                        if translator is None and translate_fn is _DEFAULT_TRANSLATE_ALL_CATALOGS:
+                            assert llm_config is not None
+                            rep_buttons, rep_commands, rep_messages = await translate_all_catalogs(
+                                llm_config,
+                                language_code=norm,
+                                language_name=language_name,
+                                buttons=retry_buttons,
+                                commands=retry_commands,
+                                messages=retry_messages,
+                                repair_hints=repair_hints,
+                                role=ModelRole.DEFAULT,
+                            )
+                        else:
+                            rep_buttons, rep_commands, rep_messages = await translate_fn(
+                                llm_config,
+                                language_code=norm,
+                                language_name=language_name,
+                                buttons=retry_buttons,
+                                commands=retry_commands,
+                                messages=retry_messages,
+                            )
+                        raw_buttons = _merge_repaired(raw_buttons, rep_buttons, retry_buttons)
+                        raw_commands = _merge_repaired(raw_commands, rep_commands, retry_commands)
+                        raw_messages = _merge_repaired(raw_messages, rep_messages, retry_messages)
+                    except Exception as exc:
+                        logger.warning(
+                            "Targeted i18n repair retry failed for %s (%s); keeping valid partial translations.",
+                            norm,
+                            exc,
+                        )
+
+                catalog = LocaleCatalog(
+                    buttons=_validate_catalog(raw_buttons, self._base_buttons, "buttons"),
+                    commands=_validate_catalog(raw_commands, self._base_commands, "commands"),
+                    messages=_validate_catalog(raw_messages, self._base_messages, "messages"),
+                )
+                self._write_locale_files(norm, catalog)
+                self._cache[norm] = catalog
+            except Exception as exc:
+                if raise_on_error:
+                    raise
+                logger.warning(
+                    "Lazy locale regeneration failed for %s (%s); serving English fallback.",
+                    norm,
+                    exc,
+                )
+                return self.for_user(norm, language_name=language_name, iana_timezone=iana_timezone)
+
+        return self.for_user(norm, language_name=language_name, iana_timezone=iana_timezone)
+
+    # Default English convenience proxies for unscoped callers
+    @property
+    def language_code(self) -> str:
+        return self._english_view.language_code
+
+    @property
+    def language_name(self) -> str:
+        return self._english_view.language_name
+
+    @property
+    def iana_timezone(self) -> str:
+        return self._english_view.iana_timezone
+
+    @property
+    def tz(self) -> ZoneInfo:
+        return self._english_view.tz
 
     def onboarding(self, key: str, **kwargs: Any) -> str:
-        """Render an English-only onboarding template string."""
-        template = self._onboarding_templates.get(key, key)
-        if not kwargs:
-            return template
-        try:
-            return template.format(**kwargs)
-        except Exception:
-            return template
+        return self._english_view.onboarding(key, **kwargs)
 
     def button(self, key: str) -> str:
-        """Return a localized inline button label."""
-        return self._buttons.get(key) or self._base_buttons.get(key, key)
+        return self._english_view.button(key)
 
     def command(self, key: str) -> str:
-        """Return a localized Telegram slash command description."""
-        return self._commands.get(key) or self._base_commands.get(key, key)
+        return self._english_view.command(key)
 
     def msg(self, key: str, **kwargs: Any) -> str:
-        """Render a localized structural message with defensive English fallback."""
-        template = self._messages.get(key) or self._base_messages.get(key, key)
-        if not kwargs:
-            return template
-        try:
-            return template.format(**kwargs)
-        except Exception:
-            fallback = self._base_messages.get(key, key)
-            try:
-                return fallback.format(**kwargs)
-            except Exception:
-                return fallback
+        return self._english_view.msg(key, **kwargs)
 
-    def bot_commands(self) -> list[BotCommand]:
-        """Build Telegram BotCommand entries using localized descriptions."""
-        return [
-            BotCommand(command=cmd, description=self.command(cmd)[:256]) for cmd in COMMAND_ORDER
-        ]
+    def bot_commands(self, *, is_admin: bool = False) -> list[BotCommand]:
+        return self._english_view.bot_commands(is_admin=is_admin)

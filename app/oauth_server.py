@@ -148,7 +148,7 @@ def create_oauth_app(
     i18n: I18nService | None = None,
 ) -> FastAPI:
     """Create local FastAPI OAuth app (exposed only via Tailscale Serve or loopback)."""
-    active_i18n = i18n or I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    active_i18n = i18n or I18nService(settings.i18n_locales_dir)
     app = FastAPI(title="Mini Health Coach OAuth", docs_url=None, redoc_url=None)
 
     @app.get("/healthz")
