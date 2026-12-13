@@ -80,7 +80,9 @@ cd health-coach-bot
 
 Official references:
 - Google Health API Setup: https://developers.google.com/health/setup
+- Google Health API Scopes: https://developers.google.com/health/scopes
 - `users.getIdentity` Reference: https://developers.google.com/health/reference/rest/v4/users/getIdentity
+- Troubleshooting `ACCOUNT_NOT_LINKED`: https://developers.google.com/health/troubleshooting#412-precondition-failed
 
 ### 4.1 Enable the API & Create Credentials
 1. Open https://console.developers.google.com/apis/library/health.googleapis.com and click **Enable**.
@@ -120,10 +122,12 @@ cp .env.example .env
 chmod 600 .env
 ```
 
-Generate the **mandatory** Fernet encryption key:
+Generate the **mandatory** Fernet encryption key (works on any host with Python 3 stdlib, without needing `cryptography` installed locally):
 
 ```bash
-python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
+# Or, if cryptography is already installed locally:
+# python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
 ### Environment Variable Reference
@@ -136,6 +140,9 @@ python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().
 | `GOOGLE_CLIENT_ID` | **Yes** | — | Google Cloud OAuth 2.0 Web Client ID. |
 | `GOOGLE_CLIENT_SECRET` | **Yes** | — | Google Cloud OAuth 2.0 Web Client Secret. |
 | `GOOGLE_REDIRECT_URI` | **Yes** | `http://127.0.0.1:8080/oauth/callback` | Set to `https://<your-machine>.<your-tailnet>.ts.net/oauth/callback`. |
+| `DATABASE_PATH` | No | `data/health_coach.db` | SQLite database path (set to `/app/data/health_coach.db` automatically in `docker-compose.yml`). |
+| `MEDIA_CACHE_DIR` | No | `data/media_cache` | Legacy media cleanup directory (set to `/app/data/media_cache` in `docker-compose.yml`; new meal photos stay in memory). |
+| `I18N_LOCALES_DIR` | No | `locales` | Ephemeral lazy locale cache path (set to `/app/locales` automatically in `docker-compose.yml`). |
 | `OAUTH_HOST` | No | `127.0.0.1` | Set to `0.0.0.0` automatically inside `docker-compose.yml` (host port still binds `127.0.0.1:8080:8080`). |
 | `OAUTH_PORT` | No | `8080` | Local FastAPI port. |
 | `MAX_USERS` | No | `100` | Hard cap on registered users (`1..100`). |
@@ -184,6 +191,30 @@ The image and Compose stack enforce:
 git pull
 docker compose up -d --build
 ```
+
+### Upgrading from Single-User (`main`) to Multi-User BYOK
+
+If you are upgrading an existing single-user deployment from `main`:
+
+1. **Back up the existing `health-coach-data` volume first** (see [Backup & Restore](#8-backup--restore) below).
+2. **Update `.env`:**
+   - Rename `ALLOWED_TELEGRAM_USER_ID` → `ADMIN_TELEGRAM_USER_ID`.
+   - Ensure `TOKEN_ENCRYPTION_KEY` is set to a valid Fernet key (now mandatory at startup).
+   - Update `GOOGLE_REDIRECT_URI` to your Tailscale Funnel callback URL (`https://<your-machine>.<your-tailnet>.ts.net/oauth/callback`) and ensure the same URI is authorized in Google Cloud Console.
+   - Remove deprecated single-user variables (`PUBLIC_BASE_URL`, `I18N_CONFIG_DIR`, `LLM_*`, central provider API key/base-URL variables, and `WEEKLY_SUMMARY_*`).
+3. **Switch Tailscale from Serve to Funnel (`/oauth/callback` only):**
+   ```bash
+   tailscale serve reset
+   tailscale funnel reset
+   tailscale funnel --bg --set-path /oauth/callback http://127.0.0.1:8080/oauth/callback
+   ```
+4. **Reset the single-user SQLite volume and redeploy** (because the SQLite schema transitioned from single-user `id=1` tables to multi-tenant `users` foreign keys):
+   ```bash
+   git pull
+   docker compose down -v
+   docker compose up -d --build
+   ```
+5. **Complete the 3-step admin onboarding in Telegram** (`/start` → `/llm` → language/timezone → `/auth`).
 
 ---
 

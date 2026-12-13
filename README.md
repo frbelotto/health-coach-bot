@@ -10,7 +10,7 @@ A private, **invite-only multi-user BYOK** (Bring Your Own Key) health assistant
 - **1-Tap Google Health OAuth via Tailscale Funnel:** `/auth` gates on an explicit Privacy & Non-Medical Notice, then generates a 1-tap Google OAuth link bound to the user's Telegram ID. On callback, the bot verifies [`users.getIdentity`](https://developers.google.com/health/reference/rest/v4/users/getIdentity) to detect `ACCOUNT_NOT_LINKED` before persisting tokens.
 - **Multimodal Meal & Hydration Logging + Contextual Tips:** Meal photos are EXIF-normalized and resized (`<= 1280px` JPEG) in memory (zero unused `.jpg` files written to disk). Meal analysis injects the user's `/profile` and today's Google Health snapshot into a single LLM call for a localized `coach_tip`.
 - **Stateless Barcode Lookup (`/barcode`):** Decodes EAN/UPC locally via `zxing-cpp` + `Pillow` (0 image tokens) and queries Open Food Facts API v2 (0 LLM calls unless consumption scaling text is provided).
-- **Interactive Preview, Atomic Rollback & Post-Save Totals:** Drafts support inline **Save**, **Split/Merge**, **Cancel**, text/voice refinement, `:batchDelete` rollback on partial save failures, post-save totals, and **Undo**.
+- **Interactive Preview, Atomic Rollback & Bounded Undo:** Drafts support inline **Save**, **Split/Merge**, **Cancel**, text/voice refinement, `:batchDelete` rollback on partial save failures, post-save totals, and **Undo** (configurable via `UNDO_RETENTION_DAYS`, default `7`, with truthful expiration feedback). Finalized/expired drafts, stale undo entries, old invite tokens, and expired OAuth states are purged automatically every 5 minutes in SQLite, while container logs are capped at `30 MB`.
 - **Customizable Weekly Summary & Data Autonomy:** Users customize their weekly summary ON/OFF toggle, weekday, and `HH:MM` time in `/profile` (in their own `ZoneInfo`), disconnect Google Health via `/disconnect`, or permanently erase their data via `/delete_data`.
 
 ## Tech Stack
@@ -42,6 +42,21 @@ A private, **invite-only multi-user BYOK** (Bring Your Own Key) health assistant
 | `/users` | Admin only | List authorized users, roles, locales, and active capacity (`X/100`) | No |
 | `/revoke <id>` | Admin only | Revoke a member, revoke their Google token, cancel retries, & purge all data | No |
 
+## Required Model Capabilities (BYOK `/llm`)
+
+When you connect an allowlisted provider (`google`, `openai`, `anthropic`, `openrouter`, `groq`, or `mistral`) via `/llm`, curated presets initialize `FAST`, `DEFAULT`, `COACH`, and `FALLBACKS` automatically (and can be customized per user):
+
+| Capability | Used By (Tiers & Agents) | Requirement | Notes |
+| --- | --- | --- | --- |
+| **Structured Output** | `FAST` (`IntentRoute`, `OnboardingParseResult`, `TranslatedCatalogs`), `DEFAULT` (`MealAnalysisResult`) | **Required** | Needed for intent routing, meal parsing/refinement (including `coach_tip`), and lazy UI catalog translation. |
+| **Tool Calling** | `COACH` (`fetch_daily_health_data`, `fetch_range_health_data`, `get_user_profile_context`, `update_user_profile_context`) | **Required** | Needed for multi-day/historical Coach Q&A and chat-driven `/profile` updates (`/today` uses 0 AI calls and `/summary` runs tool-free in 1 call). |
+| **Vision (`image/jpeg`)** | `DEFAULT` (`analyze_new_meal`) | **Required for meal photos** | Incoming meal photos are EXIF-normalized and resized (`<= 1280px` JPEG) in memory before analysis. |
+| **Native Audio (`audio/ogg`)** | `FAST` (intent router), `DEFAULT` (meal analyzer/refiner), `COACH` (voice chat) | **Required for voice notes** | Telegram voice/audio notes are forwarded natively as `audio/ogg` without a separate transcription step. |
+
+> **Runtime Resilience & Invalid-Key Handling:**
+> - **Invalid keys (`401`/`403`):** Rejected immediately on `/llm` save and excluded from fallback/retries at runtime so users get a prompt to update their key.
+> - **Transient outages (`503`, `429`, `5xx`, timeouts):** Requests are queued per user in memory and retried automatically (`2m → 5m → 15m → 30m → 60m`) with **Try again now** / **Cancel retry** inline controls; quota exhaustion pauses automatic retries while preserving a 24h manual retry button.
+
 ## Quick Start
 
 1. **Clone the repository and configure environment variables:**
@@ -53,7 +68,9 @@ A private, **invite-only multi-user BYOK** (Bring Your Own Key) health assistant
 
 2. **Generate a mandatory Fernet key and edit `.env`:**
    ```bash
-   python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+   python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
+   # Or, if cryptography is already installed locally:
+   # python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
    ```
    Configure `TELEGRAM_BOT_TOKEN`, `ADMIN_TELEGRAM_USER_ID`, `TOKEN_ENCRYPTION_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI`.
 

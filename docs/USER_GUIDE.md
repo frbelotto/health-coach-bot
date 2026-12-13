@@ -20,7 +20,7 @@ When you join for the first time, the bot guides you through 3 quick setup steps
 ### Step 1 — Connect Your AI Provider (`/llm`)
 1. Choose a provider from the inline buttons (recommended for beginners: **Google Gemini (Free Tier)**):
    - **Google Gemini (Free Tier):** Sign in at [aistudio.google.com](https://aistudio.google.com/), click **Get API key → Create API key** (no credit card required for the Free Tier), and copy the key.
-   - **Other supported providers:** OpenAI, Anthropic, OpenRouter, Groq, and Mistral.
+   - **Other supported providers:** OpenAI ([platform.openai.com](https://platform.openai.com)), Anthropic ([console.anthropic.com](https://console.anthropic.com)), OpenRouter ([openrouter.ai/keys](https://openrouter.ai/keys)), Groq ([console.groq.com](https://console.groq.com)), and Mistral ([console.mistral.ai](https://console.mistral.ai)).
 2. Paste your API key into the Telegram chat.
    - The bot **deletes your message immediately** from chat history, validates the key with the provider, and stores it encrypted.
 3. You can optionally customize your `DEFAULT`, `FAST`, `COACH`, and fallback models anytime by running `/llm` → **Customize Models**, or reset to provider defaults.
@@ -36,13 +36,14 @@ When you join for the first time, the bot guides you through 3 quick setup steps
 3. The bot translates all buttons, menus, and `/` command descriptions into your language automatically.
 
 ### Step 3 — Connect Google Health (`/auth`)
-1. Run `/auth`.
-2. Read and accept the **Privacy & Non-Medical Notice**.
-3. Tap **Authorize with Google** and sign in with the Google account linked to your **Google Health** data.
+1. Make sure your Google account has already signed in to the **Google Health mobile app** (or completed Google Health onboarding at https://developers.google.com/health/setup).
+2. Run `/auth`.
+3. Read and accept the **Privacy & Non-Medical Notice**.
+4. Tap **Authorize with Google** and sign in with the Google account linked to your **Google Health** data.
    - If you see Google's *"Google hasn't verified this app"* screen (normal for private groups under 100 users), tap **Advanced → Go to ... (unsafe)** and grant the requested permissions.
    - Once redirected to the confirmation page, you can close the browser tab — the bot will message you in Telegram as soon as the connection is verified.
 
-> **Account Not Linked Error (`ACCOUNT_NOT_LINKED`):** Your Google account must have completed Google Health onboarding (see https://developers.google.com/health/setup) before connecting. If Google reports `ACCOUNT_NOT_LINKED`, the bot revokes the temporary token immediately, stores nothing, and sends you the link to finish linking your Google Health account first.
+> **Account Not Linked Error (`ACCOUNT_NOT_LINKED`):** Your Google account must have completed Google Health onboarding in the Google Health mobile app (see https://developers.google.com/health/setup) before connecting. If Google reports `ACCOUNT_NOT_LINKED`, the bot revokes the temporary token immediately, stores nothing, and sends you the link to finish linking your Google Health account first.
 
 ---
 
@@ -56,7 +57,7 @@ Send any of the following directly in chat:
 - **Text message** (e.g., *"2 scrambled eggs, 1 slice whole-wheat toast, black coffee, 500ml water"*).
 
 The bot replies with an **interactive preview** (calories, protein, carbs, fat, hydration, and a personalized **Coach tip**):
-- **Save to Google Health:** Writes the entries to your Google Health account and shows your updated daily totals plus an **Undo** button (available during the configured retention window, 7 days by default).
+- **Save to Google Health:** Writes the entries to your Google Health account and shows your updated daily totals plus an **Undo** button (available during the configured retention window, 7 days by default; tapping **Undo** after it has already been undone or expired displays a clear expiration notice without modifying Google Health).
 - **Group into 1 entry / Split items:** Toggle between saving a single combined meal or separate items.
 - **Refine before saving:** Send a follow-up text or voice note (e.g., *"make it 150g instead"* or *"lunch at 13:00"*) to update the preview.
 - **Cancel:** Discards the draft and its temporary data immediately.
@@ -101,8 +102,8 @@ You are always in control of your data:
 - **`/disconnect`:** Revokes and deletes your Google Health OAuth tokens. Your `/profile`, `/llm` key, and bot access remain intact, and you can reconnect anytime with `/auth`.
 - **`/delete_data`:** Asks for confirmation, then permanently:
   - Revokes and deletes your Google Health OAuth tokens
-  - Deletes your BYOK AI key, profile, drafts, cached media, and chat history
-  - Offboards your account from the bot (you will need a new `/invite` link from the admin to rejoin)
+  - Deletes your BYOK AI key, profile, drafts, undo history, any legacy cached media, and chat history
+  - Offboards member accounts from the bot (members will need a new `/invite` link from the admin to rejoin; for the group admin, personal data is wiped while preserving admin access)
 
 ---
 
