@@ -438,7 +438,6 @@ async def test_cascade_purge_and_cross_tenant_idor_protection(tmp_path: Path) ->
     assert draft_a_after.granularity_mode == "separated"
     entry_a_after = await db.get_logged_entry(entry_a.id)
     assert entry_a_after is not None
-    assert entry_a_after.undone is False
 
     # Purge User A and verify User B's rows remain completely intact
     deleted, _ = await db.delete_user_completely(201)

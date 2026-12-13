@@ -614,7 +614,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         try:
             for eid in entry_ids:
                 entry = await db.get_logged_entry(eid)
-                if not entry or entry.telegram_user_id != user.id or entry.undone:
+                if not entry or entry.telegram_user_id != user.id:
                     continue
                 await gh_client.batch_delete(entry.data_type, entry.resource_names)
                 await db.delete_logged_entry(eid)

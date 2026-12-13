@@ -122,7 +122,6 @@ class LoggedEntryRecord:
     data_type: str
     resource_names: list[str]
     summary_text: str
-    undone: bool
     created_at: datetime
 
 
@@ -286,7 +285,6 @@ class Database:
                     data_type TEXT NOT NULL,
                     resource_names_json TEXT NOT NULL,
                     summary_text TEXT NOT NULL,
-                    undone INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     FOREIGN KEY (draft_id) REFERENCES meal_drafts(id) ON DELETE SET NULL,
                     FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
@@ -1240,10 +1238,10 @@ class Database:
         now_dt: datetime,
         retention_days: int,
     ) -> int:
-        """Delete legacy undone rows and logged_entries older than retention_days."""
+        """Delete logged_entries older than retention_days."""
         cutoff = _iso(now_dt - timedelta(days=max(retention_days, 1)))
         cur = await conn.execute(
-            "DELETE FROM logged_entries WHERE undone = 1 OR created_at <= ?",
+            "DELETE FROM logged_entries WHERE created_at <= ?",
             (cutoff,),
         )
         return cur.rowcount
@@ -1353,8 +1351,8 @@ class Database:
                 """
                 INSERT INTO logged_entries (
                     draft_id, telegram_user_id, data_type,
-                    resource_names_json, summary_text, undone, created_at
-                ) VALUES (?, ?, ?, ?, ?, 0, ?)
+                    resource_names_json, summary_text, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
                     draft_id,
@@ -1384,7 +1382,6 @@ class Database:
                 data_type=str(row["data_type"]),
                 resource_names=list(json.loads(str(row["resource_names_json"]))),
                 summary_text=str(row["summary_text"]),
-                undone=bool(row["undone"]),
                 created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
             )
 

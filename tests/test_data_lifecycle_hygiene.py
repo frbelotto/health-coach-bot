@@ -444,13 +444,6 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
         resource_names=["r-old"],
         summary_text="Old",
     )
-    e_leg_undone = await db.create_logged_entry(
-        draft_id=None,
-        telegram_user_id=100,
-        data_type="nutrition-log",
-        resource_names=["r-undone"],
-        summary_text="Legacy undone",
-    )
 
     # Invite tokens
     _, inv_valid = await db.create_invite_token(created_by=100, label="valid", ttl_days=7)
@@ -473,10 +466,6 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
         await conn.execute(
             "UPDATE logged_entries SET created_at = ? WHERE id = ?",
             ((now - timedelta(days=8)).isoformat(), e_old.id),
-        )
-        await conn.execute(
-            "UPDATE logged_entries SET undone = 1, created_at = ? WHERE id = ?",
-            ((now - timedelta(hours=1)).isoformat(), e_leg_undone.id),
         )
         await conn.execute(
             "UPDATE invite_tokens SET expires_at = ? WHERE token_hash = ?",
@@ -534,10 +523,13 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
     # Logged entries assertions
     assert await db.get_logged_entry(e_fresh.id) is not None
     assert await db.get_logged_entry(e_old.id) is None
-    assert await db.get_logged_entry(e_leg_undone.id) is None
 
-    # Invite tokens & OAuth states assertions
+    # Invite tokens, OAuth states & schema assertions
     async with db._connect() as conn:  # noqa: SLF001
+        logged_cols = {
+            str(r["name"])
+            for r in await (await conn.execute("PRAGMA table_info(logged_entries)")).fetchall()
+        }
         inv_hashes = {
             str(r["token_hash"])
             for r in await (await conn.execute("SELECT token_hash FROM invite_tokens")).fetchall()
@@ -546,6 +538,8 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
             str(r["state"])
             for r in await (await conn.execute("SELECT state FROM oauth_states")).fetchall()
         }
+
+    assert "undone" not in logged_cols
 
     assert inv_hashes == {
         inv_valid.token_hash,
@@ -596,32 +590,7 @@ async def test_undo_callback_returns_undo_expired_on_missing_undone_or_idor_and_
     q_missing.edit_message_text.assert_awaited_once_with(i18n.msg("callbacks.undo_expired"))
     gh_client.batch_delete.assert_not_awaited()
 
-    # 2. Legacy undone = 1 row -> undo_expired
-    leg = await db.create_logged_entry(
-        draft_id=None,
-        telegram_user_id=100,
-        data_type="nutrition-log",
-        resource_names=["r-leg"],
-        summary_text="Legacy",
-    )
-    async with db._connect() as conn:  # noqa: SLF001
-        await conn.execute("UPDATE logged_entries SET undone = 1 WHERE id = ?", (leg.id,))
-        await conn.commit()
-
-    q_leg = SimpleNamespace(
-        data=f"undo:{leg.id}",
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-        message=SimpleNamespace(reply_text=AsyncMock()),
-    )
-    await handle_callback_query(
-        SimpleNamespace(effective_user=SimpleNamespace(id=100), callback_query=q_leg),
-        ctx,
-    )
-    q_leg.edit_message_text.assert_awaited_once_with(i18n.msg("callbacks.undo_expired"))
-    gh_client.batch_delete.assert_not_awaited()
-
-    # 3. Cross-user IDOR -> undo_expired, victim row untouched
+    # 2. Cross-user IDOR -> undo_expired, victim row untouched
     victim = await db.create_logged_entry(
         draft_id=None,
         telegram_user_id=100,
@@ -643,7 +612,7 @@ async def test_undo_callback_returns_undo_expired_on_missing_undone_or_idor_and_
     assert await db.get_logged_entry(victim.id) is not None
     gh_client.batch_delete.assert_not_awaited()
 
-    # 4. Partial failure recovery on multi-entry Undo (nutrition + hydration)
+    # 3. Partial failure recovery on multi-entry Undo (nutrition + hydration)
     e_nut = await db.create_logged_entry(
         draft_id=None,
         telegram_user_id=100,
