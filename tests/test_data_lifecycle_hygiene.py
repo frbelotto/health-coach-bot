@@ -15,7 +15,7 @@ from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, UserPro
 
 from app.ai.models import HydrationItem, MealAnalysisResult, MealItem, MealType
 from app.config import Settings
-from app.db import Database
+from app.db import Database, hash_oauth_state
 from app.google_health.client import GoogleHealthAPIError
 from app.i18n.service import TEMPLATES_DIR, I18nService
 from app.telegram.admin import cmd_revoke
@@ -485,7 +485,7 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
         )
         await conn.execute(
             "UPDATE oauth_states SET expires_at = ? WHERE state = ?",
-            ((now - timedelta(minutes=5)).isoformat(), "state-expired"),
+            ((now - timedelta(minutes=5)).isoformat(), hash_oauth_state("state-expired")),
         )
         await conn.commit()
 
@@ -546,7 +546,7 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
         inv_exp_recent.token_hash,
         inv_used_recent.token_hash,
     }
-    assert states == {"state-valid"}
+    assert states == {hash_oauth_state("state-valid")}
 
 
 @pytest.mark.asyncio

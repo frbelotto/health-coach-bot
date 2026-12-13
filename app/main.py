@@ -57,12 +57,26 @@ logger = logging.getLogger(__name__)
 
 
 async def _handle_telegram_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Log unhandled Telegram update errors cleanly, keeping transient network blips concise."""
+    """Log unhandled Telegram update errors without exposing personal update payloads.
+
+    Intent:
+        Record unexpected handler exceptions with correlation via ``update_id``
+        while suppressing transient network errors and avoiding PII in logs.
+
+    Constraints:
+        - Must never log raw ``Update`` representations containing message text
+          or Telegram user identity fields.
+    """
     err = context.error
     if isinstance(err, (NetworkError, TimedOut)):
         logger.warning("Transient Telegram network error while processing update: %s", err)
         return
-    logger.error("Unhandled exception while processing Telegram update %r", update, exc_info=err)
+    update_id = getattr(update, "update_id", None)
+    logger.error(
+        "Unhandled exception while processing Telegram update (update_id=%s)",
+        update_id,
+        exc_info=err,
+    )
 
 
 def build_telegram_application(
@@ -118,7 +132,7 @@ async def run() -> None:
     encryption_key = settings.token_encryption_key.get_secret_value().strip()
     if not encryption_key:
         raise RuntimeError(
-            "TOKEN_ENCRYPTION_KEY is required in .env to encrypt tokens and API keys at rest."
+            "TOKEN_ENCRYPTION_KEY is required in .env to encrypt database records at rest."
         )
 
     i18n = I18nService(settings.i18n_locales_dir)
