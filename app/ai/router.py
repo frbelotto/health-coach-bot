@@ -5,13 +5,13 @@ from pydantic_ai import Agent, BinaryContent
 from app.ai.factory import ModelRole, build_model
 from app.ai.models import IntentRoute
 from app.ai.prompts import ROUTER_SYSTEM_PROMPT
-from app.config import Settings
+from app.ai.providers import UserLLMConfig
 
 
-def create_router_agent(settings: Settings) -> Agent[None, IntentRoute]:
+def create_router_agent(llm_config: UserLLMConfig) -> Agent[None, IntentRoute]:
     """Create the Pydantic AI agent that classifies user messages into intents."""
     return Agent(
-        model=build_model(settings, role=ModelRole.FAST),
+        model=build_model(llm_config, role=ModelRole.FAST),
         output_type=IntentRoute,
         system_prompt=ROUTER_SYSTEM_PROMPT,
         retries=2,
@@ -19,7 +19,7 @@ def create_router_agent(settings: Settings) -> Agent[None, IntentRoute]:
 
 
 async def classify_intent(
-    settings: Settings,
+    llm_config: UserLLMConfig,
     *,
     text: str | None = None,
     audio_bytes: bytes | None = None,
@@ -27,7 +27,7 @@ async def classify_intent(
     agent: Agent[None, IntentRoute] | None = None,
 ) -> IntentRoute:
     """Classify free-form text or audio into meal logging, profile update, or coach chat."""
-    router_agent = agent or create_router_agent(settings)
+    router_agent = agent or create_router_agent(llm_config)
     parts: list[str | BinaryContent] = []
     if text:
         parts.append(text)

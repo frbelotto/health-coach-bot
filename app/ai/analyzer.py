@@ -10,7 +10,7 @@ from pydantic_ai.messages import ModelMessagesTypeAdapter
 from app.ai.factory import ModelRole, build_model
 from app.ai.models import MealAnalysisResult
 from app.ai.prompts import build_analyzer_system_prompt
-from app.config import Settings
+from app.ai.providers import UserLLMConfig
 from app.db import UserProfileRecord
 from app.google_health.models import DailyHealthSummary
 
@@ -77,14 +77,14 @@ def format_meal_coach_context(
 
 
 def create_analyzer_agent(
-    settings: Settings,
+    llm_config: UserLLMConfig,
     *,
     language: str = "en-US",
 ) -> Agent[None, MealAnalysisResult]:
     """Create the Pydantic AI agent responsible for meal and hydration analysis."""
     active_language = language.strip() or "en-US"
     return Agent(
-        model=build_model(settings, role=ModelRole.DEFAULT),
+        model=build_model(llm_config, role=ModelRole.DEFAULT),
         output_type=MealAnalysisResult,
         system_prompt=build_analyzer_system_prompt(active_language),
         retries=2,
@@ -92,7 +92,7 @@ def create_analyzer_agent(
 
 
 async def analyze_new_meal(
-    settings: Settings,
+    llm_config: UserLLMConfig,
     *,
     now_local: datetime,
     caption_or_text: str | None = None,
@@ -105,7 +105,7 @@ async def analyze_new_meal(
     agent: Agent[None, MealAnalysisResult] | None = None,
 ) -> tuple[MealAnalysisResult, str]:
     """Analyze a new meal (photo/audio/text) and return (result, message_history_json)."""
-    analyzer = agent or create_analyzer_agent(settings, language=language)
+    analyzer = agent or create_analyzer_agent(llm_config, language=language)
     context_header = (
         f"User current local time: {now_local.isoformat()} (timezone: {iana_timezone})."
     )
@@ -125,7 +125,7 @@ async def analyze_new_meal(
 
 
 async def refine_meal(
-    settings: Settings,
+    llm_config: UserLLMConfig,
     *,
     now_local: datetime,
     previous_history_json: str | None,
@@ -139,7 +139,7 @@ async def refine_meal(
     agent: Agent[None, MealAnalysisResult] | None = None,
 ) -> tuple[MealAnalysisResult, str]:
     """Refine an existing meal draft while preserving conversation history and active media."""
-    analyzer = agent or create_analyzer_agent(settings, language=language)
+    analyzer = agent or create_analyzer_agent(llm_config, language=language)
     history = (
         ModelMessagesTypeAdapter.validate_json(previous_history_json.encode("utf-8"))
         if previous_history_json

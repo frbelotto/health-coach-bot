@@ -1,9 +1,14 @@
 {
   "start": "Show welcome message and available commands",
   "barcode": "Scan a product barcode via Open Food Facts",
-  "auth": "Connect or renew Google Health access",
-  "authcode": "Exchange a manual OAuth authorization code",
   "today": "Show today's health summary",
   "summary": "Generate a 7-day Coach health analysis",
-  "profile": "View or clear your optional Coach profile"
+  "profile": "View Coach profile and account settings",
+  "llm": "Configure your AI provider and API key (BYOK)",
+  "auth": "Connect or renew Google Health access",
+  "disconnect": "Disconnect Google Health and revoke token",
+  "delete_data": "Delete all your personal data from the bot",
+  "invite": "Generate a 7-day single-use invite link",
+  "users": "List active users and capacity",
+  "revoke": "Revoke a user's access and purge their data"
 }

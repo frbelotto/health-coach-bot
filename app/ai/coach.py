@@ -17,9 +17,14 @@ from pydantic_ai.messages import (
 
 from app.ai.factory import ModelRole, build_model
 from app.ai.prompts import build_coach_system_prompt
+from app.ai.providers import UserLLMConfig
 from app.config import Settings
 from app.db import Database, UserProfileRecord
-from app.google_health.client import GoogleHealthAuthError, GoogleHealthClient
+from app.google_health.client import (
+    GoogleHealthAuthError,
+    GoogleHealthClient,
+    ScopedGoogleHealthClient,
+)
 from app.google_health.models import WeeklyHealthSummary
 from app.google_health.queries import get_daily_summary, get_health_range_summary
 
@@ -33,8 +38,9 @@ logger = logging.getLogger(__name__)
 @dataclass(slots=True)
 class CoachDeps:
     settings: Settings
+    llm_config: UserLLMConfig
     db: Database
-    gh_client: GoogleHealthClient
+    gh_client: GoogleHealthClient | ScopedGoogleHealthClient
     telegram_user_id: int
     language: str = "en-US"
     tz: ZoneInfo = field(default_factory=lambda: ZoneInfo("UTC"))
@@ -52,14 +58,14 @@ def _format_profile_for_prompt(profile: UserProfileRecord | None) -> str:
 
 
 def create_coach_agent(
-    settings: Settings,
+    llm_config: UserLLMConfig,
     *,
     language: str = "en-US",
 ) -> Agent[CoachDeps, str]:
     """Create the Pydantic AI Mini Health Coach agent with Google Health and profile tools."""
     active_language = language.strip() or "en-US"
     agent: Agent[CoachDeps, str] = Agent(
-        model=build_model(settings, role=ModelRole.COACH),
+        model=build_model(llm_config, role=ModelRole.COACH),
         deps_type=CoachDeps,
         output_type=str,
         system_prompt=build_coach_system_prompt(active_language),
@@ -195,7 +201,7 @@ async def run_coach_chat(
     agent: Agent[CoachDeps, str] | None = None,
 ) -> str:
     """Run a Mini Health Coach interaction with pre-injected profile/today snapshot and sanitized memory."""
-    coach = agent or create_coach_agent(deps.settings, language=deps.language)
+    coach = agent or create_coach_agent(deps.llm_config, language=deps.language)
 
     raw_history = await deps.db.get_coach_messages_json(deps.telegram_user_id)
     history = (
@@ -276,7 +282,7 @@ async def generate_weekly_summary_text(
         return result.output
 
     summary_agent: Agent[None, str] = Agent(
-        model=build_model(deps.settings, role=ModelRole.COACH),
+        model=build_model(deps.llm_config, role=ModelRole.COACH),
         output_type=str,
         system_prompt=build_coach_system_prompt(deps.language),
         retries=2,

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
+import html
 import logging
 
 import uvicorn
@@ -15,17 +15,18 @@ from telegram.ext import (
     filters,
 )
 
-from app.ai.factory import validate_configured_models
 from app.config import Settings, get_settings
 from app.db import Database
 from app.google_health.client import GoogleHealthClient
 from app.i18n.service import I18nService
 from app.oauth_server import create_oauth_app
+from app.telegram.admin import cmd_invite, cmd_revoke, cmd_users
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.handlers import (
     cmd_auth,
-    cmd_authcode,
     cmd_barcode,
+    cmd_delete_data,
+    cmd_disconnect,
     cmd_profile,
     cmd_start,
     cmd_summary,
@@ -36,10 +37,10 @@ from app.telegram.handlers import (
     handle_voice_or_audio,
 )
 from app.telegram.jobs import register_jobs
+from app.telegram.llm_setup import cmd_llm
 from app.telegram.onboarding import (
     handle_onboarding_callback,
     handle_onboarding_message,
-    run_startup_locale_regeneration,
 )
 from app.telegram.retry_queue import RetryQueueService
 
@@ -85,10 +86,15 @@ def build_telegram_application(
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("barcode", cmd_barcode))
     app.add_handler(CommandHandler("auth", cmd_auth))
-    app.add_handler(CommandHandler("authcode", cmd_authcode))
+    app.add_handler(CommandHandler("disconnect", cmd_disconnect))
+    app.add_handler(CommandHandler("delete_data", cmd_delete_data))
     app.add_handler(CommandHandler("today", cmd_today))
     app.add_handler(CommandHandler("summary", cmd_summary))
     app.add_handler(CommandHandler("profile", cmd_profile))
+    app.add_handler(CommandHandler("llm", cmd_llm))
+    app.add_handler(CommandHandler("invite", cmd_invite))
+    app.add_handler(CommandHandler("users", cmd_users))
+    app.add_handler(CommandHandler("revoke", cmd_revoke))
 
     app.add_handler(CallbackQueryHandler(handle_callback_query))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
@@ -106,32 +112,65 @@ async def run() -> None:
     settings = get_settings()
     if not settings.telegram_bot_token.get_secret_value():
         raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured in .env.")
-    if settings.allowed_telegram_user_id <= 0:
-        raise RuntimeError("ALLOWED_TELEGRAM_USER_ID must be set to a positive Telegram user ID.")
-    validate_configured_models(settings)
-    logger.info(
-        "Configured AI tiers — DEFAULT=%s | FAST=%s | COACH=%s | FALLBACKS=%s",
-        settings.llm_model,
-        settings.llm_fast_model,
-        settings.llm_coach_model,
-        settings.fallback_model_list,
-    )
+    if settings.admin_telegram_user_id <= 0:
+        raise RuntimeError("ADMIN_TELEGRAM_USER_ID must be set to a positive Telegram user ID.")
 
-    encryption_key = settings.token_encryption_key.get_secret_value()
+    encryption_key = settings.token_encryption_key.get_secret_value().strip()
     if not encryption_key:
-        logger.warning(
-            "TOKEN_ENCRYPTION_KEY is not set; OAuth refresh tokens will be stored unencrypted in SQLite."
+        raise RuntimeError(
+            "TOKEN_ENCRYPTION_KEY is required in .env to encrypt tokens and API keys at rest."
         )
 
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
 
-    db = Database(settings.database_path, encryption_key)
+    try:
+        db = Database(settings.database_path, encryption_key)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
     await db.init()
+    await db.ensure_admin_user(settings.admin_telegram_user_id)
 
     gh_client = GoogleHealthClient(settings, db, i18n=i18n)
-    oauth_app = create_oauth_app(settings, db, i18n=i18n)
     tg_app = build_telegram_application(settings, db, gh_client, i18n)
+
+    async def _on_oauth_complete(
+        telegram_user_id: int,
+        status: str,
+        redirect_uri: str | None,
+    ) -> None:
+        user = await db.get_user(telegram_user_id)
+        if user is None:
+            return
+        user_i18n = i18n.for_user(
+            user.language_code or "en",
+            iana_timezone=user.iana_timezone or "UTC",
+        )
+        if status == "connected":
+            await tg_app.bot.send_message(
+                chat_id=telegram_user_id,
+                text=user_i18n.msg("auth.connected_notify"),
+                parse_mode="HTML",
+            )
+        elif status == "account_not_linked":
+            fallback = "https://health.google.com"
+            safe_url = html.escape(redirect_uri or fallback, quote=True)
+            await tg_app.bot.send_message(
+                chat_id=telegram_user_id,
+                text=user_i18n.msg(
+                    "auth.account_not_linked_notify",
+                    redirect_url=safe_url,
+                ),
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+
+    oauth_app = create_oauth_app(
+        settings,
+        db,
+        i18n=i18n,
+        gh_client=gh_client,
+        on_oauth_complete=_on_oauth_complete,
+    )
     updater = tg_app.updater
     if updater is None:
         raise RuntimeError("Telegram updater is not initialized.")
@@ -155,14 +194,10 @@ async def run() -> None:
         await tg_app.start()
         await updater.start_polling(drop_pending_updates=True)
 
-        regen_task = asyncio.create_task(run_startup_locale_regeneration(tg_app, settings, i18n))
         try:
             await oauth_server.serve()
         finally:
             logger.info("Shutting down Mini Health Coach...")
-            regen_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await regen_task
             await updater.stop()
             await tg_app.stop()
             await gh_client.close()

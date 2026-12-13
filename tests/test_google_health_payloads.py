@@ -23,6 +23,7 @@ from app.google_health.queries import (
     get_today_meal_context,
 )
 from app.oauth_server import GOOGLE_HEALTH_SCOPES
+from tests.conftest import TEST_FERNET_KEY
 
 
 def test_build_nutrition_log_payload_formats_offsets_and_nutrients_in_grams() -> None:
@@ -69,9 +70,11 @@ def test_build_hydration_log_payload() -> None:
 
 @pytest.mark.asyncio
 async def test_client_create_delete_and_range_summary(tmp_path: Path) -> None:
-    db = Database(tmp_path / "test.db")
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(777)
     await db.save_oauth_tokens(
+        777,
         access_token="valid-token",
         refresh_token="refresh-123",
         expires_in_seconds=3600,
@@ -178,7 +181,7 @@ async def test_client_create_delete_and_range_summary(tmp_path: Path) -> None:
     transport = httpx2.MockTransport(handler)
     async with httpx2.AsyncClient(transport=transport) as http_client:
         settings = Settings(_env_file=None, database_path=tmp_path / "test.db")
-        gh = GoogleHealthClient(settings, db, http_client=http_client)
+        gh = GoogleHealthClient(settings, db, http_client=http_client).for_user(777)
 
         created_name = await gh.create_nutrition_log({"nutritionLog": {}})
         assert created_name == "users/me/dataTypes/nutrition-log/dataPoints/dp-1"
@@ -219,9 +222,11 @@ def test_oauth_scopes_only_nutrition_write_and_five_scopes() -> None:
 @pytest.mark.asyncio
 async def test_client_pagination_for_daily_rollup_and_reconcile(tmp_path: Path) -> None:
     """Verify daily_rollup nextPageToken loop and reconcile optional filter + exercise 25-cap."""
-    db = Database(tmp_path / "test.db")
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(777)
     await db.save_oauth_tokens(
+        777,
         access_token="valid-access",
         refresh_token="refresh-tok",
         expires_in_seconds=3600,
@@ -263,7 +268,7 @@ async def test_client_pagination_for_daily_rollup_and_reconcile(tmp_path: Path) 
             Settings(_env_file=None, database_path=tmp_path / "test.db"),
             db,
             http_client=http_client,
-        )
+        ).for_user(777)
         rollups = await gh.daily_rollup(
             "total-calories",
             start_local=datetime(2026, 11, 1, 0, 0, tzinfo=tz),
@@ -288,9 +293,11 @@ async def test_client_pagination_for_daily_rollup_and_reconcile(tmp_path: Path) 
 @pytest.mark.asyncio
 async def test_full_v4_daily_and_range_aggregation_and_body_snapshot(tmp_path: Path) -> None:
     """Verify parsing of all Google Health v4 metrics, durations, int64 strings, and BodyMetricsSnapshot."""
-    db = Database(tmp_path / "test.db")
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(777)
     await db.save_oauth_tokens(
+        777,
         access_token="valid-access",
         refresh_token="refresh-tok",
         expires_in_seconds=3600,
@@ -490,7 +497,7 @@ async def test_full_v4_daily_and_range_aggregation_and_body_snapshot(tmp_path: P
             Settings(_env_file=None, database_path=tmp_path / "test.db"),
             db,
             http_client=http_client,
-        )
+        ).for_user(777)
         daily = await get_daily_summary(gh, target_date=date(2026, 12, 3), tz=tz)
         assert (
             daily.calories_consumed_kcal,
@@ -569,9 +576,11 @@ async def test_full_v4_daily_and_range_aggregation_and_body_snapshot(tmp_path: P
 @pytest.mark.asyncio
 async def test_graceful_403_degradation_and_lightweight_meal_context(tmp_path: Path) -> None:
     """Verify HTTP 403 on optional scope degrades cleanly and get_today_meal_context issues only 4 calls."""
-    db = Database(tmp_path / "test.db")
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(777)
     await db.save_oauth_tokens(
+        777,
         access_token="valid-access",
         refresh_token="refresh-tok",
         expires_in_seconds=3600,
@@ -622,7 +631,7 @@ async def test_graceful_403_degradation_and_lightweight_meal_context(tmp_path: P
             Settings(_env_file=None, database_path=tmp_path / "test.db"),
             db,
             http_client=http_client,
-        )
+        ).for_user(777)
         daily = await get_daily_summary(gh, target_date=date(2026, 12, 3), tz=tz)
         assert (
             daily.calories_consumed_kcal == 1500.0
@@ -649,12 +658,17 @@ async def test_graceful_403_degradation_and_lightweight_meal_context(tmp_path: P
         }
         assert len(called_paths) == 4
 
-    unauth_db = Database(tmp_path / "unauth.db")
+    unauth_db = Database(tmp_path / "unauth.db", encryption_key=TEST_FERNET_KEY)
     await unauth_db.init()
     unauth_gh = GoogleHealthClient(
         Settings(_env_file=None, database_path=tmp_path / "unauth.db"), unauth_db
     )
     try:
-        assert await get_today_meal_context(unauth_gh, target_date=date(2026, 12, 3), tz=tz) is None
+        assert (
+            await get_today_meal_context(
+                unauth_gh.for_user(777), target_date=date(2026, 12, 3), tz=tz
+            )
+            is None
+        )
     finally:
         await unauth_gh.close()

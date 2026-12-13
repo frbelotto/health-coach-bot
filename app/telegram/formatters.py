@@ -5,9 +5,12 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from app.ai.models import MealAnalysisResult
-from app.db import UserProfileRecord
+from app.config import Settings
+from app.db import UserProfileRecord, UserRecord
 from app.google_health.models import DailyHealthSummary
-from app.i18n.service import I18nService
+from app.i18n.service import I18nService, UserI18nView
+
+I18nLike = I18nService | UserI18nView
 
 
 def _format_hm(minutes: int) -> str:
@@ -21,7 +24,7 @@ def format_meal_preview(
     *,
     granularity_mode: str,
     tz: ZoneInfo,
-    i18n: I18nService,
+    i18n: I18nLike,
 ) -> str:
     """Format the detailed meal/hydration preview in localized Telegram-safe HTML."""
     consumed_dt = result.parsed_consumed_at(datetime.now(tz))
@@ -79,7 +82,7 @@ def format_meal_preview(
     return "\n".join(lines)
 
 
-def format_post_save_daily_totals(summary: DailyHealthSummary, *, i18n: I18nService) -> str:
+def format_post_save_daily_totals(summary: DailyHealthSummary, *, i18n: I18nLike) -> str:
     """Format a compact single-line deterministic daily totals summary after saving an entry."""
     burned_part = (
         i18n.msg("meal.post_save_burned", burned=f"{summary.total_calories_kcal:.0f}")
@@ -97,7 +100,7 @@ def format_post_save_daily_totals(summary: DailyHealthSummary, *, i18n: I18nServ
     )
 
 
-def _format_body_lines(summary: DailyHealthSummary, i18n: I18nService) -> list[str]:
+def _format_body_lines(summary: DailyHealthSummary, i18n: I18nLike) -> list[str]:
     snap = summary.body_snapshot
     body_lines: list[str] = []
 
@@ -153,7 +156,7 @@ def _format_body_lines(summary: DailyHealthSummary, i18n: I18nService) -> list[s
     return body_lines
 
 
-def format_daily_summary(summary: DailyHealthSummary, *, i18n: I18nService) -> str:
+def format_daily_summary(summary: DailyHealthSummary, *, i18n: I18nLike) -> str:
     """Format a DailyHealthSummary deterministically in localized Telegram HTML (0 LLM calls)."""
     lines: list[str] = [i18n.msg("today.header", date=html.escape(summary.day.isoformat()))]
 
@@ -283,20 +286,72 @@ def format_daily_summary(summary: DailyHealthSummary, *, i18n: I18nService) -> s
     return "\n".join(lines)
 
 
-def format_profile(profile: UserProfileRecord | None, *, i18n: I18nService) -> str:
-    """Format the user's optional Coach profile deterministically in localized Telegram HTML."""
+def format_weekly_schedule_label(
+    user: UserRecord | None,
+    _settings: Settings | None = None,
+    *,
+    i18n: I18nLike,
+) -> tuple[str, str] | None:
+    """Return localized (day_label, HH:MM) for a user's configured weekly summary schedule."""
+    if (
+        user is None
+        or user.weekly_summary_day_of_week is None
+        or user.weekly_summary_hour is None
+        or user.weekly_summary_minute is None
+    ):
+        return None
+    return (
+        i18n.button(f"day_{user.weekly_summary_day_of_week}"),
+        f"{user.weekly_summary_hour:02d}:{user.weekly_summary_minute:02d}",
+    )
+
+
+def format_profile(
+    profile: UserProfileRecord | None,
+    *,
+    i18n: I18nLike,
+    user: UserRecord | None = None,
+    settings: Settings | None = None,
+    llm_provider_label: str | None = None,
+    has_oauth: bool | None = None,
+) -> str:
+    """Format the user's Coach profile and account settings in localized Telegram HTML."""
+    if not profile:
+        base_block = i18n.msg("profile.empty")
+    else:
+        not_set, none_value = i18n.msg("profile.not_set"), i18n.msg("profile.none_value")
+        base_block = i18n.msg(
+            "profile.filled",
+            goal=html.escape(profile.goal or not_set),
+            preferences=html.escape(profile.dietary_preferences or not_set),
+            restrictions=html.escape(profile.restrictions or none_value),
+            notes=html.escape(profile.notes or "-"),
+        )
+
     language_display = html.escape(f"{i18n.language_name} ({i18n.language_code})")
     timezone_display = html.escape(i18n.iana_timezone)
-    if not profile:
-        return i18n.msg("profile.empty", language=language_display, timezone=timezone_display)
+    schedule = format_weekly_schedule_label(user, settings, i18n=i18n)
+    if schedule is None:
+        weekly_status = html.escape(i18n.msg("profile.weekly_not_set"))
+    else:
+        day_label, time_str = schedule
+        weekly_enabled = user.weekly_summary_enabled if user is not None else False
+        weekly_key = "profile.weekly_on_label" if weekly_enabled else "profile.weekly_off_label"
+        weekly_status = i18n.msg(weekly_key, day=html.escape(day_label), time=time_str)
 
-    not_set, none_value = i18n.msg("profile.not_set"), i18n.msg("profile.none_value")
-    return i18n.msg(
-        "profile.filled",
-        goal=html.escape(profile.goal or not_set),
-        preferences=html.escape(profile.dietary_preferences or not_set),
-        restrictions=html.escape(profile.restrictions or none_value),
-        notes=html.escape(profile.notes or "-"),
+    llm_status = (
+        html.escape(llm_provider_label) if llm_provider_label else i18n.msg("profile.llm_not_set")
+    )
+    oauth_status = (
+        i18n.msg("profile.oauth_connected") if has_oauth else i18n.msg("profile.oauth_disconnected")
+    )
+
+    account_block = i18n.msg(
+        "profile.account_summary",
         language=language_display,
         timezone=timezone_display,
+        weekly_status=weekly_status,
+        llm_status=llm_status,
+        oauth_status=oauth_status,
     )
+    return f"{base_block}\n\n{i18n.msg('profile.account_header')}\n{account_block}"

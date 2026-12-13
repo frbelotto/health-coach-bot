@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 
 from app.ai.factory import ModelRole, build_model
-from app.config import Settings
+from app.ai.providers import UserLLMConfig
 
 ONBOARDING_PARSER_SYSTEM_PROMPT = """
 You are an onboarding assistant that extracts a user's preferred language and timezone from natural language.
@@ -34,7 +34,7 @@ Strict rules:
 - Keep the exact `key` string unchanged for every entry and return every single key provided in the input.
 - Use natural, idiomatic, typo-free UI phrasing. Keep inline `buttons` concise and action-oriented.
 - Preserve ALL Python `.format(...)` placeholders (such as `{status}`, `{calories}`, `{title}`, `{rollback_note}`) EXACTLY as written — do NOT translate or rename placeholder keys inside `{...}`.
-- Preserve ALL literal Telegram slash commands (`/start`, `/barcode`, `/auth`, `/authcode`, `/today`, `/summary`, `/profile`, `/profile clear`) verbatim.
+- Preserve ALL literal Telegram slash commands (`/start`, `/barcode`, `/today`, `/summary`, `/profile`, `/profile clear`, `/llm`, `/auth`, `/disconnect`, `/delete_data`, `/invite`, `/users`, `/revoke`) verbatim.
 - Preserve ALL Telegram HTML tags (`<b>`, `</b>`, `<i>`, `</i>`, `<code>`, `</code>`, `<a href="...">`, `</a>`) and emojis intact.
 - NEVER convert HTML `<a href="...">...</a>` tags into Markdown `[label](url)` links, and ensure every opening HTML tag is properly closed with matching `>` and `</tag>`.
 - Use actual newline characters for line breaks — NEVER double-escape newlines or quotes as literal `\\n` or `\\"`.
@@ -95,10 +95,10 @@ class TranslatedCatalogs(BaseModel):
         )
 
 
-def create_onboarding_parser_agent(settings: Settings) -> Agent[None, OnboardingParseResult]:
+def create_onboarding_parser_agent(llm_config: UserLLMConfig) -> Agent[None, OnboardingParseResult]:
     """Create the Pydantic AI agent that parses natural-language onboarding input."""
     return Agent(
-        model=build_model(settings, role=ModelRole.FAST),
+        model=build_model(llm_config, role=ModelRole.FAST),
         output_type=OnboardingParseResult,
         system_prompt=ONBOARDING_PARSER_SYSTEM_PROMPT,
         retries=2,
@@ -106,7 +106,7 @@ def create_onboarding_parser_agent(settings: Settings) -> Agent[None, Onboarding
 
 
 async def parse_onboarding_input(
-    settings: Settings,
+    llm_config: UserLLMConfig,
     user_text: str,
     *,
     existing_language_code: str | None = None,
@@ -115,7 +115,7 @@ async def parse_onboarding_input(
     agent: Agent[None, OnboardingParseResult] | None = None,
 ) -> OnboardingParseResult:
     """Parse natural-language language and timezone input, preserving prior resolved fields."""
-    parser = agent or create_onboarding_parser_agent(settings)
+    parser = agent or create_onboarding_parser_agent(llm_config)
     context_lines = [f"User input: {user_text}"]
     if existing_language_code or existing_language_name:
         context_lines.append(
@@ -129,13 +129,13 @@ async def parse_onboarding_input(
 
 
 def create_catalog_translator_agent(
-    settings: Settings,
+    llm_config: UserLLMConfig,
     *,
     role: ModelRole = ModelRole.FAST,
 ) -> Agent[None, TranslatedCatalogs]:
     """Create the Pydantic AI agent that translates all UI catalogs in a single call."""
     return Agent(
-        model=build_model(settings, role=role),
+        model=build_model(llm_config, role=role),
         output_type=TranslatedCatalogs,
         system_prompt=CATALOG_TRANSLATOR_SYSTEM_PROMPT,
         retries=2,
@@ -143,7 +143,7 @@ def create_catalog_translator_agent(
 
 
 async def translate_all_catalogs(
-    settings: Settings,
+    llm_config: UserLLMConfig,
     *,
     language_code: str,
     language_name: str,
@@ -155,7 +155,7 @@ async def translate_all_catalogs(
     agent: Agent[None, TranslatedCatalogs] | None = None,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     """Translate buttons, commands, and messages in one structured LLM call."""
-    translator = agent or create_catalog_translator_agent(settings, role=role)
+    translator = agent or create_catalog_translator_agent(llm_config, role=role)
     payload = {
         "target_language_code": language_code,
         "target_language_name": language_name,

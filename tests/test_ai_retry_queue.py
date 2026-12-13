@@ -43,17 +43,18 @@ from app.i18n.service import (
 )
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.handlers import cmd_summary, handle_photo, handle_text
-from app.telegram.jobs import cleanup_stale_media_job, weekly_summary_job
+from app.telegram.jobs import cleanup_stale_media_job, weekly_summary_dispatcher_job
 from app.telegram.retry_queue import RetryQueueService, RetryTaskStatus
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
 
 
 def _make_settings(tmp_path: Path) -> Settings:
     return Settings(
         telegram_bot_token="123:test",
-        allowed_telegram_user_id=555,
+        admin_telegram_user_id=555,
+        token_encryption_key=TEST_FERNET_KEY,
         database_path=tmp_path / "test.db",
         media_cache_dir=tmp_path / "media_cache",
-        i18n_config_dir=tmp_path / "i18n",
         i18n_locales_dir=tmp_path / "i18n" / "locales",
     )
 
@@ -126,10 +127,11 @@ class FakeBot:
 @pytest.fixture
 async def env_bundle(tmp_path: Path):
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
+    i18n = I18nService(settings.i18n_locales_dir)
     bot, job_queue, gh_client = FakeBot(), FakeJobQueue(), SimpleNamespace()
     retry_queue = RetryQueueService(rng=random.Random(42))
     bot_data = {
@@ -327,7 +329,9 @@ async def test_photo_expire_previous_false_and_barcode_scaling_retry(
     await env_bundle.job_queue.jobs[0].callback(env_bundle.ctx)
     refreshed = await env_bundle.db.get_meal_draft(newer_draft.id)
     assert refreshed is not None and refreshed.status == "active"
-    assert len(list(env_bundle.settings.media_cache_dir.glob("*.jpg"))) == 1
+    assert not env_bundle.settings.media_cache_dir.exists()
+    recovered_draft = await env_bundle.db.get_active_meal_draft(555)
+    assert recovered_draft is not None and recovered_draft.media_paths == []
 
     off_spy = AsyncMock(
         return_value=BarcodeLookupResult(
@@ -393,7 +397,7 @@ async def test_refine_draft_protection_and_inactive_draft_cleanup(
     still_active = await env_bundle.db.get_meal_draft(draft.id)
     assert still_active is not None and still_active.status == "active"
 
-    await env_bundle.db.update_meal_draft(draft.id, status="cancelled")
+    await env_bundle.db.delete_meal_draft(draft.id)
     await env_bundle.job_queue.jobs[0].callback(env_bundle.ctx)
     assert env_bundle.bot.edited_messages[-1]["text"] == env_bundle.i18n.msg(
         "ai_retry.draft_no_longer_active"
@@ -482,7 +486,23 @@ async def test_multi_user_limits_deduplication_ttl_and_cancel_all(
         "ai_retry.already_queued"
     )
 
-    await weekly_summary_job(env_bundle.ctx)
+    await env_bundle.db.update_user_locale(
+        555, language_code="en-US", language_name="English", iana_timezone="UTC"
+    )
+    await env_bundle.db.save_oauth_tokens(
+        555,
+        access_token="acc-555",
+        refresh_token="ref-555",
+        expires_in_seconds=3600,
+        scope="scope1",
+    )
+    await env_bundle.db.update_user_weekly_summary(
+        555, enabled=True, day_of_week=6, hour=20, minute=0
+    )
+    await weekly_summary_dispatcher_job(
+        env_bundle.ctx,
+        now_utc=datetime(2026, 12, 6, 20, 5, tzinfo=UTC),
+    )
     await env_bundle.retry_queue.run_with_retry(
         operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
         bot=env_bundle.bot,

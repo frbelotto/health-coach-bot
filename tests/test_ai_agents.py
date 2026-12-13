@@ -22,6 +22,7 @@ from app.ai.coach import (
 )
 from app.ai.factory import build_model
 from app.ai.models import IntentKind, MealAnalysisResult, MealItem
+from app.ai.providers import AllowedProvider, UserLLMConfig
 from app.ai.router import classify_intent, create_router_agent
 from app.config import Settings
 from app.db import Database, UserProfileRecord
@@ -34,60 +35,52 @@ from app.google_health.models import (
 )
 from app.i18n.service import I18nService
 from app.telegram.formatters import format_meal_preview
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
 
 
-def test_build_model_uses_fallback_when_configured(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
-    settings = Settings(
-        _env_file=None,
-        gemini_api_key="test-key",
-        llm_model="google:gemini-4-hydrogen",
-        llm_fallback_models="google:gemini-3.8-flash,google:gemini-3.5-flash-lite",
+def test_build_model_uses_fallback_when_configured() -> None:
+    cfg = UserLLMConfig(
+        provider=AllowedProvider.GOOGLE,
+        api_key="AIzaTestFakeKey1234567890",
+        default_model="gemini-4-hydrogen",
+        fast_model="gemini-4-hydrogen",
+        coach_model="gemini-4-hydrogen",
+        fallback_models=["gemini-3.8-flash", "gemini-3.5-flash-lite"],
     )
-    model = build_model(settings)
+    model = build_model(cfg)
     assert isinstance(model, FallbackModel)
 
-    single_settings = Settings(
-        _env_file=None,
-        gemini_api_key="test-key",
-        llm_model="google:gemini-4-hydrogen",
-        llm_fallback_models="",
+    single_cfg = UserLLMConfig(
+        provider=AllowedProvider.GOOGLE,
+        api_key="AIzaTestFakeKey1234567890",
+        default_model="gemini-4-hydrogen",
+        fast_model="gemini-4-hydrogen",
+        coach_model="gemini-4-hydrogen",
+        fallback_models=[],
     )
-    assert build_model(single_settings) == "google:gemini-4-hydrogen"
+    assert not isinstance(build_model(single_cfg), FallbackModel)
 
 
 @pytest.mark.asyncio
-async def test_router_agent_with_test_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    settings = Settings(_env_file=None, gemini_api_key="test-key", llm_fallback_models="")
-    agent = create_router_agent(settings)
+async def test_router_agent_with_test_model() -> None:
+    agent = create_router_agent(TEST_LLM_CONFIG)
 
     with agent.override(model=TestModel()):
-        route = await classify_intent(settings, text="comi 2 ovos", agent=agent)
+        route = await classify_intent(TEST_LLM_CONFIG, text="comi 2 ovos", agent=agent)
         assert isinstance(route.intent, IntentKind)
 
 
 @pytest.mark.asyncio
-async def test_analyzer_and_refine_with_test_model(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    settings = Settings(
-        _env_file=None,
-        gemini_api_key="test-key",
-        llm_fallback_models="",
-        database_path=tmp_path / "test.db",
-    )
+async def test_analyzer_and_refine_with_test_model() -> None:
     from app.ai.analyzer import create_analyzer_agent
 
-    agent = create_analyzer_agent(settings, language="pt-BR")
+    agent = create_analyzer_agent(TEST_LLM_CONFIG, language="pt-BR")
     tz = ZoneInfo("America/Sao_Paulo")
     now = datetime(2026, 12, 3, 12, 0, tzinfo=tz)
 
     with agent.override(model=TestModel()):
         result, history_json = await analyze_new_meal(
-            settings,
+            TEST_LLM_CONFIG,
             now_local=now,
             caption_or_text="Arroz, feijão e frango",
             language="pt-BR",
@@ -98,7 +91,7 @@ async def test_analyzer_and_refine_with_test_model(
         assert history_json
 
         refined, updated_history = await refine_meal(
-            settings,
+            TEST_LLM_CONFIG,
             now_local=now,
             previous_history_json=history_json,
             current_draft=result,
@@ -112,30 +105,26 @@ async def test_analyzer_and_refine_with_test_model(
 
 
 @pytest.mark.asyncio
-async def test_coach_agent_persists_short_memory(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    db = Database(tmp_path / "test.db")
+async def test_coach_agent_persists_short_memory(tmp_path: Path) -> None:
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(12345)
     settings = Settings(
         _env_file=None,
-        gemini_api_key="test-key",
-        llm_fallback_models="",
         database_path=tmp_path / "test.db",
         coach_history_limit=6,
     )
     gh_client = GoogleHealthClient(settings, db)
     deps = CoachDeps(
         settings=settings,
+        llm_config=TEST_LLM_CONFIG,
         db=db,
         gh_client=gh_client,
         telegram_user_id=12345,
         language="pt-BR",
         tz=ZoneInfo("America/Sao_Paulo"),
     )
-    agent = create_coach_agent(settings, language="pt-BR")
+    agent = create_coach_agent(TEST_LLM_CONFIG, language="pt-BR")
 
     try:
         with agent.override(model=TestModel(call_tools=[])):
@@ -151,8 +140,6 @@ async def test_coach_agent_persists_short_memory(
 def _test_settings(tmp_path: Path, **extra: object) -> Settings:
     return Settings(
         _env_file=None,
-        gemini_api_key="test-key",
-        llm_fallback_models="",
         database_path=tmp_path / "test.db",
         **extra,  # type: ignore[arg-type]
     )
@@ -218,17 +205,15 @@ async def test_analyzer_and_refine_with_user_profile_context_and_coach_tip(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Verify user_profile_context is injected into analyze_new_meal and refine_meal with coach_tip in 1 call."""
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     from app.ai.analyzer import create_analyzer_agent
 
-    settings = _test_settings(tmp_path)
-    agent = create_analyzer_agent(settings, language="pt-BR")
+    agent = create_analyzer_agent(TEST_LLM_CONFIG, language="pt-BR")
     now = datetime(2026, 12, 7, 12, 30, tzinfo=ZoneInfo("America/Sao_Paulo"))
     meal_ctx = "User profile:\n- Goal: Body recomposition\nToday so far: 1100 kcal consumed"
 
     with agent.override(model=TestModel()):
         result, history_json = await analyze_new_meal(
-            settings,
+            TEST_LLM_CONFIG,
             now_local=now,
             caption_or_text="Arroz, feijão e frango",
             language="pt-BR",
@@ -238,7 +223,7 @@ async def test_analyzer_and_refine_with_user_profile_context_and_coach_tip(
         )
         assert isinstance(result.coach_tip, str) and "Body recomposition" in history_json
         refined, updated_history = await refine_meal(
-            settings,
+            TEST_LLM_CONFIG,
             now_local=now,
             previous_history_json=history_json,
             current_draft=result,
@@ -255,8 +240,7 @@ async def test_analyzer_and_refine_with_user_profile_context_and_coach_tip(
 
 def test_format_meal_preview_escapes_coach_tip_and_omits_when_empty(tmp_path: Path) -> None:
     """Verify format_meal_preview renders escaped coach_tip and omits empty/blank tips."""
-    i18n = I18nService(tmp_path / "i18n", tmp_path / "locales")
-    i18n.load()
+    i18n = I18nService(tmp_path / "locales")
     tz = ZoneInfo("America/Sao_Paulo")
     items = [
         MealItem(
@@ -303,8 +287,9 @@ async def test_run_coach_chat_preinjects_context_sanitizes_snapshots_and_weekly_
 ) -> None:
     """Verify run_coach_chat pre-injects/strips snapshots and generate_weekly_summary_text runs in 1 call."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    db = Database(tmp_path / "test.db")
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(12345)
     await db.upsert_user_profile(
         12345,
         goal="Body recomposition",
@@ -316,6 +301,7 @@ async def test_run_coach_chat_preinjects_context_sanitizes_snapshots_and_weekly_
     gh_client = GoogleHealthClient(settings, db)
     deps = CoachDeps(
         settings=settings,
+        llm_config=TEST_LLM_CONFIG,
         db=db,
         gh_client=gh_client,
         telegram_user_id=12345,
@@ -333,7 +319,7 @@ async def test_run_coach_chat_preinjects_context_sanitizes_snapshots_and_weekly_
         )
     )
     monkeypatch.setattr(coach_module, "get_daily_summary", daily_spy)
-    agent = create_coach_agent(settings, language="pt-BR")
+    agent = create_coach_agent(TEST_LLM_CONFIG, language="pt-BR")
     try:
         with agent.override(model=TestModel(call_tools=[])):
             reply = await run_coach_chat(deps, text="Como está meu dia hoje?", agent=agent)

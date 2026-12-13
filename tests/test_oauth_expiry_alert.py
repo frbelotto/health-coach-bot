@@ -11,25 +11,29 @@ from app.config import Settings
 from app.db import Database
 from app.i18n.service import I18nService
 from app.telegram.jobs import check_oauth_expiry_job
+from tests.conftest import TEST_FERNET_KEY
 
 
 @pytest.mark.asyncio
 async def test_oauth_state_anti_csrf(tmp_path: Path) -> None:
-    db = Database(tmp_path / "test.db")
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(777)
 
-    await db.save_oauth_state("state-abc", ttl_minutes=10)
-    assert await db.consume_oauth_state("state-wrong") is False
-    assert await db.consume_oauth_state("state-abc") is True
+    await db.save_oauth_state("state-abc", 777, ttl_minutes=10)
+    assert await db.consume_oauth_state("state-wrong") is None
+    assert await db.consume_oauth_state("state-abc") == 777
     # Single-use state
-    assert await db.consume_oauth_state("state-abc") is False
+    assert await db.consume_oauth_state("state-abc") is None
 
 
 @pytest.mark.asyncio
 async def test_oauth_expiry_alert_fires_on_day_6_once(tmp_path: Path) -> None:
-    db = Database(tmp_path / "test.db")
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
+    await db.ensure_admin_user(777)
     await db.save_oauth_tokens(
+        777,
         access_token="acc",
         refresh_token="ref",
         expires_in_seconds=3600,
@@ -44,15 +48,13 @@ async def test_oauth_expiry_alert_fires_on_day_6_once(tmp_path: Path) -> None:
 
     settings = Settings(
         _env_file=None,
-        allowed_telegram_user_id=777,
+        admin_telegram_user_id=777,
         google_client_id="client-id",
-        public_base_url="https://vps.tail.ts.net",
+        oauth_testing_expiry_alert=True,
         database_path=tmp_path / "test.db",
-        i18n_config_dir=tmp_path / "i18n",
         i18n_locales_dir=tmp_path / "locales",
     )
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    i18n = I18nService(settings.i18n_locales_dir)
     bot_mock = SimpleNamespace(send_message=AsyncMock())
     ctx = SimpleNamespace(
         bot=bot_mock,

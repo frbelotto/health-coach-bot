@@ -18,17 +18,18 @@ from app.i18n.service import I18nService
 from app.main import _handle_telegram_error, build_telegram_application
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.handlers import handle_text
-from app.telegram.onboarding import handle_onboarding_callback
+from app.telegram.onboarding import get_user_onboarding_state, handle_onboarding_callback
 from app.telegram.retry_queue import RetryQueueService
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
 
 
 def _make_settings(tmp_path: Path) -> Settings:
     return Settings(
         telegram_bot_token="123456:test-token",
-        allowed_telegram_user_id=555,
+        admin_telegram_user_id=555,
+        token_encryption_key=TEST_FERNET_KEY,
         database_path=tmp_path / "test.db",
         media_cache_dir=tmp_path / "media_cache",
-        i18n_config_dir=tmp_path / "i18n",
         i18n_locales_dir=tmp_path / "i18n" / "locales",
     )
 
@@ -36,10 +37,11 @@ def _make_settings(tmp_path: Path) -> Settings:
 @pytest.mark.asyncio
 async def test_handle_callback_query_continues_when_query_answer_expired(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
+    i18n = I18nService(settings.i18n_locales_dir)
 
     draft = await db.create_meal_draft(
         telegram_user_id=555,
@@ -72,9 +74,7 @@ async def test_handle_callback_query_continues_when_query_answer_expired(tmp_pat
 
     await handle_callback_query(update, context)
 
-    updated = await db.get_meal_draft(draft.id)
-    assert updated is not None
-    assert updated.status == "cancelled"
+    assert await db.get_meal_draft(draft.id) is None
     query.edit_message_text.assert_awaited_once_with(i18n.msg("callbacks.cancelled"))
 
 
@@ -84,10 +84,11 @@ async def test_handle_text_continues_when_typing_action_raises_network_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
+    i18n = I18nService(settings.i18n_locales_dir)
 
     monkeypatch.setattr(
         "app.telegram.handlers.classify_intent",
@@ -135,10 +136,11 @@ async def test_build_telegram_application_registers_error_handler_and_logs_clean
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
+    i18n = I18nService(settings.i18n_locales_dir)
     gh_client = GoogleHealthClient(settings, db, i18n=i18n)
 
     try:
@@ -177,14 +179,11 @@ async def test_build_telegram_application_registers_error_handler_and_logs_clean
 @pytest.mark.asyncio
 async def test_onboarding_callback_continues_when_query_answer_expired(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
-    assert not i18n.is_ready
-
-    i18n.onboarding_state.stage = "awaiting_confirmation"
-    i18n.onboarding_state.language_code = "pt-BR"
-    i18n.onboarding_state.language_name = "Portuguese (Brazil)"
-    i18n.onboarding_state.iana_timezone = "America/Sao_Paulo"
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
+    i18n = I18nService(settings.i18n_locales_dir)
 
     query = SimpleNamespace(
         data="onb:retry",
@@ -193,13 +192,18 @@ async def test_onboarding_callback_continues_when_query_answer_expired(tmp_path:
         message=None,
     )
     update = SimpleNamespace(effective_user=SimpleNamespace(id=555), callback_query=query)
-    context = SimpleNamespace(bot_data={"settings": settings, "i18n": i18n})
+    context = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
+    state = get_user_onboarding_state(context, 555)
+    state.stage = "awaiting_confirmation"
+    state.language_code = "pt-BR"
+    state.language_name = "Portuguese (Brazil)"
+    state.iana_timezone = "America/Sao_Paulo"
 
     with pytest.raises(ApplicationHandlerStop):
         await handle_onboarding_callback(update, context)
 
-    assert i18n.onboarding_state.stage == "awaiting_input"
-    assert i18n.onboarding_state.language_code is None
+    assert state.stage == "awaiting_input"
+    assert state.language_code is None
     query.edit_message_text.assert_awaited_once_with(
         i18n.onboarding("try_again_prompt"),
         reply_markup=None,
@@ -214,10 +218,10 @@ async def test_run_raises_runtime_error_when_updater_is_none(
     settings = Settings(
         _env_file=None,
         telegram_bot_token="123:token",
-        allowed_telegram_user_id=777,
+        admin_telegram_user_id=777,
+        token_encryption_key=TEST_FERNET_KEY,
         database_path=tmp_path / "test.db",
         media_cache_dir=tmp_path / "media",
-        i18n_config_dir=tmp_path / "i18n",
         i18n_locales_dir=tmp_path / "locales",
     )
     fake_app = SimpleNamespace(
@@ -229,7 +233,6 @@ async def test_run_raises_runtime_error_when_updater_is_none(
     )
 
     monkeypatch.setattr(main_module, "get_settings", lambda: settings)
-    monkeypatch.setattr(main_module, "validate_configured_models", lambda _cfg: None)
     monkeypatch.setattr(
         main_module,
         "I18nService",
@@ -238,7 +241,10 @@ async def test_run_raises_runtime_error_when_updater_is_none(
     monkeypatch.setattr(
         main_module,
         "Database",
-        lambda *_args, **_kwargs: SimpleNamespace(init=AsyncMock()),
+        lambda *_args, **_kwargs: SimpleNamespace(
+            init=AsyncMock(),
+            ensure_admin_user=AsyncMock(),
+        ),
     )
     monkeypatch.setattr(
         main_module,

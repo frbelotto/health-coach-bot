@@ -7,7 +7,12 @@ from datetime import date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from app.google_health.client import GoogleHealthAPIError, GoogleHealthAuthError, GoogleHealthClient
+from app.google_health.client import (
+    GoogleHealthAPIError,
+    GoogleHealthAuthError,
+    GoogleHealthClient,
+    ScopedGoogleHealthClient,
+)
 from app.google_health.models import (
     BodyMetricsSnapshot,
     DailyHealthSummary,
@@ -17,6 +22,8 @@ from app.google_health.models import (
     WeeklyHealthSummary,
     parse_protobuf_duration_seconds,
 )
+
+GoogleHealthClientLike = GoogleHealthClient | ScopedGoogleHealthClient
 
 logger = logging.getLogger(__name__)
 
@@ -247,7 +254,7 @@ def _parse_meal_log_point(
 
 
 async def _safe_daily_rollup(
-    client: GoogleHealthClient,
+    client: GoogleHealthClientLike,
     data_type: str,
     start_local: datetime,
     end_local: datetime,
@@ -263,7 +270,7 @@ async def _safe_daily_rollup(
 
 
 async def _safe_reconcile(
-    client: GoogleHealthClient,
+    client: GoogleHealthClientLike,
     data_type: str,
     filter_expr: str | None = None,
     *,
@@ -406,7 +413,7 @@ def _apply_body_and_recovery(
 
 
 async def get_health_range_summary(
-    client: GoogleHealthClient,
+    client: GoogleHealthClientLike,
     *,
     start_date: date,
     end_date: date,
@@ -579,7 +586,7 @@ async def get_health_range_summary(
 
 
 async def get_daily_summary(
-    client: GoogleHealthClient,
+    client: GoogleHealthClientLike,
     *,
     target_date: date,
     tz: ZoneInfo,
@@ -600,7 +607,7 @@ async def get_daily_summary(
 
 
 async def get_today_meal_context(
-    client: GoogleHealthClient,
+    client: GoogleHealthClientLike,
     *,
     target_date: date,
     tz: ZoneInfo,

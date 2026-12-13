@@ -16,8 +16,10 @@ from typing import Any
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
 
-from app.ai.errors import AIErrorAction, classify_ai_error, format_delay_label
-from app.i18n.service import I18nService
+from app.ai.errors import AIErrorAction, AIErrorKind, classify_ai_error, format_delay_label
+from app.i18n.service import I18nService, UserI18nView
+
+I18nLike = I18nService | UserI18nView
 
 logger = logging.getLogger(__name__)
 
@@ -263,6 +265,15 @@ class RetryQueueService:
             "[retry:%s] Cancelled %s (user=%s)", task.task_id, task.task_label, telegram_user_id
         )
         return True
+
+    def has_active_task(self, telegram_user_id: int, dedup_key: str) -> bool:
+        """Return whether an active retry task already exists for (user, dedup_key)."""
+        return any(
+            t.telegram_user_id == telegram_user_id
+            and t.dedup_key == dedup_key
+            and t.status in _ACTIVE_STATUSES
+            for t in self._tasks.values()
+        )
 
     def cancel_all_for_user(self, telegram_user_id: int) -> int:
         """Cancel and purge all queued tasks for a user (hook for /revoke and /delete_data)."""
@@ -702,9 +713,14 @@ class RetryQueueService:
         self._tasks.pop(task.task_id, None)
         task.status = RetryTaskStatus.FAILED
         self._release(task)
+        err_key = (
+            "llm.invalid_key_runtime"
+            if classification.kind == AIErrorKind.INVALID_API_KEY
+            else "ai_retry.permanent_failed"
+        )
         await self._notify_status(
             task,
             bot=bot,
             i18n=i18n,
-            text=i18n.msg("ai_retry.permanent_failed"),
+            text=i18n.msg(err_key),
         )

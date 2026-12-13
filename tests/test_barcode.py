@@ -34,6 +34,7 @@ from app.google_health.models import MealType
 from app.i18n.service import I18nService, _is_valid_telegram_html, _validate_catalog
 from app.telegram.handlers import cmd_barcode, handle_image_document, handle_photo
 from app.telegram.retry_queue import html_to_plain_text
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
 
 
 def _make_ean13_png_bytes(code: str = "7891000100103") -> bytes:
@@ -58,11 +59,11 @@ def _make_settings(tmp_path: Path) -> Settings:
     return Settings(
         _env_file=None,
         telegram_bot_token="123456:fake-token",
-        allowed_telegram_user_id=555,
+        admin_telegram_user_id=555,
+        token_encryption_key=TEST_FERNET_KEY,
         gemini_api_key="test-key",
         database_path=tmp_path / "health_coach.db",
         media_cache_dir=tmp_path / "media_cache",
-        i18n_config_dir=tmp_path / "i18n",
         i18n_locales_dir=tmp_path / "locales",
     )
 
@@ -334,10 +335,11 @@ async def test_barcode_handlers_unauthorized_and_zero_llm_caption_flow(
 ) -> None:
     """Photo with /barcode caption decodes locally, skips LLM and disk cache, and opens draft."""
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
+    i18n = I18nService(settings.i18n_locales_dir)
 
     bot_data: dict[str, Any] = {"settings": settings, "db": db, "i18n": i18n}
     ctx = SimpleNamespace(bot_data=bot_data, args=[])
@@ -401,10 +403,11 @@ async def test_barcode_two_step_with_consumption_text_and_image_document(
 ) -> None:
     """Two-step /barcode + text passes text-only context (image_bytes=None) and clears pending."""
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
+    i18n = I18nService(settings.i18n_locales_dir)
 
     bot_data: dict[str, Any] = {"settings": settings, "db": db, "i18n": i18n}
     ctx = SimpleNamespace(bot_data=bot_data, args=["ate", "half"])
@@ -472,10 +475,11 @@ async def test_barcode_error_branches_and_expired_pending_fallback(
 ) -> None:
     """Verify decode_failed, not_found, incomplete_nutrition, api_error, and expired pending fallback."""
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
+    i18n = I18nService(settings.i18n_locales_dir)
 
     bot_data: dict[str, Any] = {"settings": settings, "db": db, "i18n": i18n}
     ctx = SimpleNamespace(bot_data=bot_data)
@@ -592,10 +596,8 @@ def test_analyzer_prompt_includes_nutrition_label_and_reference_rules() -> None:
 
 def test_telegram_html_validation_and_catalog_fallback(tmp_path: Path) -> None:
     """Validate all base HTML templates and verify malformed LLM HTML falls back to English."""
-    i18n = I18nService(tmp_path / "i18n", tmp_path / "locales")
+    i18n = I18nService(tmp_path / "locales")
     for key, base_text in i18n._base_messages.items():  # noqa: SLF001
-        if key == "auth.code_usage":
-            continue  # Plain-text placeholder <oauth_code>
         assert _is_valid_telegram_html(base_text), f"Base template {key} has invalid Telegram HTML"
 
     assert _is_valid_telegram_html("<a href='https://example.com'>Link</a>") is True
@@ -608,25 +610,20 @@ def test_telegram_html_validation_and_catalog_fallback(tmp_path: Path) -> None:
     base_catalog = {
         "barcode.not_found": i18n._base_messages["barcode.not_found"],  # noqa: SLF001
         "auth.instructions": i18n._base_messages["auth.instructions"],  # noqa: SLF001
-        "auth.code_usage": i18n._base_messages["auth.code_usage"],  # noqa: SLF001
+        "auth.privacy_notice": i18n._base_messages["auth.privacy_notice"],  # noqa: SLF001
     }
     corrupted_translated = {
         "barcode.not_found": (
             "🔎 Código <code>{barcode}</code> não encontrado.\n"
             "• {product_link}\n• {contribute_link}\n<i>sem fechar"
         ),
-        "auth.instructions": (
-            "🔐 <b>Conectar</b>\n\n"
-            "[Autorizar via Tailscale]({tailscale_url})\n"
-            '<a href="{google_url}">Autorizar com Google</a>\n'
-            "<code>/authcode SEU_CODIGO</code>"
-        ),
-        "auth.code_usage": "Uso: /authcode <codigo_oauth>",
+        "auth.instructions": ("🔐 <b>Conectar</b>\n\n[Autorizar com Google]({google_url})"),
+        "auth.privacy_notice": "🛡️ <b>Privacidade</b>: Seus dados ficam isolados.",
     }
     validated = _validate_catalog(corrupted_translated, base_catalog, "messages")
     assert validated["barcode.not_found"] == base_catalog["barcode.not_found"]
     assert validated["auth.instructions"] == base_catalog["auth.instructions"]
-    assert validated["auth.code_usage"] == "Uso: /authcode <codigo_oauth>"
+    assert validated["auth.privacy_notice"] == "🛡️ <b>Privacidade</b>: Seus dados ficam isolados."
 
     broken_href_catalog = {
         "auth.instructions": i18n._base_messages["auth.instructions"],  # noqa: SLF001
@@ -661,10 +658,11 @@ async def test_barcode_reply_html_safe_falls_back_to_plain_text_on_bad_request(
 ) -> None:
     """Fall back to plain text preserving URLs when Telegram rejects malformed HTML."""
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
-    i18n.load()
+    await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
+    i18n = I18nService(settings.i18n_locales_dir)
 
     monkeypatch.setattr(
         "app.telegram.handlers.fetch_openfoodfacts_product",
@@ -714,9 +712,11 @@ async def test_localized_barcode_pt_br_replies_and_found_preview(
 ) -> None:
     """Verify pt-BR localized /barcode replies for NOT_FOUND, INCOMPLETE_NUTRITION, and FOUND."""
     settings = _make_settings(tmp_path)
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
-    i18n = I18nService(settings.i18n_config_dir, settings.i18n_locales_dir)
+    await db.ensure_admin_user(555)
+    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
+    i18n = I18nService(settings.i18n_locales_dir)
 
     pt_buttons = {k: f"[pt-BR] {v}" for k, v in i18n._base_buttons.items()}  # noqa: SLF001
     pt_commands = {k: f"[pt-BR] {v}" for k, v in i18n._base_commands.items()}  # noqa: SLF001
@@ -751,12 +751,18 @@ async def test_localized_barcode_pt_br_replies_and_found_preview(
             ),
         }
     )
-    await i18n.complete_onboarding(
-        settings,
+    await i18n.ensure_locale(
         language_code="pt-BR",
         language_name="Português (Brasil)",
         iana_timezone="America/Sao_Paulo",
+        llm_config=TEST_LLM_CONFIG,
         translator=AsyncMock(return_value=(pt_buttons, pt_commands, pt_messages)),
+    )
+    await db.update_user_locale(
+        555,
+        language_code="pt-BR",
+        language_name="Português (Brasil)",
+        iana_timezone="America/Sao_Paulo",
     )
 
     png_file = SimpleNamespace(

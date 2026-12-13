@@ -2,38 +2,40 @@
 
 ## Threat Model
 
-Mini Health Coach is designed as a **single-user, self-hosted personal assistant** running on a private server or local machine. It handles sensitive personal data:
+Mini Health Coach is a **private, invite-only multi-user BYOK (Bring Your Own Key) platform** (capped at 100 users) running on a self-hosted VPS. It processes sensitive multi-tenant data:
 
-- Google Health OAuth 2.0 access and refresh tokens
-- Meal photos, voice notes, nutrition logs, sleep, and exercise summaries
-- Telegram Bot API token and Google AI Studio API key
+- Per-user Google Health OAuth 2.0 access and refresh tokens
+- Per-user BYOK AI provider API keys (`google`, `openai`, `anthropic`, `openrouter`, `groq`, `mistral`)
+- Per-user meal photos, voice notes, nutrition logs, sleep, workouts, and body metrics
+- Telegram Bot API token and Google OAuth client credentials
 
-Because this is a private single-tenant service, the primary threats are:
+Primary threats addressed by the architecture:
 
-1. **Unauthorized Telegram access** — another Telegram user discovering the bot username and sending commands or prompts.
-2. **OAuth callback & token exposure** — CSRF, reflected XSS, or cached OAuth callback responses exposing authorization codes or errors.
-3. **At-rest credential and media exposure** — plaintext tokens in SQLite backups, overly permissive file modes on shared hosts, or lingering meal photos/audio in caches or draft history.
-4. **Secret leakage in logs, exceptions, or container builds** — secrets printed via `repr()`/tracebacks, raw OAuth responses echoed to HTTP clients, or `.env`/`data/` copied into Docker images.
+1. **Unauthorized Telegram access & privilege escalation** — uninvited users discovering the bot, or invited members attempting admin commands (`/invite`, `/users`, `/revoke`) or tampering with another user's drafts/callbacks/profile.
+2. **Credential & API key leakage** — plaintext keys in SQLite, `os.environ` cross-user leakage, API keys lingering in Telegram chat history, or secret exposure in logs/exceptions.
+3. **OAuth CSRF, account hijacking & unlinked Google Health accounts** — stolen/replayed `state` parameters, unlinked Google accounts failing silently after consent, or reflected XSS on callback error pages.
+4. **SSRF & path traversal** — user-supplied arbitrary LLM `base_url` endpoints, malicious `language_code` locale paths, or cross-user `media_cache` path access.
+5. **Lingering temporary data** — unencrypted meal photos persisted on disk, unbounded retention of finalized/expired drafts, undo entries, invite tokens, or orphaned data after `/revoke` or `/delete_data`.
 
 ## Trust Boundaries & Controls
 
-- **Telegram User Allowlist:** Every incoming update (messages, photos, voice notes, callback queries, and commands) is gated against `ALLOWED_TELEGRAM_USER_ID`. Unauthorized users are rejected immediately.
-- **Loopback + Tailscale Serve OAuth:** The FastAPI OAuth server binds to `127.0.0.1` by default (`0.0.0.0` only inside Docker where `docker-compose.yml` publishes `127.0.0.1:8080:8080`). It is intended to be exposed only via a private Tailscale Serve HTTPS endpoint or local SSH tunnel, never directly on a public interface. OAuth `state` tokens are cryptographically random, single-use, and expire after 15 minutes.
-- **OAuth Callback Hardening:** Callback errors are HTML-escaped (`html.escape`) to prevent reflected XSS, and OAuth responses include `Cache-Control: no-store`, `Pragma: no-cache`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
-- **Fernet At-Rest Encryption:** When `TOKEN_ENCRYPTION_KEY` is configured, Google OAuth `access_token` and `refresh_token` are encrypted with `cryptography.fernet.Fernet` before being written to SQLite.
-- **POSIX File Permissions:** On POSIX systems, the SQLite parent directory is restricted to `0o700` and the database file (plus `-wal` and `-shm` files when present) to `0o600`.
-- **Ephemeral Media & Draft Scrubbing:** Downloaded photos and audio are stored temporarily in `MEDIA_CACHE_DIR` and deleted when drafts are saved, cancelled, or expired. Periodic cleanup also scrubs `message_history_json` (which can contain base64-encoded media) on non-active drafts.
-- **Sanitized Logs & Errors:** Sensitive configuration fields use `pydantic.SecretStr` so they are masked in `repr()`/debug output. OAuth token exchange and refresh failures log only HTTP status codes and safe OAuth `error` codes, never raw response bodies or tokens.
-- **Hardened Non-Root Container:** The Docker container runs as unprivileged `USER appuser` (`10001:10001`), keeps application code and `.venv` read-only (owned by `root`), restricts writable ownership to `/app/data` (`health-coach-data` named volume) and `/app/locales`, and runs with `cap_drop: [ALL]` and `security_opt: [no-new-privileges:true]`.
-- **Docker Build Isolation:** `.dockerignore` excludes `.env`, `data/`, `*.db*`, `media_cache/`, `.git/`, and local caches from Docker build contexts.
+- **Invite-Only Access & RBAC:** Only `ADMIN_TELEGRAM_USER_ID` starts registered (`role='admin'`). Members join exclusively via single-use, 7-day invite tokens stored as `SHA-256` hashes (never plaintext), with uniform error responses to prevent token oracles and a hard `MAX_USERS=100` cap. Admin commands enforce `role == 'admin'` and block admin self-revocation.
+- **Tenant-Scoped Queries & Callbacks:** All `meal_drafts`, `logged_entries`, `user_profile`, `coach_messages`, `user_llm_config`, `oauth_tokens`, and `oauth_states` queries filter by `telegram_user_id` and use `ON DELETE CASCADE` foreign keys. Callback handlers verify resource ownership before mutating or returning data.
+- **SSRF-Safe BYOK Isolation:** `/llm` restricts providers to a fixed allowlist (`google`, `openai`, `anthropic`, `openrouter`, `groq`, `mistral`) with **no custom `base_url`**. The bot deletes the user's API key message immediately upon receipt (`message.delete()`), never mutates `os.environ`, and passes explicit per-request `Provider(api_key=...)` instances.
+- **Mandatory Encryption at Rest & Secret Hygiene:** `TOKEN_ENCRYPTION_KEY` is strictly required at startup (`Database.__init__` rejects missing/invalid keys). Both Google OAuth tokens and BYOK AI API keys are encrypted with Fernet before persistence in SQLite (`0o700` directory and `0o600` DB/WAL/SHM permissions on POSIX hosts). Core credentials use Pydantic `SecretStr` with `hide_input_in_errors=True`, and `httpx`/`httpcore`/`httpx2` loggers are clamped to `WARNING` to prevent secret/URL leaks.
+- **Tailscale Funnel & OAuth Hardening:** FastAPI binds to `127.0.0.1:8080` on the host, exposing **only** `/oauth/callback` via `tailscale funnel --bg --set-path /oauth/callback http://127.0.0.1:8080/oauth/callback` (`/oauth/start` and `/authcode` are removed). OAuth `state` tokens are single-use, expire in 15 minutes, and bind to `telegram_user_id`. On callback, [`users.getIdentity`](https://developers.google.com/health/reference/rest/v4/users/getIdentity) verifies Google Health linkage (`ACCOUNT_NOT_LINKED` revokes the token immediately without saving). Callback HTML escapes all dynamic values (`html.escape`) and sets `Cache-Control: no-store`, `Pragma: no-cache`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
+- **In-Memory Media & Locale Path Safety:** Meal photos are optimized in memory without writing `.jpg` files to `media_cache/`. Path boundary checks (`.resolve().is_relative_to(...)`) remain enforced for legacy `media_cache/<user_id>/` cleanup, `/delete_data`, and `/revoke`. Locale codes are strictly validated (`^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$`, normalizing primary/region casing and rejecting `..`, `/`, `\`, and NUL bytes) before touching `/app/locales`.
+- **Bounded Data Lifecycle & Retention:** `meal_drafts` rows are deleted immediately on save/cancel and on expiration (unless protected by an active `RetryQueue` task). `logged_entries` rows are deleted immediately on Undo and purged after `UNDO_RETENTION_DAYS` (default `7`). Expired/used `invite_tokens` are purged after 30 days, and expired `oauth_states` are purged every 5 minutes.
+- **Full Offboarding & Data Autonomy:** `/disconnect` revokes and deletes Google OAuth tokens. `/delete_data` (for members) and `/revoke` (by admin) revoke Google tokens, cancel pending `RetryQueue` tasks, clear in-memory states, delete `media_cache/<user_id>/`, clear `BotCommandScopeChat`, and cascade-delete all SQLite rows (admin `/delete_data` wipes personal data while preserving `role='admin'`).
+- **Hardened Non-Root Container:** Runs as unprivileged `USER appuser` (`10001:10001`) with `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, `health-coach-data:/app/data` named volume, and bounded `json-file` log rotation (`10m × 3 = 30 MB` cap).
 
 ## Operator Checklist Before Deploying
 
-- [ ] Set a strong, unique `ALLOWED_TELEGRAM_USER_ID` (never leave it at `0` or a placeholder).
-- [ ] Generate and set `TOKEN_ENCRYPTION_KEY` using `Fernet.generate_key()` before running `/auth`.
-- [ ] Keep `OAUTH_HOST=127.0.0.1` (or loopback port binding in `docker-compose.yml`) and terminate TLS privately via Tailscale Serve or an SSH tunnel.
-- [ ] Verify `.env` permissions (`chmod 600 .env`) and never commit `.env` or `data/` to version control.
-- [ ] Review Google Cloud OAuth consent screen settings and keep the app in Testing mode with only your Google account listed as a test user.
+- [ ] Set `ADMIN_TELEGRAM_USER_ID` to your numeric Telegram ID and generate a strong `TOKEN_ENCRYPTION_KEY`.
+- [ ] Back up both `TOKEN_ENCRYPTION_KEY` and the `health-coach-data` Docker volume securely (losing the key renders encrypted tokens/keys unreadable).
+- [ ] Expose only `/oauth/callback` via Tailscale Funnel (`tailscale funnel --bg --set-path /oauth/callback http://127.0.0.1:8080/oauth/callback`).
+- [ ] Verify `.env` permissions (`chmod 600 .env`) and never commit `.env` or `data/`.
+- [ ] Publish your Google Cloud OAuth app to **In Production** (external, up to 100 unverified users) or list test users explicitly in *Testing* mode (with `OAUTH_TESTING_EXPIRY_ALERT=true`).
 
 ## Reporting a Vulnerability
 
