@@ -242,10 +242,10 @@ async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     invite_url = f"https://t.me/{bot_username or 'bot'}?start={INVITE_START_PREFIX}{raw_token}"
 
     logger.info(
-        "Admin %s created invite token_hash=%s label=%r",
+        "Admin %s created invite token_hash=%s has_label=%s",
         user.telegram_user_id,
         invite.token_hash[:8],
-        invite.label,
+        bool(invite.label),
     )
 
     label_line = f"🏷️ <b>Label:</b> {html.escape(invite.label)}\n" if invite.label else ""

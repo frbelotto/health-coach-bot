@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -23,6 +24,18 @@ from app.ai.providers import AllowedProvider, UserLLMConfig
 logger = logging.getLogger(__name__)
 INVITE_TOKEN_PURGE_DAYS = 30
 _SQLITE_DELETE_CHUNK_SIZE = 500
+_FERNET_PREFIX = "fernet:"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_ENCRYPTED_COLUMN_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("users", "telegram_user_id", ("username", "display_name")),
+    ("invite_tokens", "token_hash", ("label",)),
+    ("user_profile", "telegram_user_id", ("goal", "dietary_preferences", "restrictions", "notes")),
+    ("coach_messages", "telegram_user_id", ("messages_json",)),
+    ("meal_drafts", "id", ("draft_json", "message_history_json", "media_paths_json")),
+    ("logged_entries", "id", ("summary_text", "resource_names_json")),
+    ("oauth_tokens", "telegram_user_id", ("access_token", "refresh_token")),
+    ("user_llm_config", "telegram_user_id", ("api_key_encrypted",)),
+)
 
 
 def _utc_now() -> datetime:
@@ -55,6 +68,19 @@ def _restrict_path_permissions(path: Path, mode: int) -> None:
 def hash_invite_token(raw_token: str) -> str:
     """Return the SHA-256 hex digest of an invite token for safe storage."""
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def hash_oauth_state(raw_state: str) -> str:
+    """Return the SHA-256 hex digest of an OAuth CSRF state token.
+
+    Intent:
+        Ensure ephemeral OAuth state tokens are never persisted in plaintext
+        inside SQLite while preserving deterministic single-use lookup.
+
+    Constraints:
+        - Output is always a lowercase 64-character hexadecimal SHA-256 digest.
+    """
+    return hashlib.sha256(raw_state.encode("utf-8")).hexdigest()
 
 
 @dataclass(slots=True)
@@ -163,21 +189,77 @@ class Database:
         self._invite_lock = asyncio.Lock()
 
     def _encrypt(self, value: str) -> str:
+        """Encrypt a non-empty string with Fernet using the ``fernet:`` prefix.
+
+        Intent:
+            Protect sensitive database fields at rest while tagging ciphertexts
+            so migrations and readers can distinguish encrypted values.
+
+        Constraints:
+            - Empty strings are returned unchanged.
+            - Non-empty values always return a ``fernet:``-prefixed ciphertext.
+        """
         if not value:
             return value
         token = self._fernet.encrypt(value.encode("utf-8")).decode("utf-8")
-        return f"fernet:{token}"
+        return f"{_FERNET_PREFIX}{token}"
 
     def _decrypt(self, value: str) -> str:
+        """Decrypt a ``fernet:``-prefixed ciphertext or return empty/legacy text.
+
+        Intent:
+            Transparently decode encrypted database columns while failing
+            explicitly if ``TOKEN_ENCRYPTION_KEY`` does not match.
+
+        Constraints:
+            - Raises ``RuntimeError`` on ``InvalidToken`` without leaking ciphertext.
+            - Empty strings are returned unchanged.
+        """
         if not value:
             return value
-        if value.startswith("fernet:"):
-            raw = value.removeprefix("fernet:").encode("utf-8")
+        if value.startswith(_FERNET_PREFIX):
+            raw = value.removeprefix(_FERNET_PREFIX).encode("utf-8")
             try:
                 return self._fernet.decrypt(raw).decode("utf-8")
             except InvalidToken as exc:
-                raise RuntimeError("Failed to decrypt token with TOKEN_ENCRYPTION_KEY.") from exc
+                raise RuntimeError(
+                    "Failed to decrypt database field with TOKEN_ENCRYPTION_KEY."
+                ) from exc
         return value
+
+    def _encrypt_optional(self, value: str | None) -> str | None:
+        """Encrypt an optional string while preserving SQL ``NULL`` values.
+
+        Intent:
+            Allow nullable identity and history columns to keep ``NULL`` semantics
+            (e.g., for ``COALESCE`` updates) without storing plaintext strings.
+        """
+        if value is None:
+            return None
+        return self._encrypt(value)
+
+    def _decrypt_optional(self, value: Any) -> str | None:
+        """Decrypt an optional database column while preserving ``None``.
+
+        Intent:
+            Normalize nullable SQLite values during row-to-record hydration.
+        """
+        if value is None:
+            return None
+        return self._decrypt(str(value))
+
+    def _decrypt_json_list(self, raw: Any) -> list[str]:
+        """Decrypt and parse a JSON-encoded list of strings from SQLite.
+
+        Intent:
+            Centralize decryption and JSON decoding for ``media_paths_json``
+            and ``resource_names_json`` across reads, cleanup, and offboarding.
+
+        Constraints:
+            - Returns ``[]`` when ``raw`` is ``None`` or empty.
+        """
+        text = self._decrypt(str(raw)) if raw else "[]"
+        return list(json.loads(text or "[]"))
 
     def _restrict_db_files(self) -> None:
         _restrict_path_permissions(self.db_path.parent, 0o700)
@@ -192,6 +274,7 @@ class Database:
             conn.row_factory = aiosqlite.Row
             await conn.execute("PRAGMA journal_mode=WAL;")
             await conn.execute("PRAGMA foreign_keys=ON;")
+            await conn.execute("PRAGMA secure_delete = ON;")
             self._restrict_db_files()
             yield conn
 
@@ -309,18 +392,114 @@ class Database:
                 """
             )
             await conn.commit()
+            await self._verify_existing_ciphertext_key(conn)
+            migrated_counts, purged_states = await self._migrate_plaintext_fields_in_conn(conn)
+            await conn.commit()
+            if migrated_counts or purged_states > 0:
+                await conn.execute("VACUUM;")
+                await conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                logger.info(
+                    "Completed startup SQLite encryption migration (tables=%s, purged_legacy_oauth_states=%d)",
+                    migrated_counts,
+                    purged_states,
+                )
         self._restrict_db_files()
+
+    async def _verify_existing_ciphertext_key(self, conn: aiosqlite.Connection) -> None:
+        """Verify ``TOKEN_ENCRYPTION_KEY`` against existing ``fernet:`` samples before migrating.
+
+        Intent:
+            Fail fast on startup if the configured key does not match previously
+            encrypted rows, preventing mixed-key database corruption during migration.
+
+        Constraints:
+            - Must not mutate any rows.
+            - Raises ``RuntimeError`` if any existing ``fernet:`` sample fails decryption.
+        """
+        for table, _pk_col, columns in _ENCRYPTED_COLUMN_SPECS:
+            for col in columns:
+                cur = await conn.execute(
+                    f"SELECT {col} FROM {table} WHERE substr({col}, 1, 7) = ? LIMIT 1",
+                    (_FERNET_PREFIX,),
+                )
+                row = await cur.fetchone()
+                if row is not None:
+                    self._decrypt(str(row[col]))
+
+    async def _migrate_plaintext_fields_in_conn(
+        self,
+        conn: aiosqlite.Connection,
+    ) -> tuple[dict[str, int], int]:
+        """Idempotently encrypt legacy plaintext columns and purge non-hashed OAuth states.
+
+        Intent:
+            Upgrade pre-existing plaintext databases in place inside a single
+            transaction while acting as a fast no-op on already-migrated databases.
+
+        Constraints:
+            - Preserves ``NULL``, empty strings, and existing ``fernet:`` ciphertexts.
+            - Never logs user IDs or field values; returns aggregate counts only.
+        """
+        migrated_counts: dict[str, int] = {}
+        for table, pk_col, columns in _ENCRYPTED_COLUMN_SPECS:
+            where_clause = " OR ".join(
+                f"({col} IS NOT NULL AND {col} != '' AND substr({col}, 1, 7) != ?)"
+                for col in columns
+            )
+            cur = await conn.execute(
+                f"SELECT {pk_col}, {', '.join(columns)} FROM {table} WHERE {where_clause}",
+                (_FERNET_PREFIX,) * len(columns),
+            )
+            rows = await cur.fetchall()
+            if not rows:
+                continue
+
+            set_clause = ", ".join(f"{col} = ?" for col in columns)
+            updates: list[tuple[Any, ...]] = []
+            for row in rows:
+                encrypted_values: list[Any] = []
+                for col in columns:
+                    val = row[col]
+                    if val is None or val == "" or str(val).startswith(_FERNET_PREFIX):
+                        encrypted_values.append(val)
+                    else:
+                        encrypted_values.append(self._encrypt(str(val)))
+                encrypted_values.append(row[pk_col])
+                updates.append(tuple(encrypted_values))
+
+            await conn.executemany(
+                f"UPDATE {table} SET {set_clause} WHERE {pk_col} = ?",
+                updates,
+            )
+            migrated_counts[table] = len(updates)
+
+        state_cur = await conn.execute("SELECT state FROM oauth_states")
+        legacy_states = [
+            str(row["state"])
+            for row in await state_cur.fetchall()
+            if not _SHA256_HEX_RE.fullmatch(str(row["state"]))
+        ]
+        purged_states = 0
+        for start in range(0, len(legacy_states), _SQLITE_DELETE_CHUNK_SIZE):
+            chunk = legacy_states[start : start + _SQLITE_DELETE_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            del_cur = await conn.execute(
+                f"DELETE FROM oauth_states WHERE state IN ({placeholders})",
+                chunk,
+            )
+            purged_states += del_cur.rowcount
+
+        return migrated_counts, purged_states
 
     # ------------------------------------------------------------------
     # Users & Invites (Multi-tenant access control)
     # ------------------------------------------------------------------
-    @staticmethod
-    def _row_to_user(row: aiosqlite.Row) -> UserRecord:
+    def _row_to_user(self, row: aiosqlite.Row) -> UserRecord:
         return UserRecord(
             telegram_user_id=int(row["telegram_user_id"]),
             role=str(row["role"]),
-            username=str(row["username"]) if row["username"] is not None else None,
-            display_name=str(row["display_name"]) if row["display_name"] is not None else None,
+            username=self._decrypt_optional(row["username"]),
+            display_name=self._decrypt_optional(row["display_name"]),
             language_code=str(row["language_code"]) if row["language_code"] is not None else None,
             language_name=str(row["language_name"]) if row["language_name"] is not None else None,
             iana_timezone=str(row["iana_timezone"]) if row["iana_timezone"] is not None else None,
@@ -350,12 +529,11 @@ class Database:
             updated_at=_parse_iso(str(row["updated_at"])) or _utc_now(),
         )
 
-    @staticmethod
-    def _row_to_invite(row: aiosqlite.Row) -> InviteTokenRecord:
+    def _row_to_invite(self, row: aiosqlite.Row) -> InviteTokenRecord:
         return InviteTokenRecord(
             token_hash=str(row["token_hash"]),
             created_by=int(row["created_by"]),
-            label=str(row["label"] or ""),
+            label=self._decrypt(str(row["label"] or "")),
             expires_at=_parse_iso(str(row["expires_at"])) or _utc_now(),
             used_by=int(row["used_by"]) if row["used_by"] is not None else None,
             used_at=_parse_iso(str(row["used_at"]) if row["used_at"] else None),
@@ -371,6 +549,8 @@ class Database:
     ) -> UserRecord:
         """Idempotently bootstrap or promote the configured administrator account."""
         now = _iso(_utc_now())
+        enc_username = self._encrypt_optional(username)
+        enc_display_name = self._encrypt_optional(display_name)
         async with self._connect() as conn:
             await conn.execute(
                 """
@@ -383,7 +563,7 @@ class Database:
                     display_name = COALESCE(excluded.display_name, users.display_name),
                     updated_at = excluded.updated_at
                 """,
-                (telegram_user_id, username, display_name, now, now),
+                (telegram_user_id, enc_username, enc_display_name, now, now),
             )
             await conn.commit()
         user = await self.get_user(telegram_user_id)
@@ -455,7 +635,10 @@ class Database:
             row = await cur.fetchone()
             if not row:
                 return
-            if row["username"] == username and row["display_name"] == display_name:
+            if (
+                self._decrypt_optional(row["username"]) == username
+                and self._decrypt_optional(row["display_name"]) == display_name
+            ):
                 return
             await conn.execute(
                 """
@@ -463,7 +646,12 @@ class Database:
                 SET username = ?, display_name = ?, updated_at = ?
                 WHERE telegram_user_id = ?
                 """,
-                (username, display_name, _iso(_utc_now()), telegram_user_id),
+                (
+                    self._encrypt_optional(username),
+                    self._encrypt_optional(display_name),
+                    _iso(_utc_now()),
+                    telegram_user_id,
+                ),
             )
             await conn.commit()
 
@@ -488,7 +676,7 @@ class Database:
                     token_hash, created_by, label, expires_at, created_at
                 ) VALUES (?, ?, ?, ?, ?)
                 """,
-                (token_hash, created_by, clean_label, _iso(expires_at), _iso(now)),
+                (token_hash, created_by, self._encrypt(clean_label), _iso(expires_at), _iso(now)),
             )
             cur = await conn.execute(
                 "SELECT * FROM invite_tokens WHERE token_hash = ?",
@@ -562,7 +750,13 @@ class Database:
                     telegram_user_id, role, username, display_name, created_at, updated_at
                 ) VALUES (?, 'member', ?, ?, ?, ?)
                 """,
-                (telegram_user_id, username, display_name, now, now),
+                (
+                    telegram_user_id,
+                    self._encrypt_optional(username),
+                    self._encrypt_optional(display_name),
+                    now,
+                    now,
+                ),
             )
             final_cur = await conn.execute(
                 "SELECT * FROM invite_tokens WHERE token_hash = ?",
@@ -584,7 +778,7 @@ class Database:
             media_rows = await cur_media.fetchall()
             paths: list[str] = []
             for row in media_rows:
-                paths.extend(json.loads(str(row["media_paths_json"] or "[]")))
+                paths.extend(self._decrypt_json_list(row["media_paths_json"]))
 
             del_cur = await conn.execute(
                 "DELETE FROM users WHERE telegram_user_id = ?",
@@ -604,7 +798,7 @@ class Database:
             media_rows = await cur_media.fetchall()
             paths: list[str] = []
             for row in media_rows:
-                paths.extend(json.loads(str(row["media_paths_json"] or "[]")))
+                paths.extend(self._decrypt_json_list(row["media_paths_json"]))
 
             for table in (
                 "logged_entries",
@@ -845,28 +1039,32 @@ class Database:
         telegram_user_id: int,
         ttl_minutes: int = 15,
     ) -> None:
-        """Persist a short-lived OAuth CSRF state bound to a specific Telegram user."""
+        """Persist a short-lived OAuth CSRF state hash bound to a specific Telegram user."""
         expires_at = _iso(_utc_now() + timedelta(minutes=ttl_minutes))
+        state_hash = hash_oauth_state(state)
         async with self._connect() as conn:
             await conn.execute("DELETE FROM oauth_states WHERE expires_at < ?", (_iso(_utc_now()),))
             await conn.execute(
                 "INSERT OR REPLACE INTO oauth_states (state, telegram_user_id, expires_at) VALUES (?, ?, ?)",
-                (state, telegram_user_id, expires_at),
+                (state_hash, telegram_user_id, expires_at),
             )
             await conn.commit()
 
     async def consume_oauth_state(self, state: str) -> int | None:
         """Consume a one-time OAuth state and return its bound telegram_user_id if unexpired."""
+        if not state:
+            return None
         now = _iso(_utc_now())
+        state_hash = hash_oauth_state(state)
         async with self._connect() as conn:
             cur = await conn.execute(
                 "SELECT state, telegram_user_id, expires_at FROM oauth_states WHERE state = ?",
-                (state,),
+                (state_hash,),
             )
             row = await cur.fetchone()
             if not row:
                 return None
-            await conn.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
+            await conn.execute("DELETE FROM oauth_states WHERE state = ?", (state_hash,))
             await conn.commit()
             if str(row["expires_at"]) < now:
                 return None
@@ -998,8 +1196,8 @@ class Database:
             for row in rows:
                 user = UserRecord(
                     telegram_user_id=int(row["u_telegram_user_id"]),
-                    username=str(row["u_username"]) if row["u_username"] else None,
-                    display_name=str(row["u_display_name"]) if row["u_display_name"] else None,
+                    username=self._decrypt_optional(row["u_username"]),
+                    display_name=self._decrypt_optional(row["u_display_name"]),
                     role=str(row["u_role"]),
                     language_code=str(row["u_language_code"]) if row["u_language_code"] else None,
                     language_name=str(row["u_language_name"]) if row["u_language_name"] else None,
@@ -1083,9 +1281,9 @@ class Database:
                     telegram_user_id,
                     chat_id,
                     granularity_mode,
-                    draft_json,
-                    message_history_json,
-                    json.dumps(media_paths),
+                    self._encrypt(draft_json),
+                    self._encrypt_optional(message_history_json),
+                    self._encrypt(json.dumps(media_paths)),
                     _iso(now),
                     _iso(now),
                     _iso(expires_at),
@@ -1107,11 +1305,13 @@ class Database:
             ),
             status=str(row["status"]),
             granularity_mode=str(row["granularity_mode"]),
-            draft_json=str(row["draft_json"]),
+            draft_json=self._decrypt(str(row["draft_json"])),
             message_history_json=(
-                str(row["message_history_json"]) if row["message_history_json"] else None
+                self._decrypt(str(row["message_history_json"]))
+                if row["message_history_json"]
+                else None
             ),
-            media_paths=list(json.loads(str(row["media_paths_json"] or "[]"))),
+            media_paths=self._decrypt_json_list(row["media_paths_json"]),
             created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
             updated_at=_parse_iso(str(row["updated_at"])) or _utc_now(),
             expires_at=_parse_iso(str(row["expires_at"])) or _utc_now(),
@@ -1164,13 +1364,13 @@ class Database:
             values.append(granularity_mode)
         if draft_json is not None:
             fields.append("draft_json = ?")
-            values.append(draft_json)
+            values.append(self._encrypt(draft_json))
         if message_history_json is not None:
             fields.append("message_history_json = ?")
-            values.append(message_history_json)
+            values.append(self._encrypt(message_history_json))
         if media_paths is not None:
             fields.append("media_paths_json = ?")
-            values.append(json.dumps(media_paths))
+            values.append(self._encrypt(json.dumps(media_paths)))
         if ttl_minutes is not None:
             fields.append("expires_at = ?")
             values.append(_iso(now + timedelta(minutes=ttl_minutes)))
@@ -1217,7 +1417,7 @@ class Database:
         ids: list[int] = []
         for row in rows:
             ids.append(int(row["id"]))
-            paths.extend(json.loads(str(row["media_paths_json"] or "[]")))
+            paths.extend(self._decrypt_json_list(row["media_paths_json"]))
 
         deleted_count = 0
         for start in range(0, len(ids), _SQLITE_DELETE_CHUNK_SIZE):
@@ -1358,8 +1558,8 @@ class Database:
                     draft_id,
                     telegram_user_id,
                     data_type,
-                    json.dumps(resource_names),
-                    summary_text,
+                    self._encrypt(json.dumps(resource_names)),
+                    self._encrypt(summary_text),
                     _iso(now),
                 ),
             )
@@ -1380,8 +1580,8 @@ class Database:
                 draft_id=int(row["draft_id"]) if row["draft_id"] is not None else None,
                 telegram_user_id=int(row["telegram_user_id"]),
                 data_type=str(row["data_type"]),
-                resource_names=list(json.loads(str(row["resource_names_json"]))),
-                summary_text=str(row["summary_text"]),
+                resource_names=self._decrypt_json_list(row["resource_names_json"]),
+                summary_text=self._decrypt(str(row["summary_text"])),
                 created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
             )
 
@@ -1406,10 +1606,10 @@ class Database:
                 return None
             return UserProfileRecord(
                 telegram_user_id=int(row["telegram_user_id"]),
-                goal=str(row["goal"]),
-                dietary_preferences=str(row["dietary_preferences"]),
-                restrictions=str(row["restrictions"]),
-                notes=str(row["notes"]),
+                goal=self._decrypt(str(row["goal"])),
+                dietary_preferences=self._decrypt(str(row["dietary_preferences"])),
+                restrictions=self._decrypt(str(row["restrictions"])),
+                notes=self._decrypt(str(row["notes"])),
                 updated_at=_parse_iso(str(row["updated_at"])) or _utc_now(),
             )
 
@@ -1450,7 +1650,14 @@ class Database:
                     notes = excluded.notes,
                     updated_at = excluded.updated_at
                 """,
-                (telegram_user_id, new_goal, new_prefs, new_restr, new_notes, now),
+                (
+                    telegram_user_id,
+                    self._encrypt(new_goal),
+                    self._encrypt(new_prefs),
+                    self._encrypt(new_restr),
+                    self._encrypt(new_notes),
+                    now,
+                ),
             )
             await conn.commit()
         profile = await self.get_user_profile(telegram_user_id)
@@ -1464,7 +1671,7 @@ class Database:
                 (telegram_user_id,),
             )
             row = await cur.fetchone()
-            return str(row["messages_json"]) if row else None
+            return self._decrypt(str(row["messages_json"])) if row else None
 
     async def save_coach_messages_json(self, telegram_user_id: int, messages_json: str) -> None:
         async with self._connect() as conn:
@@ -1476,6 +1683,6 @@ class Database:
                     messages_json = excluded.messages_json,
                     updated_at = excluded.updated_at
                 """,
-                (telegram_user_id, messages_json, _iso(_utc_now())),
+                (telegram_user_id, self._encrypt(messages_json), _iso(_utc_now())),
             )
             await conn.commit()

@@ -136,7 +136,7 @@ python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).de
 | --- | --- | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | **Yes** | — | Bot token from `@BotFather`. |
 | `ADMIN_TELEGRAM_USER_ID` | **Yes** | — | Numeric Telegram ID of the administrator (`@userinfobot`). |
-| `TOKEN_ENCRYPTION_KEY` | **Yes** | — | Fernet key encrypting OAuth tokens and BYOK API keys in SQLite. Startup aborts if missing/invalid. |
+| `TOKEN_ENCRYPTION_KEY` | **Yes** | — | Fernet key encrypting all non-key personal, health, conversation, identity, OAuth token, and BYOK key columns in SQLite. Startup aborts if missing/invalid. |
 | `GOOGLE_CLIENT_ID` | **Yes** | — | Google Cloud OAuth 2.0 Web Client ID. |
 | `GOOGLE_CLIENT_SECRET` | **Yes** | — | Google Cloud OAuth 2.0 Web Client Secret. |
 | `GOOGLE_REDIRECT_URI` | **Yes** | `http://127.0.0.1:8080/oauth/callback` | Set to `https://<your-machine>.<your-tailnet>.ts.net/oauth/callback`. |
@@ -187,6 +187,8 @@ The image and Compose stack enforce:
 
 ### Updating to a New Version
 
+> **Note:** Upgrading from a pre-encryption database runs an automatic, **one-way** startup migration (`Database.init()`) that encrypts legacy personal, health, conversation, and identity columns in place and runs `VACUUM`. **Back up `health-coach-data` first** and keep your existing `TOKEN_ENCRYPTION_KEY` unchanged in `.env` — downgrading back to an older commit after migration is not supported without restoring the pre-upgrade backup.
+
 ```bash
 git pull
 docker compose up -d --build
@@ -233,7 +235,7 @@ If you are upgrading an existing single-user deployment from `main`:
 
 ## 8. Backup & Restore
 
-> **Critical:** Encrypted tokens and BYOK keys in SQLite **cannot** be decrypted without the exact `TOKEN_ENCRYPTION_KEY` used to write them. Always back up `.env` (or `TOKEN_ENCRYPTION_KEY`) and the `health-coach-data` volume together.
+> **Critical:** Encrypted user profiles, identity fields, conversation history, drafts, OAuth tokens, and BYOK keys in SQLite **cannot** be decrypted without the exact `TOKEN_ENCRYPTION_KEY` used to write them. Always back up `.env` (or `TOKEN_ENCRYPTION_KEY`) and the `health-coach-data` volume together.
 
 **Create a backup:**
 
