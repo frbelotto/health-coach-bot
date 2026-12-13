@@ -21,6 +21,8 @@ from pydantic import SecretStr
 from app.ai.providers import AllowedProvider, UserLLMConfig
 
 logger = logging.getLogger(__name__)
+INVITE_TOKEN_PURGE_DAYS = 30
+_SQLITE_DELETE_CHUNK_SIZE = 500
 
 
 def _utc_now() -> datetime:
@@ -132,6 +134,17 @@ class UserProfileRecord:
     restrictions: str
     notes: str
     updated_at: datetime
+
+
+@dataclass(slots=True)
+class CleanupStats:
+    """Summary of rows and legacy media paths purged by periodic maintenance."""
+
+    stale_media_paths: list[str]
+    deleted_drafts: int
+    deleted_logged_entries: int
+    deleted_invite_tokens: int
+    deleted_oauth_states: int
 
 
 class Database:
@@ -1170,55 +1183,157 @@ class Database:
             await conn.execute(sql, values)
             await conn.commit()
 
-    async def expire_and_collect_stale_media(
+    async def delete_meal_draft(self, draft_id: int) -> bool:
+        """Delete a meal draft row immediately (ON DELETE SET NULL preserves logged_entries)."""
+        async with self._connect() as conn:
+            cur = await conn.execute("DELETE FROM meal_drafts WHERE id = ?", (draft_id,))
+            await conn.commit()
+            return cur.rowcount > 0
+
+    async def _purge_meal_drafts_in_conn(
         self,
+        conn: aiosqlite.Connection,
         *,
+        now_iso: str,
         protected_draft_ids: set[int] | None = None,
-    ) -> list[str]:
-        """Mark expired drafts as 'expired', scrub message history, and return media paths for deletion."""
-        now = _iso(_utc_now())
+    ) -> tuple[list[str], int]:
+        """Collect residual media paths and delete expired or finalized meal_drafts rows."""
         protected = sorted(protected_draft_ids) if protected_draft_ids else []
         protection_clause = ""
-        params: list[Any] = [now]
+        params: list[Any] = [now_iso]
         if protected:
             placeholders = ",".join("?" for _ in protected)
             protection_clause = f" AND id NOT IN ({placeholders})"
             params.extend(protected)
 
-        async with self._connect() as conn:
-            cur = await conn.execute(
-                f"""
-                SELECT id, media_paths_json FROM meal_drafts
-                WHERE (status = 'active' AND expires_at <= ?{protection_clause})
-                   OR (
-                       status IN ('saved', 'cancelled', 'expired')
-                       AND (media_paths_json != '[]' OR COALESCE(message_history_json, '') != '')
-                   )
-                """,
-                params,
-            )
-            rows = await cur.fetchall()
-            paths: list[str] = []
-            ids: list[int] = []
-            for row in rows:
-                ids.append(int(row["id"]))
-                paths.extend(json.loads(str(row["media_paths_json"] or "[]")))
+        cur = await conn.execute(
+            f"""
+            SELECT id, media_paths_json FROM meal_drafts
+            WHERE (status = 'active' AND expires_at <= ?{protection_clause})
+               OR status IN ('saved', 'cancelled', 'expired')
+            """,
+            params,
+        )
+        rows = await cur.fetchall()
+        paths: list[str] = []
+        ids: list[int] = []
+        for row in rows:
+            ids.append(int(row["id"]))
+            paths.extend(json.loads(str(row["media_paths_json"] or "[]")))
 
-            if ids:
-                placeholders = ",".join("?" for _ in ids)
-                await conn.execute(
-                    f"""
-                    UPDATE meal_drafts
-                    SET status = CASE WHEN status = 'active' THEN 'expired' ELSE status END,
-                        media_paths_json = '[]',
-                        message_history_json = '',
-                        updated_at = ?
-                    WHERE id IN ({placeholders})
-                    """,
-                    [now, *ids],
-                )
-                await conn.commit()
+        deleted_count = 0
+        for start in range(0, len(ids), _SQLITE_DELETE_CHUNK_SIZE):
+            chunk = ids[start : start + _SQLITE_DELETE_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            del_cur = await conn.execute(
+                f"DELETE FROM meal_drafts WHERE id IN ({placeholders})",
+                chunk,
+            )
+            deleted_count += del_cur.rowcount
+
+        return paths, deleted_count
+
+    async def _purge_logged_entries_in_conn(
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        now_dt: datetime,
+        retention_days: int,
+    ) -> int:
+        """Delete legacy undone rows and logged_entries older than retention_days."""
+        cutoff = _iso(now_dt - timedelta(days=max(retention_days, 1)))
+        cur = await conn.execute(
+            "DELETE FROM logged_entries WHERE undone = 1 OR created_at <= ?",
+            (cutoff,),
+        )
+        return cur.rowcount
+
+    async def _purge_invite_tokens_in_conn(
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        now_dt: datetime,
+        retention_days: int = INVITE_TOKEN_PURGE_DAYS,
+    ) -> int:
+        """Delete expired or used invite_tokens older than retention_days."""
+        cutoff = _iso(now_dt - timedelta(days=max(retention_days, 1)))
+        cur = await conn.execute(
+            """
+            DELETE FROM invite_tokens
+            WHERE (used_by IS NULL AND expires_at <= ?)
+               OR (used_by IS NOT NULL AND COALESCE(used_at, created_at) <= ?)
+            """,
+            (cutoff, cutoff),
+        )
+        return cur.rowcount
+
+    async def _purge_oauth_states_in_conn(
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        now_iso: str,
+    ) -> int:
+        """Delete expired OAuth CSRF state tokens."""
+        cur = await conn.execute(
+            "DELETE FROM oauth_states WHERE expires_at <= ?",
+            (now_iso,),
+        )
+        return cur.rowcount
+
+    async def expire_and_collect_stale_media(
+        self,
+        *,
+        protected_draft_ids: set[int] | None = None,
+    ) -> list[str]:
+        """Delete expired or finalized drafts and return any residual media paths for deletion."""
+        now_iso = _iso(_utc_now())
+        async with self._connect() as conn:
+            paths, _ = await self._purge_meal_drafts_in_conn(
+                conn,
+                now_iso=now_iso,
+                protected_draft_ids=protected_draft_ids,
+            )
+            await conn.commit()
             return paths
+
+    async def run_periodic_cleanup(
+        self,
+        *,
+        protected_draft_ids: set[int] | None = None,
+        undo_retention_days: int = 7,
+        invite_retention_days: int = INVITE_TOKEN_PURGE_DAYS,
+    ) -> CleanupStats:
+        """Purge expired/finalized drafts, stale undo entries, old invites, and expired OAuth states."""
+        now_dt = _utc_now()
+        now_iso = _iso(now_dt)
+        async with self._connect() as conn:
+            stale_paths, deleted_drafts = await self._purge_meal_drafts_in_conn(
+                conn,
+                now_iso=now_iso,
+                protected_draft_ids=protected_draft_ids,
+            )
+            deleted_logged = await self._purge_logged_entries_in_conn(
+                conn,
+                now_dt=now_dt,
+                retention_days=undo_retention_days,
+            )
+            deleted_invites = await self._purge_invite_tokens_in_conn(
+                conn,
+                now_dt=now_dt,
+                retention_days=invite_retention_days,
+            )
+            deleted_states = await self._purge_oauth_states_in_conn(
+                conn,
+                now_iso=now_iso,
+            )
+            await conn.commit()
+        return CleanupStats(
+            stale_media_paths=stale_paths,
+            deleted_drafts=deleted_drafts,
+            deleted_logged_entries=deleted_logged,
+            deleted_invite_tokens=deleted_invites,
+            deleted_oauth_states=deleted_states,
+        )
 
     # ------------------------------------------------------------------
     # Logged entries (Undo support)
@@ -1273,10 +1388,12 @@ class Database:
                 created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
             )
 
-    async def mark_logged_entry_undone(self, entry_id: int) -> None:
+    async def delete_logged_entry(self, entry_id: int) -> bool:
+        """Delete a logged_entries row immediately after successful Undo."""
         async with self._connect() as conn:
-            await conn.execute("UPDATE logged_entries SET undone = 1 WHERE id = ?", (entry_id,))
+            cur = await conn.execute("DELETE FROM logged_entries WHERE id = ?", (entry_id,))
             await conn.commit()
+            return cur.rowcount > 0
 
     # ------------------------------------------------------------------
     # User profile & Coach short memory

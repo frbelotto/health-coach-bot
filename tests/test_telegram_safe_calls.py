@@ -74,9 +74,7 @@ async def test_handle_callback_query_continues_when_query_answer_expired(tmp_pat
 
     await handle_callback_query(update, context)
 
-    updated = await db.get_meal_draft(draft.id)
-    assert updated is not None
-    assert updated.status == "cancelled"
+    assert await db.get_meal_draft(draft.id) is None
     query.edit_message_text.assert_awaited_once_with(i18n.msg("callbacks.cancelled"))
 
 

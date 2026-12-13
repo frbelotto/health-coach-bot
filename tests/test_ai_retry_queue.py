@@ -329,7 +329,9 @@ async def test_photo_expire_previous_false_and_barcode_scaling_retry(
     await env_bundle.job_queue.jobs[0].callback(env_bundle.ctx)
     refreshed = await env_bundle.db.get_meal_draft(newer_draft.id)
     assert refreshed is not None and refreshed.status == "active"
-    assert len(list((env_bundle.settings.media_cache_dir / "555").glob("*.jpg"))) == 1
+    assert not env_bundle.settings.media_cache_dir.exists()
+    recovered_draft = await env_bundle.db.get_active_meal_draft(555)
+    assert recovered_draft is not None and recovered_draft.media_paths == []
 
     off_spy = AsyncMock(
         return_value=BarcodeLookupResult(
@@ -395,7 +397,7 @@ async def test_refine_draft_protection_and_inactive_draft_cleanup(
     still_active = await env_bundle.db.get_meal_draft(draft.id)
     assert still_active is not None and still_active.status == "active"
 
-    await env_bundle.db.update_meal_draft(draft.id, status="cancelled")
+    await env_bundle.db.delete_meal_draft(draft.id)
     await env_bundle.job_queue.jobs[0].callback(env_bundle.ctx)
     assert env_bundle.bot.edited_messages[-1]["text"] == env_bundle.i18n.msg(
         "ai_retry.draft_no_longer_active"

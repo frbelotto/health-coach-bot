@@ -2,12 +2,9 @@ from __future__ import annotations
 
 import html
 import logging
-import os
 import re
 import time
-import uuid
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -59,7 +56,6 @@ from app.telegram.callbacks import (
     render_profile_message,
 )
 from app.telegram.formatters import format_daily_summary, format_meal_preview
-from app.telegram.media import user_media_dir
 from app.telegram.retry_queue import (
     RetryOperation,
     RetryQueueService,
@@ -138,16 +134,6 @@ def _get_deps(
         language=user_i18n.language_code,
         tz=user_i18n.tz,
     )
-
-
-def _restrict_path_permissions(path: Path, mode: int) -> None:
-    """Restrict filesystem permissions on POSIX hosts; ignore errors on unsupported filesystems."""
-    if os.name != "posix":
-        return
-    try:
-        os.chmod(path, mode)
-    except OSError as exc:
-        logger.warning("Could not apply permissions %o to %s: %s", mode, path, exc)
 
 
 async def _reply_text_for_flow(
@@ -762,7 +748,7 @@ async def _refine_existing_draft(
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle meal photos by optimizing the image, caching it securely, and creating a draft."""
+    """Handle meal photos by optimizing the image in memory and creating a draft."""
     settings: Settings = context.bot_data["settings"]
     auth = await _get_authorized_and_i18n(update, context)
     if auth is None or not update.message or not update.message.photo or not update.effective_user:
@@ -811,10 +797,6 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             iana_timezone=i18n.iana_timezone,
             user_profile_context=meal_context,
         )
-        user_cache_dir = user_media_dir(settings.media_cache_dir, user_id)
-        temp_path = user_cache_dir / f"{uuid.uuid4().hex}.jpg"
-        temp_path.write_bytes(optimized)
-        _restrict_path_permissions(temp_path, 0o600)
         await _send_new_draft_preview(
             update=update,
             context=context,
@@ -823,7 +805,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             i18n=i18n,
             analysis=analysis,
             history_json=history_json,
-            media_paths=[str(temp_path)],
+            media_paths=[],
             is_retry=is_retry,
         )
 

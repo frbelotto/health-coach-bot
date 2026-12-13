@@ -97,11 +97,7 @@ async def test_expire_clears_message_history_and_cleanup_enforces_cache_boundary
 
     stale_paths = await db.expire_and_collect_stale_media()
     assert stale_paths == [str(inside_file)]
-
-    expired_draft = await db.get_meal_draft(draft.id)
-    assert expired_draft is not None
-    assert expired_draft.status == "expired"
-    assert expired_draft.message_history_json is None
+    assert await db.get_meal_draft(draft.id) is None
 
     _cleanup_media_files([str(inside_file), str(outside_file)], cache_dir)
     assert not inside_file.exists()

@@ -463,13 +463,9 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if not draft or draft.telegram_user_id != user.id or draft.status != "active":
             await query.edit_message_text(i18n.msg("callbacks.draft_expired"))
             return
-        _cleanup_media_files(draft.media_paths, settings.media_cache_dir)
-        await db.update_meal_draft(
-            draft_id,
-            status="cancelled",
-            message_history_json="",
-            media_paths=[],
-        )
+        if draft.media_paths:
+            _cleanup_media_files(draft.media_paths, settings.media_cache_dir)
+        await db.delete_meal_draft(draft_id)
         await query.edit_message_text(i18n.msg("callbacks.cancelled"))
         return
 
@@ -581,13 +577,9 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             )
             entry_ids.append(rec.id)
 
-        _cleanup_media_files(draft.media_paths, settings.media_cache_dir)
-        await db.update_meal_draft(
-            draft.id,
-            status="saved",
-            message_history_json="",
-            media_paths=[],
-        )
+        if draft.media_paths:
+            _cleanup_media_files(draft.media_paths, settings.media_cache_dir)
+        await db.delete_meal_draft(draft.id)
 
         msg = i18n.msg("meal.saved_header", title=html.escape(analysis.summary_title))
         if analysis.items:
@@ -618,19 +610,25 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await query.edit_message_text(i18n.msg("callbacks.undo_empty"))
             return
 
+        deleted_count = 0
         try:
             for eid in entry_ids:
                 entry = await db.get_logged_entry(eid)
                 if not entry or entry.telegram_user_id != user.id or entry.undone:
                     continue
                 await gh_client.batch_delete(entry.data_type, entry.resource_names)
-                await db.mark_logged_entry_undone(eid)
+                await db.delete_logged_entry(eid)
+                deleted_count += 1
         except GoogleHealthAuthError as exc:
             await query.message.reply_text(f"🔐 {i18n.msg(f'auth_errors.{exc.error_key}')}")
             return
         except GoogleHealthAPIError:
             logger.exception("Failed to undo entries %s in Google Health", entry_ids)
             await query.message.reply_text(i18n.msg("callbacks.undo_failed"))
+            return
+
+        if deleted_count == 0:
+            await query.edit_message_text(i18n.msg("callbacks.undo_expired"))
             return
 
         await query.edit_message_text(i18n.msg("callbacks.undo_success"))

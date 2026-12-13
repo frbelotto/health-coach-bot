@@ -142,6 +142,7 @@ python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().
 | `INVITE_TTL_DAYS` | No | `7` | Expiration window in days for `/invite` links (`1..30`). |
 | `OAUTH_TESTING_EXPIRY_ALERT` | No | `false` | Enable 6-day OAuth renewal alerts (only needed in Google Cloud *Testing* mode). |
 | `DRAFT_TTL_MINUTES` | No | `30` | Expiration window for unconfirmed meal drafts (`5..180`). |
+| `UNDO_RETENTION_DAYS` | No | `7` | Retention window in days for post-save Undo entries (`1..90`). |
 | `COACH_HISTORY_LIMIT` | No | `14` | Per-user Coach short-term memory message limit (`2..40`). |
 | `OPENFOODFACTS_USER_AGENT` | No | `MiniHealthCoach/0.1 (...)` | Descriptive `User-Agent` sent to Open Food Facts API v2. |
 
@@ -173,7 +174,7 @@ From an external device (e.g., phone on cellular with Tailscale OFF):
 The image and Compose stack enforce:
 - Unprivileged runtime user `appuser` (`10001:10001`)
 - `cap_drop: [ALL]` and `no-new-privileges:true`
-- Persistent named volume `health-coach-data` mounted at `/app/data` (`health_coach.db` + `media_cache/<user_id>/`)
+- Persistent named volume `health-coach-data` mounted at `/app/data` (`health_coach.db`, plus legacy `media_cache/` cleanup on upgraded volumes)
 - Ephemeral `/app/locales` inside the container (regenerated lazily on demand per language)
 - Bounded container log rotation (`json-file`, `max-size: 10m`, `max-file: 3`, capped at 30 MB) to prevent disk exhaustion on error loops
 

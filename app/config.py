@@ -64,6 +64,12 @@ class Settings(BaseSettings):
     )
 
     draft_ttl_minutes: int = Field(default=30, ge=5, le=180)
+    undo_retention_days: int = Field(
+        default=7,
+        ge=1,
+        le=90,
+        description="Retention window in days for logged_entries supporting the post-save Undo button",
+    )
     coach_history_limit: int = Field(default=14, ge=2, le=40)
 
     # Barcode & Open Food Facts

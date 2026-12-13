@@ -61,6 +61,7 @@
   "callbacks.undo_empty": "⚠️ No entries found to undo.",
   "callbacks.undo_failed": "⚠️ Failed to undo entry in Google Health. Please try again later.",
   "callbacks.undo_success": "↩️ Entry successfully removed from Google Health.",
+  "callbacks.undo_expired": "⏳ This entry can no longer be undone (it was already undone or the undo window has expired).",
   "auth_errors.not_connected": "Google Health account is not connected yet. Use /auth in Telegram to authorize.",
   "auth_errors.session_expired": "OAuth session expired or revoked. Use /auth in Telegram to reconnect.",
   "auth_errors.missing_access_token": "Could not refresh Google Health access token. Use /auth in Telegram to reconnect.",

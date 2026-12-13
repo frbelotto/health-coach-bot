@@ -56,10 +56,10 @@ Send any of the following directly in chat:
 - **Text message** (e.g., *"2 scrambled eggs, 1 slice whole-wheat toast, black coffee, 500ml water"*).
 
 The bot replies with an **interactive preview** (calories, protein, carbs, fat, hydration, and a personalized **Coach tip**):
-- **Save to Google Health:** Writes the entries to your Google Health account and shows your updated daily totals plus an **Undo** button.
+- **Save to Google Health:** Writes the entries to your Google Health account and shows your updated daily totals plus an **Undo** button (available during the configured retention window, 7 days by default).
 - **Group into 1 entry / Split items:** Toggle between saving a single combined meal or separate items.
 - **Refine before saving:** Send a follow-up text or voice note (e.g., *"make it 150g instead"* or *"lunch at 13:00"*) to update the preview.
-- **Cancel:** Discards the draft and deletes the cached photo immediately.
+- **Cancel:** Discards the draft and its temporary data immediately.
 
 ### Barcode Lookup (`/barcode`)
 1. Run `/barcode` and send a clear photo of a product barcode (or send it as an uncompressed **File/Document**).

@@ -25,7 +25,7 @@ WEEKLY_JOB_NAME = "weekly_summary"
 
 
 async def cleanup_stale_media_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Remove temporary media files from expired or finalized drafts and purge expired manual retries."""
+    """Purge expired/finalized drafts, stale undo/invite/OAuth records, legacy media, and expired retries."""
     settings: Settings = context.bot_data["settings"]
     db: Database = context.bot_data["db"]
     retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
@@ -51,9 +51,26 @@ async def cleanup_stale_media_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     )
         protected_draft_ids = retry_queue.protected_draft_ids() or None
 
-    stale_paths = await db.expire_and_collect_stale_media(protected_draft_ids=protected_draft_ids)
-    if stale_paths:
-        _cleanup_media_files(stale_paths, settings.media_cache_dir)
+    stats = await db.run_periodic_cleanup(
+        protected_draft_ids=protected_draft_ids,
+        undo_retention_days=settings.undo_retention_days,
+    )
+    if stats.stale_media_paths:
+        _cleanup_media_files(stats.stale_media_paths, settings.media_cache_dir)
+    if (
+        stats.deleted_drafts
+        or stats.deleted_logged_entries
+        or stats.deleted_invite_tokens
+        or stats.deleted_oauth_states
+    ):
+        logger.info(
+            "Periodic cleanup purged drafts=%s logged_entries=%s invite_tokens=%s oauth_states=%s legacy_media=%s",
+            stats.deleted_drafts,
+            stats.deleted_logged_entries,
+            stats.deleted_invite_tokens,
+            stats.deleted_oauth_states,
+            len(stats.stale_media_paths),
+        )
 
 
 async def check_oauth_expiry_job(context: ContextTypes.DEFAULT_TYPE) -> None:

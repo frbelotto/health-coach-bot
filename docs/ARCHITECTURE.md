@@ -35,7 +35,7 @@ flowchart LR
         AI["app.ai (Explicit Per-Request Factory, Router, Analyzer, Coach)"]
         GH["app.google_health (GoogleHealthClient + ScopedGoogleHealthClient)"]
         OAuth["app.oauth_server (FastAPI /healthz + /oauth/callback)"]
-        DB[("SQLite WAL (Fernet Encrypted) + media_cache/<user_id>/")]
+        DB[("SQLite WAL (Fernet Encrypted)")]
     end
 
     Users -->|"Messages, Photos, Voice, Commands"| TG
@@ -79,8 +79,9 @@ All user-owned tables reference `users(telegram_user_id)` with `ON DELETE CASCAD
 3. **Step 2 — Language & Timezone:** Users without `language_code` / `iana_timezone` reply in natural language; `FAST` model parses BCP-47 + `ZoneInfo`. `I18nService.ensure_locale()` acquires a per-language `asyncio.Lock` and translates catalogs into `/app/locales/<lang>/` only if not already cached, then syncs localized `BotCommandScopeChat` commands.
 4. **Step 3 — `/auth` Consent Gate & `users.getIdentity`:** `/auth` requires accepting the Privacy & Non-Medical Notice (`privacy_accepted_at`), then issues a state-bound Google OAuth link. `/oauth/callback` verifies [`users.getIdentity`](https://developers.google.com/health/reference/rest/v4/users/getIdentity) (`ACCOUNT_NOT_LINKED` revokes the token and skips persistence) before saving encrypted tokens and notifying the user in Telegram.
 
-### 4.2 Per-User Background Jobs & Media Isolation
-- **Media Cache Isolation:** Downloaded photos are stored under `media_cache/<telegram_user_id>/` (`0o700` dir, `0o600` files on POSIX) with strict `.resolve().is_relative_to(...)` boundary checks.
+### 4.2 Per-User Background Jobs & Data Lifecycle Hygiene
+- **In-Memory Photo Processing & Legacy Media Safety:** Meal photos are EXIF-normalized and resized in memory (zero `.jpg` files written to `media_cache/`), while `cleanup_media_files()` and `cleanup_user_media_dir()` remain active with strict `.resolve().is_relative_to(...)` boundary checks for legacy volume cleanup, `/delete_data`, and `/revoke`.
+- **Periodic Data Lifecycle Cleanup (`cleanup_stale_media_job`):** Runs every 5 minutes, executing a single SQLite transaction (`Database.run_periodic_cleanup()`) that deletes expired/finalized `meal_drafts` (respecting `RetryQueue.protected_draft_ids()`), purges `logged_entries` older than `UNDO_RETENTION_DAYS` (default `7`) or already undone, purges expired/used `invite_tokens` older than 30 days, and purges expired `oauth_states`.
 - **Weekly Summary Dispatcher (`weekly_summary_dispatcher_job`):** Runs every 60 seconds, evaluating each user who opted in via `/profile` and configured `(day_of_week, hour, minute)` in their `ZoneInfo` (disabled by default for new accounts). Dispatches with `asyncio.Semaphore(3)`, per-user error isolation, and records `last_weekly_summary_key` (`YYYY-Www`) **only after** Telegram delivery succeeds.
 - **Conditional Testing Expiry Alert:** `check_oauth_expiry_job` is registered and executed **only** when `OAUTH_TESTING_EXPIRY_ALERT=true`.
 - **Data Autonomy & Offboarding:** `/disconnect` revokes and deletes Google OAuth tokens. `/delete_data` (member) and `/revoke <id>` (admin) revoke Google tokens, cancel `RetryQueue` tasks, clear in-memory states, delete `media_cache/<user_id>/`, clear `BotCommandScopeChat`, and cascade-delete all SQLite rows (admin `/delete_data` resets personal data while preserving `role='admin'`).
