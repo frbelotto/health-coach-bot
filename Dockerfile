@@ -11,9 +11,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Minimal system dependencies (TLS certificates and timezone data)
+# Minimal system dependencies (TLS certificates, DejaVu Unicode fonts for PDF guide, and timezone data)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    fonts-dejavu-core \
     tzdata \
     && rm -rf /var/lib/apt/lists/*
 
@@ -32,6 +33,9 @@ RUN groupadd --system --gid 10001 appuser \
     && chown -R appuser:appuser /app/data /app/locales
 
 USER appuser
+
+# Pre-generate default English onboarding guide PDF as unprivileged appuser
+RUN python -m app.guide.build --output-dir /app/locales
 
 EXPOSE 8080
 

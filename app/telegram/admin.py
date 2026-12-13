@@ -6,10 +6,14 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from telegram import BotCommandScopeChat, Update
+from telegram.constants import ChatAction
+from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from app.config import Settings
 from app.db import Database, UserRecord
+from app.guide import GuideArtifact, GuideService, build_forwardable_invite_caption
+from app.i18n.service import I18nService, UserI18nView, normalize_language_code
 from app.oauth_server import revoke_google_token
 from app.telegram.media import (
     cleanup_media_files as _cleanup_media_files,
@@ -19,7 +23,6 @@ from app.telegram.media import (
 )
 
 if TYPE_CHECKING:
-    from app.i18n.service import I18nService, UserI18nView
     from app.telegram.retry_queue import RetryQueueService
 
 logger = logging.getLogger(__name__)
@@ -122,6 +125,100 @@ def _format_tg_identity(
     return " ".join(parts)
 
 
+def _parse_invite_args(args: list[str] | None) -> tuple[str, str | None, bool]:
+    """Parse optional ``--lang <locale>`` and ``--no-guide`` flags alongside invite label."""
+    if not args:
+        return "", None, True
+
+    requested_lang: str | None = None
+    attach_guide = True
+    label_parts: list[str] = []
+    idx = 0
+    while idx < len(args):
+        token = args[idx]
+        if token == "--no-guide":
+            attach_guide = False
+        elif token == "--lang":
+            if idx + 1 >= len(args):
+                raise ValueError("Missing locale after --lang.")
+            idx += 1
+            requested_lang = normalize_language_code(args[idx])
+        elif token.startswith("--lang="):
+            raw_lang = token.removeprefix("--lang=")
+            requested_lang = normalize_language_code(raw_lang)
+        else:
+            label_parts.append(token)
+        idx += 1
+
+    label = " ".join(label_parts).strip()[:64]
+    return label, requested_lang, attach_guide
+
+
+def _resolve_guide_service(context: ContextTypes.DEFAULT_TYPE, settings: Settings) -> GuideService:
+    """Return shared ``GuideService`` from ``bot_data``, creating one lazily if omitted."""
+    bot_data = getattr(context, "bot_data", None)
+    if isinstance(bot_data, dict):
+        existing = bot_data.get("guide_service")
+        if isinstance(existing, GuideService):
+            return existing
+        i18n = bot_data.get("i18n")
+        service = GuideService(
+            settings.i18n_locales_dir,
+            settings,
+            i18n=i18n if isinstance(i18n, I18nService) else None,
+        )
+        bot_data["guide_service"] = service
+        return service
+    return GuideService(settings.i18n_locales_dir, settings)
+
+
+async def _send_invite_guide_pdf(
+    message: Any,
+    *,
+    guide_service: GuideService,
+    artifact: GuideArtifact,
+    caption: str,
+) -> None:
+    """Deliver onboarding guide PDF reusing an in-memory Telegram ``file_id`` when available."""
+    cached_file_id = guide_service.get_cached_file_id(
+        content_hash=artifact.content_hash,
+        locale=artifact.locale,
+    )
+    if cached_file_id:
+        try:
+            await message.reply_document(
+                document=cached_file_id,
+                caption=caption,
+                parse_mode="HTML",
+            )
+            return
+        except TelegramError as exc:
+            logger.warning(
+                "Cached Telegram file_id failed for guide locale=%s (%s); re-uploading PDF bytes.",
+                artifact.locale,
+                exc,
+            )
+            guide_service.invalidate_cached_file_id(
+                content_hash=artifact.content_hash,
+                locale=artifact.locale,
+            )
+
+    sent = await message.reply_document(
+        document=artifact.pdf_bytes,
+        filename=artifact.filename,
+        caption=caption,
+        parse_mode="HTML",
+    )
+    doc = getattr(sent, "document", None)
+    file_id = getattr(doc, "file_id", None)
+    if isinstance(file_id, str) and file_id:
+        guide_service.set_cached_file_id(
+            content_hash=artifact.content_hash,
+            locale=artifact.locale,
+            telegram_file_id=file_id,
+        )
+
+
 async def handle_invite_redemption(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -210,7 +307,7 @@ async def handle_invite_redemption(
 
 
 async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin-only: generate a single-use 7-day invite deep-link."""
+    """Admin-only: generate a single-use invite deep-link and forwardable guide PDF."""
     settings: Settings = context.bot_data["settings"]
     db: Database = context.bot_data["db"]
     user = await get_authorized_user(update, db)
@@ -218,6 +315,16 @@ async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     assert user is not None
+    try:
+        label, requested_lang, attach_guide = _parse_invite_args(getattr(context, "args", None))
+    except ValueError:
+        await update.message.reply_html(
+            "⚠️ <b>Invalid invite option.</b>\n"
+            "Usage: <code>/invite [--lang &lt;locale&gt;] [--no-guide] [label]</code>\n"
+            "Example: <code>/invite --lang pt-BR Maria</code>"
+        )
+        return
+
     total_users = await db.count_users()
     if total_users >= settings.max_users:
         await update.message.reply_html(
@@ -227,7 +334,6 @@ async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
         return
 
-    label = " ".join(context.args).strip()[:64] if context.args else ""
     raw_token, invite = await db.create_invite_token(
         created_by=user.telegram_user_id,
         label=label,
@@ -258,6 +364,49 @@ async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"👥 <b>Active users:</b> {total_users}/{settings.max_users}",
         disable_web_page_preview=True,
     )
+
+    if attach_guide and hasattr(update.message, "reply_document"):
+        guide_service = _resolve_guide_service(context, settings)
+        target_locale = requested_lang or user.language_code or "en-US"
+        target_lang_name = None if requested_lang else user.language_name
+        requester_llm = await db.get_user_llm_config(user.telegram_user_id)
+
+        chat = getattr(update.message, "chat", None)
+        if (
+            target_locale
+            and not guide_service.has_cached_guide(target_locale)
+            and requester_llm is not None
+            and chat is not None
+            and hasattr(chat, "send_action")
+        ):
+            try:
+                await chat.send_action(ChatAction.UPLOAD_DOCUMENT)
+            except TelegramError:
+                pass
+
+        try:
+            artifact = await guide_service.get_or_build(
+                target_locale,
+                language_name=target_lang_name,
+                llm_config=requester_llm,
+            )
+            caption = build_forwardable_invite_caption(
+                artifact,
+                invite_url=invite_url,
+                invite_ttl_days=settings.invite_ttl_days,
+            )
+            await _send_invite_guide_pdf(
+                update.message,
+                guide_service=guide_service,
+                artifact=artifact,
+                caption=caption,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to deliver onboarding guide PDF for locale=%s: %s",
+                target_locale,
+                exc.__class__.__name__,
+            )
 
 
 async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

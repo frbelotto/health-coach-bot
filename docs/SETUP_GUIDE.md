@@ -182,7 +182,7 @@ The image and Compose stack enforce:
 - Unprivileged runtime user `appuser` (`10001:10001`)
 - `cap_drop: [ALL]` and `no-new-privileges:true`
 - Persistent named volume `health-coach-data` mounted at `/app/data` (`health_coach.db`, plus legacy `media_cache/` cleanup on upgraded volumes)
-- Ephemeral `/app/locales` inside the container (regenerated lazily on demand per language)
+- Ephemeral `/app/locales` inside the container (pre-built English onboarding PDF at build time, plus lazy translation caches per language)
 - Bounded container log rotation (`json-file`, `max-size: 10m`, `max-file: 3`, capped at 30 MB) to prevent disk exhaustion on error loops
 
 ### Updating to a New Version
@@ -224,7 +224,8 @@ If you are upgrading an existing single-user deployment from `main`:
 
 1. **Complete your own 3-step onboarding** in Telegram (`/start` → `/llm` → language/timezone → `/auth`).
 2. **Invite users:**
-   - `/invite [label]` — creates a single-use 7-day invite link (`https://t.me/<bot>?start=inv_<token>`), enforcing `MAX_USERS`.
+   - `/invite [--lang <locale>] [--no-guide] [label]` — creates a single-use invite link (`https://t.me/<bot>?start=inv_<token>`, enforcing `MAX_USERS`) followed by a ready-to-forward onboarding guide PDF (defaulting to your Telegram UI language, translated lazily on first use and cached by content hash; `--no-guide` sends only the admin summary).
+   - The forwardable PDF and caption contain zero admin metadata (`X/100` capacity, user limit, or internal label).
    - You receive a Telegram notification whenever an invite is redeemed, showing the user's identity and updated capacity (`X/100`).
 3. **List users:**
    - `/users` — shows all registered users, roles, languages/timezones, and pending invite count.

@@ -12,7 +12,7 @@ This document describes the functional, data, security, and deployment architect
 | **Zero Public App Ports + Tailscale Funnel** | Telegram uses outbound *long polling*; FastAPI binds to `127.0.0.1:8080` and exposes **only** `/oauth/callback` via **Tailscale Funnel**. | Enables 1-tap OAuth for invited users without exposing `/healthz`, docs, or other endpoints. |
 | **SSRF-Safe BYOK AI Isolation** | Fixed allowlist (`google`, `openai`, `anthropic`, `openrouter`, `groq`, `mistral`, no `base_url`); explicit per-request `Provider(api_key=...)` without mutating `os.environ`. | Prevents SSRF and cross-tenant credential leakage in concurrent async handlers. |
 | **Mandatory Encryption at Rest** | `Database.__init__` requires a valid Fernet `TOKEN_ENCRYPTION_KEY`; encrypts all non-key personal, health, conversation, identity, OAuth token, and BYOK key columns, hashes `oauth_states.state` with `SHA-256`, and enables `PRAGMA secure_delete=ON`. | Protects sensitive health data, PII, tokens, and API keys in SQLite files and backups. |
-| **Ephemeral Shared Lazy `/app/locales`** | Base English templates live in `app/i18n/templates/`; translated catalogs are generated lazily on demand in `/app/locales/<lang>/` under a per-language `asyncio.Lock`. | Avoids startup translation delays and keeps container rebuilds clean without persisting redundant translations in the DB volume. |
+| **Ephemeral Shared Lazy `/app/locales`** | Base English UI templates live in `app/i18n/templates/` and the single English user-guide source lives in `app/guide/templates/guide.json` (which also syncs `docs/USER_GUIDE.md`). Translated catalogs and `fpdf2` onboarding PDFs are generated lazily on demand in `/app/locales/<lang>/` under per-language `asyncio.Lock`s (with `en-US` pre-built in `Dockerfile`). | Eliminates startup translation delays, keeps `docs/USER_GUIDE.md` and PDFs drift-free, and keeps DB backups clean. |
 | **Deterministic Views & Custom Schedules** | `/today` and `/profile` run with **0 LLM calls**; `/profile` lets each user customize their weekly summary weekday & `HH:MM` in their `ZoneInfo`. | Minimizes BYOK token usage and respects each user's local schedule. |
 | **In-Memory Media & Bounded Data Lifecycle** | `handle_photo()` optimizes photos in memory (`media_paths=[]`, zero `.jpg` disk writes); `Database.run_periodic_cleanup()` runs every 5 minutes in a single transaction. | Eliminates unencrypted meal photos on disk and prevents unbounded SQLite growth across drafts, undo entries, and expired tokens. |
 
@@ -34,6 +34,7 @@ flowchart LR
         Main["app.main (Asyncio Runner)"]
         Bot["app.telegram (Admin, Onboarding, /llm, Handlers, Callbacks, Jobs, RetryQueue)"]
         I18n["app.i18n (Lazy Shared Cache + UserI18nView)"]
+        Guide["app.guide (Single-Source fpdf2 PDF + Lazy Cache + Markdown Sync)"]
         AI["app.ai (Explicit Per-Request Factory, Router, Analyzer, Coach, Errors)"]
         GH["app.google_health (GoogleHealthClient + ScopedGoogleHealthClient)"]
         OAuth["app.oauth_server (FastAPI /healthz + /oauth/callback)"]
@@ -49,8 +50,10 @@ flowchart LR
     OAuth --> DB
     Main --> Bot
     Main --> I18n
+    Main --> Guide
     Main --> OAuth
     Bot --> I18n
+    Bot --> Guide
     Bot --> AI
     Bot --> GH
     Bot --> DB
@@ -73,13 +76,17 @@ sequenceDiagram
     actor Admin
     participant TG as Telegram Group -1 / Handlers
     participant DB as SQLite WAL (Fernet)
+    participant Guide as GuideService (/app/locales)
     participant I18n as I18nService + Translator
     participant OAuth as FastAPI (/oauth/callback)
     participant GH as Google OAuth + Health API v4
 
-    Admin->>TG: /invite [label]
-    TG->>DB: create_invite_token (SHA-256 hash, 7d TTL)
-    TG-->>Admin: Single-use deep-link (t.me/bot?start=inv_...)
+    Admin->>TG: /invite [--lang locale] [--no-guide] [label]
+    TG->>DB: create_invite_token (SHA-256 hash, TTL)
+    TG-->>Admin: Msg 1: Admin summary (label, URL, UTC expiry, X/100)
+    TG->>Guide: get_or_build(target_locale, llm_config=requester_llm)
+    Guide-->>TG: Cached/lazy PDF + clean forwardable caption (URL + TTL only)
+    TG-->>Admin: Msg 2: Forwardable PDF (in-memory file_id cached)
 
     User->>TG: /start inv_<token>
     TG->>DB: redeem_invite_token (atomic lock + MAX_USERS=100)
@@ -285,10 +292,10 @@ erDiagram
 - **Rationale:** Eliminates shared quota contention across users, prevents SSRF attacks against internal VPS/cloud metadata endpoints, and prevents cross-tenant key leakage via `os.environ` in async code.
 - **Trade-off:** Self-hosted custom endpoints (such as local Ollama URLs) are intentionally excluded in multi-user mode.
 
-### ADR-05: Ephemeral Shared Lazy `/app/locales` Cache vs. Persistent Per-User Locales
-- **Decision:** Store only English templates in the image (`app/i18n/templates/`) and translate locales lazily on demand into ephemeral `/app/locales/<lang>/` using the first requesting user's `FAST` model under a per-language `asyncio.Lock` (with targeted `DEFAULT` repair and Telegram HTML validation).
-- **Rationale:** Eliminates startup translation delays, shares translations across users speaking the same language, and guarantees clean catalog regeneration across upgrades without polluting `health-coach-data`.
-- **Trade-off:** After a container rebuild, the first request in a non-English locale incurs a one-time translation call.
+### ADR-05: Ephemeral Shared Lazy `/app/locales` Cache & Single-Source Onboarding Guide
+- **Decision:** Store base English UI templates (`app/i18n/templates/`) and the single English user-guide source (`app/guide/templates/guide.json`, which also generates `docs/USER_GUIDE.md`) in the repository; pre-build the English `fpdf2` onboarding PDF in `/app/locales/en-US/` during `docker build`, translate non-English UI catalogs and onboarding guides lazily on demand into `/app/locales/<lang>/` under per-language `asyncio.Lock`s (using the requester's `FAST` model with targeted `DEFAULT` repair and English fallback), and cache Telegram `document.file_id` handles strictly in memory (`GuideService`).
+- **Rationale:** Eliminates startup translation delays, prevents `docs/USER_GUIDE.md` and `/invite` PDFs from drifting out of sync with `PROVIDER_PRESETS` or `commands.json`, requires zero extra SQLite DDL, and avoids re-uploading identical PDF bytes across repeated invites.
+- **Trade-off:** After a container rebuild, the first request/invite in a non-English locale incurs a one-time translation call, and the in-memory Telegram `file_id` cache refreshes once per locale after restart.
 
 ### ADR-06: 3-Tier `ModelRole` Presets, `FallbackModel`, and Closure-Based `RetryQueueService`
 - **Decision:** Initialize each BYOK provider with curated `DEFAULT` / `FAST` / `COACH` / `FALLBACKS` presets (customizable in `/llm`), guard `FallbackModel` against masking invalid-key errors, and wrap AI workflows in `RetryQueueService`.
