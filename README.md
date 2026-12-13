@@ -22,7 +22,7 @@ A private, **invite-only multi-user BYOK** (Bring Your Own Key) health assistant
 | **AI Orchestration** | `pydantic-ai-slim` (per-request explicit BYOK clients, 3-tier `ModelRole` routing, `FallbackModel`) |
 | **OAuth Server** | FastAPI + Uvicorn (bound to `127.0.0.1:8080`, `/oauth/callback` exposed via Tailscale Funnel) |
 | **HTTP Client** | `httpx2` (tenant-scoped Google Health API v4, OAuth2, & Open Food Facts API v2 client) |
-| **Persistence & Security** | SQLite (WAL mode, `ON DELETE CASCADE`, mandatory Fernet encryption via `TOKEN_ENCRYPTION_KEY`) |
+| **Persistence & Security** | SQLite (WAL mode, `ON DELETE CASCADE`, `PRAGMA secure_delete=ON`, mandatory column-level Fernet encryption via `TOKEN_ENCRYPTION_KEY`) |
 | **Image & Barcode** | Pillow (EXIF transpose & JPEG optimization), `zxing-cpp` (local EAN/UPC decoding) |
 
 ## Telegram Commands
