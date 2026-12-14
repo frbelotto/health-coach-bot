@@ -45,7 +45,7 @@ Strict rules:
 - Preserve ALL literal Telegram slash commands (`/llm`, `/auth`, `/barcode`, `/today`, `/summary`, `/profile`, `/profile clear`, `/disconnect`, `/delete_data`) verbatim.
 - Preserve ALL `https://...` URLs (`https://aistudio.google.com/`, `https://developers.google.com/health/setup`) intact.
 - Preserve ALL Telegram HTML tags (`<b>`, `</b>`, `<i>`, `</i>`, `<code>`, `</code>`, `<a href="...">`, `</a>`, `&amp;`) and emojis intact — NEVER convert HTML `<a href="...">` tags into Markdown links.
-- Keep brand/technical tokens intact: `Mini Health Coach`, `Google Health`, `Google Gemini`, `Tailscale`, `ACCOUNT_NOT_LINKED`.
+- Keep brand/technical tokens intact: `Mini Health Coach`, `Google Health`, `Google Gemini`, `ACCOUNT_NOT_LINKED`.
 - Use real newline characters and return ONLY the raw translated Telegram HTML string without Markdown code fences.
 """.strip()
 

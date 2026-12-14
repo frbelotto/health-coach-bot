@@ -39,7 +39,7 @@ async def test_english_invite_guide_is_valid_html_escapes_url_and_leaks_no_admin
 
     for admin_cmd in ADMIN_COMMAND_ORDER:
         assert f"/{admin_cmd}" not in rendered
-    for forbidden in ("1/100", "max_users", "Active users"):
+    for forbidden in ("1/100", "max_users", "Active users", "VPN", "Tailscale"):
         assert forbidden not in rendered
 
 

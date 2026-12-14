@@ -8,7 +8,7 @@ Welcome to **Mini Health Coach**, your private Telegram assistant for logging me
 
 ## 1. How Access Works (Invite-Only & BYOK)
 
-- **Invite-only:** You do **not** need Tailscale or any VPN installed on your phone. To join, open the single-use Telegram invite link (`t.me/<bot>?start=inv_...`) sent by your group administrator and tap **Start**.
+- **Invite-only:** To join, open the single-use Telegram invite link (`t.me/<bot>?start=inv_...`) sent by your group administrator and tap **Start**.
 - **Bring Your Own Key (BYOK):** Instead of sharing a central AI quota, each user connects their own AI API key (for example, a **free-tier Google Gemini** key). Your key is encrypted at rest and used only for your requests.
 
 ---
