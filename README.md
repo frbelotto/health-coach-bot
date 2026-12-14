@@ -4,7 +4,7 @@ A private, **invite-only multi-user BYOK** (Bring Your Own Key) health assistant
 
 ## Highlights
 
-- **Invite-Only Multi-User Access (Up to 100 Users):** Only `ADMIN_TELEGRAM_USER_ID` starts registered. The admin creates single-use 7-day invite links via `/invite [label]`, inspects active capacity (`X/100`) via `/users`, and can revoke & purge any member via `/revoke <telegram_user_id>`.
+- **Invite-Only Multi-User Access (Up to 100 Users):** Only `ADMIN_TELEGRAM_USER_ID` starts registered. The admin creates single-use invite links accompanied by a ready-to-forward localized onboarding guide message via `/invite [--lang <locale>] [--no-guide] [label]`, inspects active capacity (`X/100`) via `/users`, and can revoke & purge any member via `/revoke <telegram_user_id>`.
 - **BYOK Multi-Provider AI (`/llm`):** Each user brings their own API key from an SSRF-safe allowlist (`google`, `openai`, `anthropic`, `openrouter`, `groq`, `mistral`). Keys are validated lightly on save, immediately deleted from Telegram chat history, encrypted with Fernet in SQLite, and injected explicitly per request without mutating `os.environ`.
 - **3-Step Per-User Onboarding & Ephemeral Shared Locales:** New users complete (1) `/llm` BYOK key setup (0 LLM calls), (2) natural-language language & `ZoneInfo` timezone setup, and (3) `/auth` Google Health connection. Translated UI catalogs live in an ephemeral `/app/locales` cache and regenerate lazily on demand per language.
 - **1-Tap Google Health OAuth via Tailscale Funnel:** `/auth` gates on an explicit Privacy & Non-Medical Notice, then generates a 1-tap Google OAuth link bound to the user's Telegram ID. On callback, the bot verifies [`users.getIdentity`](https://developers.google.com/health/reference/rest/v4/users/getIdentity) to detect `ACCOUNT_NOT_LINKED` before persisting tokens.
@@ -38,7 +38,7 @@ A private, **invite-only multi-user BYOK** (Bring Your Own Key) health assistant
 | `/auth` | All users | Accept privacy notice and generate a 1-tap Google Health OAuth link | No |
 | `/disconnect` | All users | Revoke and delete your Google Health OAuth tokens | No |
 | `/delete_data` | All users | Permanently delete all your data (members are offboarded; admin keeps role) | No |
-| `/invite [label]` | Admin only | Generate a single-use 7-day invite link (enforces `MAX_USERS=100`) | No |
+| `/invite [--lang <locale>] [--no-guide] [label]` | Admin only | Generate a single-use invite link plus forwardable localized onboarding guide message (enforces `MAX_USERS=100`) | Optional (lazy 1-time translation for new non-English locales) |
 | `/users` | Admin only | List authorized users, roles, locales, and active capacity (`X/100`) | No |
 | `/revoke <id>` | Admin only | Revoke a member, revoke their Google token, cancel retries, & purge all data | No |
 

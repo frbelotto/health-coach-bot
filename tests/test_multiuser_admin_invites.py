@@ -10,6 +10,7 @@ from telegram import BotCommandScopeChat
 
 from app.config import Settings
 from app.db import Database
+from app.i18n.invite_guide import InviteGuideService
 from app.i18n.service import I18nService
 from app.telegram.admin import (
     cmd_invite,
@@ -21,7 +22,7 @@ from app.telegram.admin import (
 from app.telegram.handlers import cmd_start
 from app.telegram.onboarding import handle_onboarding_message
 from app.telegram.retry_queue import RetryQueueService
-from tests.conftest import TEST_FERNET_KEY
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
 
 
 def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
@@ -83,13 +84,17 @@ async def test_invite_redemption_notifies_admin_and_lists_in_users(tmp_path: Pat
         effective_user=SimpleNamespace(
             id=100, username="admin_user", first_name="Admin", last_name=None
         ),
-        message=SimpleNamespace(reply_html=invite_reply, reply_text=AsyncMock()),
+        message=SimpleNamespace(
+            reply_html=invite_reply,
+            reply_text=AsyncMock(),
+            chat=SimpleNamespace(send_action=AsyncMock()),
+        ),
     )
     invite_ctx = SimpleNamespace(bot=bot, bot_data=bot_data, args=["Maria"])
     await cmd_invite(admin_update, invite_ctx)
 
-    invite_reply.assert_awaited_once()
-    invite_html = invite_reply.await_args.args[0]
+    assert invite_reply.await_count == 2
+    invite_html = invite_reply.await_args_list[0].args[0]
     assert "Maria" in invite_html
     assert "7 days" in invite_html
     assert "1/100" in invite_html
@@ -99,8 +104,19 @@ async def test_invite_redemption_notifies_admin_and_lists_in_users(tmp_path: Pat
     start_idx = invite_html.index("inv_") + len("inv_")
     end_idx = invite_html.index("</code>", start_idx)
     raw_token = invite_html[start_idx:end_idx]
+    invite_url = f"https://t.me/health_coach_test_bot?start=inv_{raw_token}"
     assert extract_invite_token(f"/start inv_{raw_token}") == raw_token
     assert extract_invite_token([f"inv_{raw_token}"]) == raw_token
+
+    # Message 2: ready-to-forward HTML onboarding guide (no label or X/100)
+    guide_html = invite_reply.await_args_list[1].args[0]
+    assert invite_url in guide_html
+    assert "7 days" in guide_html
+    assert "/llm" in guide_html
+    assert "/auth" in guide_html
+    assert "Maria" not in guide_html
+    assert "1/100" not in guide_html
+    assert "100" not in guide_html
 
     # Invited member redeems via /start inv_<token>
     member_reply_html = AsyncMock()
@@ -276,3 +292,126 @@ async def test_expired_invite_cannot_be_redeemed(tmp_path: Path) -> None:
     status, _ = await db.redeem_invite_token(raw_token, telegram_user_id=202)
     assert status == "expired"
     assert await db.get_user(202) is None
+
+
+@pytest.mark.asyncio
+async def test_invite_uses_requester_locale_caches_supports_lang_and_no_guide_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100, username="admin_u", display_name="Admin")
+    await db.update_user_locale(
+        100,
+        language_code="pt-BR",
+        language_name="Português (Brasil)",
+        iana_timezone="America/Sao_Paulo",
+    )
+    await db.save_user_llm_config(100, TEST_LLM_CONFIG)
+
+    i18n = I18nService(settings.i18n_locales_dir)
+    invite_guide = InviteGuideService(settings.i18n_locales_dir)
+    bot = _make_bot_mock()
+    bot_data = {
+        "settings": settings,
+        "db": db,
+        "i18n": i18n,
+        "invite_guide": invite_guide,
+    }
+
+    async def _fake_translate(
+        llm_config,
+        *,
+        language_code: str,
+        language_name: str,
+        template: str,
+    ) -> str:
+        return template.replace(
+            "You're invited to Mini Health Coach!",
+            f"[{language_code}] Você foi convidado para o Mini Health Coach!",
+        )
+
+    translate_mock = AsyncMock(side_effect=_fake_translate)
+    monkeypatch.setattr("app.i18n.invite_guide.translate_invite_guide", translate_mock)
+
+    def _admin_msg() -> SimpleNamespace:
+        return SimpleNamespace(
+            effective_user=SimpleNamespace(
+                id=100, username="admin_u", first_name="Admin", last_name=None
+            ),
+            message=SimpleNamespace(
+                reply_html=AsyncMock(),
+                reply_text=AsyncMock(),
+                chat=SimpleNamespace(send_action=AsyncMock()),
+            ),
+        )
+
+    # 1. Admin in pt-BR triggers lazy translation once and gets Msg 1 (admin) + Msg 2 (pt-BR guide)
+    upd_pt1 = _admin_msg()
+    await cmd_invite(upd_pt1, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Maria"]))
+    assert translate_mock.await_count == 1
+    assert upd_pt1.message.reply_html.await_count == 2
+    msg1_pt1 = upd_pt1.message.reply_html.await_args_list[0].args[0]
+    msg2_pt1 = upd_pt1.message.reply_html.await_args_list[1].args[0]
+    url_pt1 = msg1_pt1.split("<code>")[1].split("</code>")[0]
+    assert "[pt-BR] Você foi convidado" in msg2_pt1
+    assert url_pt1 in msg2_pt1
+    assert "Maria" not in msg2_pt1
+    assert "1/100" not in msg2_pt1
+
+    # 2. Second invite in pt-BR reuses cached translation (0 extra LLM calls) with new URL
+    upd_pt2 = _admin_msg()
+    await cmd_invite(upd_pt2, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Bob"]))
+    assert translate_mock.await_count == 1
+    assert upd_pt2.message.reply_html.await_count == 2
+    msg1_pt2 = upd_pt2.message.reply_html.await_args_list[0].args[0]
+    msg2_pt2 = upd_pt2.message.reply_html.await_args_list[1].args[0]
+    url_pt2 = msg1_pt2.split("<code>")[1].split("</code>")[0]
+    assert url_pt2 != url_pt1
+    assert url_pt2 in msg2_pt2
+    assert "[pt-BR] Você foi convidado" in msg2_pt2
+
+    # 3. Override with --lang en-US uses English directly (0 LLM calls)
+    upd_en = _admin_msg()
+    await cmd_invite(
+        upd_en,
+        SimpleNamespace(bot=bot, bot_data=bot_data, args=["--lang", "en-US", "John"]),
+    )
+    assert translate_mock.await_count == 1
+    assert upd_en.message.reply_html.await_count == 2
+    msg2_en = upd_en.message.reply_html.await_args_list[1].args[0]
+    assert "You're invited to Mini Health Coach!" in msg2_en
+    assert "John" not in msg2_en
+
+    # 4. --no-guide skips Msg 2 while creating the invite
+    upd_skip = _admin_msg()
+    await cmd_invite(
+        upd_skip,
+        SimpleNamespace(bot=bot, bot_data=bot_data, args=["--no-guide", "Batch", "Invite"]),
+    )
+    upd_skip.message.reply_html.assert_awaited_once()
+    assert "Batch Invite" in upd_skip.message.reply_html.await_args.args[0]
+
+    # 5. Unsafe --lang rejects before creating any invite token
+    pending_before = await db.count_pending_invites()
+    upd_bad = _admin_msg()
+    await cmd_invite(
+        upd_bad,
+        SimpleNamespace(bot=bot, bot_data=bot_data, args=["--lang", "../../etc/passwd", "Evil"]),
+    )
+    assert await db.count_pending_invites() == pending_before
+    upd_bad.message.reply_html.assert_awaited_once()
+    assert "Usage:" in upd_bad.message.reply_html.await_args.args[0]
+
+    # 6. Unexpected error in render_invite_guide never aborts delivery of Msg 1
+    monkeypatch.setattr(
+        invite_guide,
+        "render_invite_guide",
+        AsyncMock(side_effect=RuntimeError("unexpected")),
+    )
+    upd_err = _admin_msg()
+    await cmd_invite(upd_err, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Resilient"]))
+    upd_err.message.reply_html.assert_awaited_once()
+    assert "Resilient" in upd_err.message.reply_html.await_args.args[0]

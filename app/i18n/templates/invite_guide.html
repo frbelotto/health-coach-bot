@@ -1,0 +1,24 @@
+👋 <b>You're invited to Mini Health Coach!</b>
+
+Tap your personal invite link and press <b>Start</b> (no VPN or Tailscale needed):
+🔗 <a href="{invite_url}">Open Mini Health Coach</a>
+<code>{invite_url}</code>
+⏳ Single-use link valid for <b>{invite_ttl_days} days</b>.
+
+ℹ️ <i>Wellness tracker only — not medical advice, diagnosis, or treatment.</i>
+
+<b>🚀 First-Time Setup (3 Quick Steps)</b>
+1. <b>Connect your AI key (<code>/llm</code>):</b> Pick a supported provider (e.g., free-tier Google Gemini at <a href="https://aistudio.google.com/">aistudio.google.com</a>) and paste your API key — the bot deletes your message immediately and stores it encrypted.
+2. <b>Choose language &amp; timezone:</b> Reply naturally (e.g., <i>"English, New York"</i> or <i>"Português, São Paulo"</i>) and tap <b>Confirm</b>.
+3. <b>Connect Google Health (<code>/auth</code>):</b> Accept the privacy notice and sign in with your Google account. First make sure you completed Google Health setup at <a href="https://developers.google.com/health/setup">developers.google.com/health/setup</a> (otherwise Google returns <code>ACCOUNT_NOT_LINKED</code>). If you see Google's unverified-app warning, tap <b>Advanced → Go to ... (unsafe)</b>.
+
+<b>🍽️ Everyday Usage</b>
+• <b>Log meals &amp; water:</b> Send a meal photo, nutrition label, voice note, or text — preview, refine, save, or undo (up to {undo_retention_days} days).
+• <b>Barcode lookup:</b> Run <code>/barcode</code> and send a barcode photo (or uncompressed file).
+• <b>Instant summary:</b> <code>/today</code> (0 AI calls) for today's nutrition, activity, sleep, workouts, and body metrics.
+• <b>AI Health Coach:</b> Ask anything in chat or run <code>/summary</code> for a 7-day coaching report.
+
+<b>⚙️ Settings &amp; Privacy</b>
+• <code>/profile</code> — change language, timezone, AI settings, or opt-in weekly summary schedule (<code>/profile clear</code> resets your Coach profile).
+• <code>/disconnect</code> — revoke Google Health access anytime.
+• <code>/delete_data</code> — permanently delete all your personal data from the bot.

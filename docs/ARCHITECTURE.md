@@ -12,7 +12,7 @@ This document describes the functional, data, security, and deployment architect
 | **Zero Public App Ports + Tailscale Funnel** | Telegram uses outbound *long polling*; FastAPI binds to `127.0.0.1:8080` and exposes **only** `/oauth/callback` via **Tailscale Funnel**. | Enables 1-tap OAuth for invited users without exposing `/healthz`, docs, or other endpoints. |
 | **SSRF-Safe BYOK AI Isolation** | Fixed allowlist (`google`, `openai`, `anthropic`, `openrouter`, `groq`, `mistral`, no `base_url`); explicit per-request `Provider(api_key=...)` without mutating `os.environ`. | Prevents SSRF and cross-tenant credential leakage in concurrent async handlers. |
 | **Mandatory Encryption at Rest** | `Database.__init__` requires a valid Fernet `TOKEN_ENCRYPTION_KEY`; encrypts all non-key personal, health, conversation, identity, OAuth token, and BYOK key columns, hashes `oauth_states.state` with `SHA-256`, and enables `PRAGMA secure_delete=ON`. | Protects sensitive health data, PII, tokens, and API keys in SQLite files and backups. |
-| **Ephemeral Shared Lazy `/app/locales`** | Base English templates live in `app/i18n/templates/`; translated catalogs are generated lazily on demand in `/app/locales/<lang>/` under a per-language `asyncio.Lock`. | Avoids startup translation delays and keeps container rebuilds clean without persisting redundant translations in the DB volume. |
+| **Ephemeral Shared Lazy `/app/locales`** | Base English UI templates and the forwardable invite guide (`app/i18n/templates/invite_guide.html`) live in `app/i18n/templates/`; translated catalogs and `invite_guide.json` are generated lazily on demand in `/app/locales/<lang>/` under per-language `asyncio.Lock`s. | Eliminates startup translation delays, shares translations across users, and keeps container rebuilds and DB backups clean. |
 | **Deterministic Views & Custom Schedules** | `/today` and `/profile` run with **0 LLM calls**; `/profile` lets each user customize their weekly summary weekday & `HH:MM` in their `ZoneInfo`. | Minimizes BYOK token usage and respects each user's local schedule. |
 | **In-Memory Media & Bounded Data Lifecycle** | `handle_photo()` optimizes photos in memory (`media_paths=[]`, zero `.jpg` disk writes); `Database.run_periodic_cleanup()` runs every 5 minutes in a single transaction. | Eliminates unencrypted meal photos on disk and prevents unbounded SQLite growth across drafts, undo entries, and expired tokens. |
 
@@ -33,7 +33,7 @@ flowchart LR
     subgraph Host["VPS / Docker Container (appuser 10001)"]
         Main["app.main (Asyncio Runner)"]
         Bot["app.telegram (Admin, Onboarding, /llm, Handlers, Callbacks, Jobs, RetryQueue)"]
-        I18n["app.i18n (Lazy Shared Cache + UserI18nView)"]
+        I18n["app.i18n (Lazy Shared Cache, UserI18nView & InviteGuideService)"]
         AI["app.ai (Explicit Per-Request Factory, Router, Analyzer, Coach, Errors)"]
         GH["app.google_health (GoogleHealthClient + ScopedGoogleHealthClient)"]
         OAuth["app.oauth_server (FastAPI /healthz + /oauth/callback)"]
@@ -73,13 +73,16 @@ sequenceDiagram
     actor Admin
     participant TG as Telegram Group -1 / Handlers
     participant DB as SQLite WAL (Fernet)
-    participant I18n as I18nService + Translator
+    participant I18n as I18nService / InviteGuideService
     participant OAuth as FastAPI (/oauth/callback)
     participant GH as Google OAuth + Health API v4
 
-    Admin->>TG: /invite [label]
-    TG->>DB: create_invite_token (SHA-256 hash, 7d TTL)
-    TG-->>Admin: Single-use deep-link (t.me/bot?start=inv_...)
+    Admin->>TG: /invite [--lang locale] [--no-guide] [label]
+    TG->>DB: create_invite_token (SHA-256 hash, TTL)
+    TG-->>Admin: Msg 1: Admin summary (label, URL, UTC expiry, X/100)
+    TG->>I18n: render_invite_guide(target_locale, llm_config=requester_llm)
+    I18n-->>TG: Cached/lazy localized Telegram HTML guide (URL + TTL + setup steps)
+    TG-->>Admin: Msg 2: Forwardable HTML guide (zero admin metadata)
 
     User->>TG: /start inv_<token>
     TG->>DB: redeem_invite_token (atomic lock + MAX_USERS=100)
@@ -285,10 +288,10 @@ erDiagram
 - **Rationale:** Eliminates shared quota contention across users, prevents SSRF attacks against internal VPS/cloud metadata endpoints, and prevents cross-tenant key leakage via `os.environ` in async code.
 - **Trade-off:** Self-hosted custom endpoints (such as local Ollama URLs) are intentionally excluded in multi-user mode.
 
-### ADR-05: Ephemeral Shared Lazy `/app/locales` Cache vs. Persistent Per-User Locales
-- **Decision:** Store only English templates in the image (`app/i18n/templates/`) and translate locales lazily on demand into ephemeral `/app/locales/<lang>/` using the first requesting user's `FAST` model under a per-language `asyncio.Lock` (with targeted `DEFAULT` repair and Telegram HTML validation).
-- **Rationale:** Eliminates startup translation delays, shares translations across users speaking the same language, and guarantees clean catalog regeneration across upgrades without polluting `health-coach-data`.
-- **Trade-off:** After a container rebuild, the first request in a non-English locale incurs a one-time translation call.
+### ADR-05: Ephemeral Shared Lazy `/app/locales` Cache for UI & Forwardable Invite Guide
+- **Decision:** Store only English templates in the image (`app/i18n/templates/`, including `invite_guide.html`) and translate UI catalogs and the forwardable invite guide lazily on demand into `/app/locales/<lang>/` using the requesting user's `FAST` model under a per-language `asyncio.Lock` (with Telegram HTML + placeholder validation and English fallback).
+- **Rationale:** Eliminates startup translation delays, shares translations across users speaking the same language, keeps `/invite` onboarding messages lightweight with zero PDF/font dependencies, and guarantees clean cache invalidation across upgrades without polluting `health-coach-data`.
+- **Trade-off:** After a container rebuild, the first request or `/invite` in a non-English locale incurs a one-time translation call.
 
 ### ADR-06: 3-Tier `ModelRole` Presets, `FallbackModel`, and Closure-Based `RetryQueueService`
 - **Decision:** Initialize each BYOK provider with curated `DEFAULT` / `FAST` / `COACH` / `FALLBACKS` presets (customizable in `/llm`), guard `FallbackModel` against masking invalid-key errors, and wrap AI workflows in `RetryQueueService`.

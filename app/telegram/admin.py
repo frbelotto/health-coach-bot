@@ -6,10 +6,14 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from telegram import BotCommandScopeChat, Update
+from telegram.constants import ChatAction
+from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from app.config import Settings
 from app.db import Database, UserRecord
+from app.i18n.invite_guide import InviteGuideService
+from app.i18n.service import normalize_language_code
 from app.oauth_server import revoke_google_token
 from app.telegram.media import (
     cleanup_media_files as _cleanup_media_files,
@@ -122,6 +126,66 @@ def _format_tg_identity(
     return " ".join(parts)
 
 
+def _parse_invite_args(args: list[str] | None) -> tuple[str, str | None, bool]:
+    """Parse optional ``--lang <locale>`` and ``--no-guide`` flags alongside invite label.
+
+    Intent:
+        Allow admins to override the onboarding guide locale or suppress PDF
+        attachment while keeping free-text invite labels ergonomic.
+
+    Constraints:
+        - Raises ``ValueError`` if ``--lang`` is missing a locale or receives an
+          invalid language code.
+        - Truncates labels to 64 characters.
+    """
+    if not args:
+        return "", None, True
+
+    requested_lang: str | None = None
+    attach_guide = True
+    label_parts: list[str] = []
+    idx = 0
+    while idx < len(args):
+        token = args[idx]
+        if token == "--no-guide":
+            attach_guide = False
+        elif token == "--lang":
+            if idx + 1 >= len(args):
+                raise ValueError("Missing locale after --lang.")
+            idx += 1
+            requested_lang = normalize_language_code(args[idx])
+        elif token.startswith("--lang="):
+            raw_lang = token.removeprefix("--lang=")
+            requested_lang = normalize_language_code(raw_lang)
+        else:
+            label_parts.append(token)
+        idx += 1
+
+    label = " ".join(label_parts).strip()[:64]
+    return label, requested_lang, attach_guide
+
+
+def _resolve_invite_guide_service(
+    context: ContextTypes.DEFAULT_TYPE,
+    settings: Settings,
+) -> InviteGuideService:
+    """Return shared ``InviteGuideService`` from ``bot_data``, creating one lazily if omitted.
+
+    Intent:
+        Share the in-memory localized guide cache and per-language locks across
+        ``/invite`` calls while supporting lightweight test contexts.
+    """
+    bot_data = getattr(context, "bot_data", None)
+    if isinstance(bot_data, dict):
+        existing = bot_data.get("invite_guide")
+        if isinstance(existing, InviteGuideService):
+            return existing
+        service = InviteGuideService(settings.i18n_locales_dir)
+        bot_data["invite_guide"] = service
+        return service
+    return InviteGuideService(settings.i18n_locales_dir)
+
+
 async def handle_invite_redemption(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -210,7 +274,16 @@ async def handle_invite_redemption(
 
 
 async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin-only: generate a single-use 7-day invite deep-link."""
+    """Admin-only: generate a single-use invite deep-link and forwardable onboarding guide.
+
+    Intent:
+        Issue an invite token within ``max_users`` capacity and deliver an
+        admin summary followed by a clean, forwardable localized HTML guide.
+
+    Constraints:
+        - Guide translation or delivery failures must be logged and never abort
+          delivery of the primary invite link.
+    """
     settings: Settings = context.bot_data["settings"]
     db: Database = context.bot_data["db"]
     user = await get_authorized_user(update, db)
@@ -218,6 +291,16 @@ async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     assert user is not None
+    try:
+        label, requested_lang, attach_guide = _parse_invite_args(getattr(context, "args", None))
+    except ValueError:
+        await update.message.reply_html(
+            "⚠️ <b>Invalid invite option.</b>\n"
+            "Usage: <code>/invite [--lang &lt;locale&gt;] [--no-guide] [label]</code>\n"
+            "Example: <code>/invite --lang pt-BR Maria</code>"
+        )
+        return
+
     total_users = await db.count_users()
     if total_users >= settings.max_users:
         await update.message.reply_html(
@@ -227,7 +310,6 @@ async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
         return
 
-    label = " ".join(context.args).strip()[:64] if context.args else ""
     raw_token, invite = await db.create_invite_token(
         created_by=user.telegram_user_id,
         label=label,
@@ -258,6 +340,45 @@ async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"👥 <b>Active users:</b> {total_users}/{settings.max_users}",
         disable_web_page_preview=True,
     )
+
+    if attach_guide:
+        invite_guide = _resolve_invite_guide_service(context, settings)
+        target_locale = requested_lang or user.language_code or "en-US"
+        target_lang_name = None if requested_lang else user.language_name
+        requester_llm = await db.get_user_llm_config(user.telegram_user_id)
+
+        chat = getattr(update.message, "chat", None)
+        if (
+            target_locale
+            and not invite_guide.has_cached_guide(target_locale)
+            and requester_llm is not None
+            and chat is not None
+            and hasattr(chat, "send_action")
+        ):
+            try:
+                await chat.send_action(ChatAction.TYPING)
+            except TelegramError:
+                pass
+
+        try:
+            guide_html = await invite_guide.render_invite_guide(
+                locale=target_locale,
+                language_name=target_lang_name,
+                invite_url=invite_url,
+                invite_ttl_days=settings.invite_ttl_days,
+                undo_retention_days=settings.undo_retention_days,
+                llm_config=requester_llm,
+            )
+            await update.message.reply_html(
+                guide_html,
+                disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to deliver onboarding guide message for locale=%s: %s",
+                target_locale,
+                exc.__class__.__name__,
+            )
 
 
 async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

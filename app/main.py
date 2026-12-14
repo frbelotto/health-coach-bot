@@ -18,6 +18,7 @@ from telegram.ext import (
 from app.config import Settings, get_settings
 from app.db import Database
 from app.google_health.client import GoogleHealthClient
+from app.i18n.invite_guide import InviteGuideService
 from app.i18n.service import I18nService
 from app.oauth_server import create_oauth_app
 from app.telegram.admin import cmd_invite, cmd_revoke, cmd_users
@@ -91,6 +92,7 @@ def build_telegram_application(
     app.bot_data["db"] = db
     app.bot_data["gh_client"] = gh_client
     app.bot_data["i18n"] = i18n
+    app.bot_data["invite_guide"] = InviteGuideService(settings.i18n_locales_dir)
     app.bot_data["retry_queue"] = RetryQueueService()
 
     # Group -1: blocking initial onboarding and post-rebuild locale regeneration gate
