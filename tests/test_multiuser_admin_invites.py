@@ -7,11 +7,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 from telegram import BotCommandScopeChat
-from telegram.error import TelegramError
 
 from app.config import Settings
 from app.db import Database
-from app.guide import GuideService
+from app.i18n.invite_guide import InviteGuideService
 from app.i18n.service import I18nService
 from app.telegram.admin import (
     cmd_invite,
@@ -81,9 +80,6 @@ async def test_invite_redemption_notifies_admin_and_lists_in_users(tmp_path: Pat
 
     # Admin generates invite with optional label
     invite_reply = AsyncMock()
-    invite_doc_reply = AsyncMock(
-        return_value=SimpleNamespace(document=SimpleNamespace(file_id="tg-file-en-1"))
-    )
     admin_update = SimpleNamespace(
         effective_user=SimpleNamespace(
             id=100, username="admin_user", first_name="Admin", last_name=None
@@ -91,15 +87,14 @@ async def test_invite_redemption_notifies_admin_and_lists_in_users(tmp_path: Pat
         message=SimpleNamespace(
             reply_html=invite_reply,
             reply_text=AsyncMock(),
-            reply_document=invite_doc_reply,
             chat=SimpleNamespace(send_action=AsyncMock()),
         ),
     )
     invite_ctx = SimpleNamespace(bot=bot, bot_data=bot_data, args=["Maria"])
     await cmd_invite(admin_update, invite_ctx)
 
-    invite_reply.assert_awaited_once()
-    invite_html = invite_reply.await_args.args[0]
+    assert invite_reply.await_count == 2
+    invite_html = invite_reply.await_args_list[0].args[0]
     assert "Maria" in invite_html
     assert "7 days" in invite_html
     assert "1/100" in invite_html
@@ -113,17 +108,15 @@ async def test_invite_redemption_notifies_admin_and_lists_in_users(tmp_path: Pat
     assert extract_invite_token(f"/start inv_{raw_token}") == raw_token
     assert extract_invite_token([f"inv_{raw_token}"]) == raw_token
 
-    # Message 2: ready-to-forward onboarding guide PDF with clean caption (no label or X/100)
-    invite_doc_reply.assert_awaited_once()
-    doc_kwargs = invite_doc_reply.await_args.kwargs
-    assert isinstance(doc_kwargs["document"], bytes)
-    assert doc_kwargs["document"].startswith(b"%PDF-")
-    assert doc_kwargs["filename"].endswith(".pdf")
-    assert invite_url in doc_kwargs["caption"]
-    assert "7 days" in doc_kwargs["caption"]
-    assert "Maria" not in doc_kwargs["caption"]
-    assert "1/100" not in doc_kwargs["caption"]
-    assert "100" not in doc_kwargs["caption"]
+    # Message 2: ready-to-forward HTML onboarding guide (no label or X/100)
+    guide_html = invite_reply.await_args_list[1].args[0]
+    assert invite_url in guide_html
+    assert "7 days" in guide_html
+    assert "/llm" in guide_html
+    assert "/auth" in guide_html
+    assert "Maria" not in guide_html
+    assert "1/100" not in guide_html
+    assert "100" not in guide_html
 
     # Invited member redeems via /start inv_<token>
     member_reply_html = AsyncMock()
@@ -302,95 +295,7 @@ async def test_expired_invite_cannot_be_redeemed(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_invite_reuses_in_memory_file_id_and_recovers_from_stale_error(
-    tmp_path: Path,
-) -> None:
-    settings = _make_settings(tmp_path, invite_ttl_days=7)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100, username="admin_u", display_name="Admin")
-    i18n = I18nService(settings.i18n_locales_dir)
-    guide_service = GuideService(settings.i18n_locales_dir, settings, i18n=i18n)
-    bot = _make_bot_mock()
-    bot_data = {
-        "settings": settings,
-        "db": db,
-        "i18n": i18n,
-        "guide_service": guide_service,
-    }
-
-    async def _send_invite(args: list[str], doc_mock: AsyncMock) -> AsyncMock:
-        reply_html = AsyncMock()
-        upd = SimpleNamespace(
-            effective_user=SimpleNamespace(
-                id=100, username="admin_u", first_name="Admin", last_name=None
-            ),
-            message=SimpleNamespace(
-                reply_html=reply_html,
-                reply_text=AsyncMock(),
-                reply_document=doc_mock,
-                chat=SimpleNamespace(send_action=AsyncMock()),
-            ),
-        )
-        await cmd_invite(upd, SimpleNamespace(bot=bot, bot_data=bot_data, args=args))
-        return reply_html
-
-    # 1. Cache miss uploads raw PDF bytes + filename and caches Telegram file_id
-    doc_mock_1 = AsyncMock(
-        return_value=SimpleNamespace(document=SimpleNamespace(file_id="file-en-v1"))
-    )
-    await _send_invite(["Alice"], doc_mock_1)
-    kw1 = doc_mock_1.await_args.kwargs
-    assert isinstance(kw1["document"], bytes)
-    assert kw1["filename"].endswith(".pdf")
-    assert "Alice" not in kw1["caption"]
-    assert "1/100" not in kw1["caption"]
-
-    # 2. Second invite reuses cached file_id string (no bytes upload, no filename)
-    doc_mock_2 = AsyncMock(
-        return_value=SimpleNamespace(document=SimpleNamespace(file_id="file-en-v1"))
-    )
-    html_2 = await _send_invite(["Bob"], doc_mock_2)
-    kw2 = doc_mock_2.await_args.kwargs
-    assert kw2["document"] == "file-en-v1"
-    assert "filename" not in kw2
-    assert "Bob" not in kw2["caption"]
-    assert "1/100" not in kw2["caption"]
-    # Ensure Bob's unique URL is inside the second caption
-    bob_url = html_2.await_args.args[0].split("<code>")[1].split("</code>")[0]
-    assert bob_url in kw2["caption"]
-
-    # 3. Changing invite_ttl_days invalidates content_hash -> uploads updated PDF bytes
-    settings.invite_ttl_days = 14
-    doc_mock_3 = AsyncMock(
-        return_value=SimpleNamespace(document=SimpleNamespace(file_id="file-en-v2"))
-    )
-    await _send_invite(["Carol"], doc_mock_3)
-    kw3 = doc_mock_3.await_args.kwargs
-    assert isinstance(kw3["document"], bytes)
-    assert "14 days" in kw3["caption"]
-
-    # 4. Stale cached file_id raising TelegramError invalidates cache and retries once with bytes
-    doc_mock_4 = AsyncMock(
-        side_effect=[
-            TelegramError("wrong file identifier"),
-            SimpleNamespace(document=SimpleNamespace(file_id="file-en-v3")),
-        ]
-    )
-    await _send_invite(["Dave"], doc_mock_4)
-    assert doc_mock_4.await_count == 2
-    assert doc_mock_4.await_args_list[0].kwargs["document"] == "file-en-v2"
-    assert isinstance(doc_mock_4.await_args_list[1].kwargs["document"], bytes)
-
-    doc_mock_5 = AsyncMock(
-        return_value=SimpleNamespace(document=SimpleNamespace(file_id="file-en-v3"))
-    )
-    await _send_invite(["Eve"], doc_mock_5)
-    assert doc_mock_5.await_args.kwargs["document"] == "file-en-v3"
-
-
-@pytest.mark.asyncio
-async def test_invite_uses_requester_locale_supports_lang_and_no_guide_flags(
+async def test_invite_uses_requester_locale_caches_supports_lang_and_no_guide_flags(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -407,13 +312,13 @@ async def test_invite_uses_requester_locale_supports_lang_and_no_guide_flags(
     await db.save_user_llm_config(100, TEST_LLM_CONFIG)
 
     i18n = I18nService(settings.i18n_locales_dir)
-    guide_service = GuideService(settings.i18n_locales_dir, settings, i18n=i18n)
+    invite_guide = InviteGuideService(settings.i18n_locales_dir)
     bot = _make_bot_mock()
     bot_data = {
         "settings": settings,
         "db": db,
         "i18n": i18n,
-        "guide_service": guide_service,
+        "invite_guide": invite_guide,
     }
 
     async def _fake_translate(
@@ -421,20 +326,17 @@ async def test_invite_uses_requester_locale_supports_lang_and_no_guide_flags(
         *,
         language_code: str,
         language_name: str,
-        entries: dict[str, str],
-        command_descriptions: dict[str, str] | None = None,
-        repair_hints=None,
-        role=None,
-    ) -> tuple[dict[str, str], dict[str, str]]:
-        return (
-            {k: f"[{language_code}] {v}" for k, v in entries.items()},
-            {k: f"[{language_code}] {v}" for k, v in (command_descriptions or {}).items()},
+        template: str,
+    ) -> str:
+        return template.replace(
+            "You're invited to Mini Health Coach!",
+            f"[{language_code}] Você foi convidado para o Mini Health Coach!",
         )
 
     translate_mock = AsyncMock(side_effect=_fake_translate)
-    monkeypatch.setattr("app.guide.service.translate_guide_catalog", translate_mock)
+    monkeypatch.setattr("app.i18n.invite_guide.translate_invite_guide", translate_mock)
 
-    def _admin_msg(doc_mock: AsyncMock) -> SimpleNamespace:
+    def _admin_msg() -> SimpleNamespace:
         return SimpleNamespace(
             effective_user=SimpleNamespace(
                 id=100, username="admin_u", first_name="Admin", last_name=None
@@ -442,54 +344,74 @@ async def test_invite_uses_requester_locale_supports_lang_and_no_guide_flags(
             message=SimpleNamespace(
                 reply_html=AsyncMock(),
                 reply_text=AsyncMock(),
-                reply_document=doc_mock,
                 chat=SimpleNamespace(send_action=AsyncMock()),
             ),
         )
 
-    # 1. Admin in pt-BR triggers lazy translation once and gets pt-BR PDF + caption
-    doc_pt = AsyncMock(return_value=SimpleNamespace(document=SimpleNamespace(file_id="file-pt-1")))
-    await cmd_invite(
-        _admin_msg(doc_pt), SimpleNamespace(bot=bot, bot_data=bot_data, args=["Maria"])
-    )
+    # 1. Admin in pt-BR triggers lazy translation once and gets Msg 1 (admin) + Msg 2 (pt-BR guide)
+    upd_pt1 = _admin_msg()
+    await cmd_invite(upd_pt1, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Maria"]))
     assert translate_mock.await_count == 1
-    kw_pt = doc_pt.await_args.kwargs
-    assert kw_pt["filename"].endswith("_pt-BR.pdf")
-    assert "[pt-BR]" in kw_pt["caption"]
-    assert "Maria" not in kw_pt["caption"]
-    assert "1/100" not in kw_pt["caption"]
+    assert upd_pt1.message.reply_html.await_count == 2
+    msg1_pt1 = upd_pt1.message.reply_html.await_args_list[0].args[0]
+    msg2_pt1 = upd_pt1.message.reply_html.await_args_list[1].args[0]
+    url_pt1 = msg1_pt1.split("<code>")[1].split("</code>")[0]
+    assert "[pt-BR] Você foi convidado" in msg2_pt1
+    assert url_pt1 in msg2_pt1
+    assert "Maria" not in msg2_pt1
+    assert "1/100" not in msg2_pt1
 
-    # 2. Override with --lang en-US uses pre-built/English directly (0 LLM calls)
-    doc_en = AsyncMock(return_value=SimpleNamespace(document=SimpleNamespace(file_id="file-en-1")))
+    # 2. Second invite in pt-BR reuses cached translation (0 extra LLM calls) with new URL
+    upd_pt2 = _admin_msg()
+    await cmd_invite(upd_pt2, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Bob"]))
+    assert translate_mock.await_count == 1
+    assert upd_pt2.message.reply_html.await_count == 2
+    msg1_pt2 = upd_pt2.message.reply_html.await_args_list[0].args[0]
+    msg2_pt2 = upd_pt2.message.reply_html.await_args_list[1].args[0]
+    url_pt2 = msg1_pt2.split("<code>")[1].split("</code>")[0]
+    assert url_pt2 != url_pt1
+    assert url_pt2 in msg2_pt2
+    assert "[pt-BR] Você foi convidado" in msg2_pt2
+
+    # 3. Override with --lang en-US uses English directly (0 LLM calls)
+    upd_en = _admin_msg()
     await cmd_invite(
-        _admin_msg(doc_en),
+        upd_en,
         SimpleNamespace(bot=bot, bot_data=bot_data, args=["--lang", "en-US", "John"]),
     )
     assert translate_mock.await_count == 1
-    kw_en = doc_en.await_args.kwargs
-    assert kw_en["filename"].endswith("_en-US.pdf")
-    assert "You're invited" in kw_en["caption"]
-    assert "John" not in kw_en["caption"]
+    assert upd_en.message.reply_html.await_count == 2
+    msg2_en = upd_en.message.reply_html.await_args_list[1].args[0]
+    assert "You're invited to Mini Health Coach!" in msg2_en
+    assert "John" not in msg2_en
 
-    # 3. --no-guide skips PDF delivery while creating the invite
-    doc_skip = AsyncMock()
-    upd_skip = _admin_msg(doc_skip)
+    # 4. --no-guide skips Msg 2 while creating the invite
+    upd_skip = _admin_msg()
     await cmd_invite(
         upd_skip,
         SimpleNamespace(bot=bot, bot_data=bot_data, args=["--no-guide", "Batch", "Invite"]),
     )
     upd_skip.message.reply_html.assert_awaited_once()
     assert "Batch Invite" in upd_skip.message.reply_html.await_args.args[0]
-    doc_skip.assert_not_awaited()
 
-    # 4. Unsafe --lang rejects before creating any invite token
+    # 5. Unsafe --lang rejects before creating any invite token
     pending_before = await db.count_pending_invites()
-    doc_bad = AsyncMock()
-    upd_bad = _admin_msg(doc_bad)
+    upd_bad = _admin_msg()
     await cmd_invite(
         upd_bad,
         SimpleNamespace(bot=bot, bot_data=bot_data, args=["--lang", "../../etc/passwd", "Evil"]),
     )
     assert await db.count_pending_invites() == pending_before
-    doc_bad.assert_not_awaited()
+    upd_bad.message.reply_html.assert_awaited_once()
     assert "Usage:" in upd_bad.message.reply_html.await_args.args[0]
+
+    # 6. Unexpected error in render_invite_guide never aborts delivery of Msg 1
+    monkeypatch.setattr(
+        invite_guide,
+        "render_invite_guide",
+        AsyncMock(side_effect=RuntimeError("unexpected")),
+    )
+    upd_err = _admin_msg()
+    await cmd_invite(upd_err, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Resilient"]))
+    upd_err.message.reply_html.assert_awaited_once()
+    assert "Resilient" in upd_err.message.reply_html.await_args.args[0]

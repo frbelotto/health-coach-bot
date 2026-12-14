@@ -8,7 +8,7 @@
   "auth": "Connect or renew Google Health access",
   "disconnect": "Disconnect Google Health and revoke token",
   "delete_data": "Delete all your personal data from the bot",
-  "invite": "Generate a single-use invite link and onboarding guide PDF",
+  "invite": "Generate a single-use invite link and onboarding guide",
   "users": "List active users and capacity",
   "revoke": "Revoke a user's access and purge their data"
 }

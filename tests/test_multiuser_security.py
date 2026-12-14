@@ -487,9 +487,12 @@ async def test_html_xss_escaping_in_invite_users_and_admin_notifications(tmp_pat
         ),
         SimpleNamespace(bot=bot, bot_data=bot_data, args=["<script>alert(1)</script>"]),
     )
-    inv_html = inv_reply.await_args.args[0]
+    inv_html = inv_reply.await_args_list[0].args[0]
     assert "<script>" not in inv_html
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in inv_html
+    guide_html = inv_reply.await_args_list[1].args[0]
+    assert "<script>" not in guide_html
+    assert "&lt;script&gt;" not in guide_html
 
     raw_token = inv_html.split("start=inv_")[1].split("</code>")[0]
 

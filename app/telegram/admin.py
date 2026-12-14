@@ -12,8 +12,8 @@ from telegram.ext import ContextTypes
 
 from app.config import Settings
 from app.db import Database, UserRecord
-from app.guide import GuideArtifact, GuideService, build_forwardable_invite_caption
-from app.i18n.service import I18nService, UserI18nView, normalize_language_code
+from app.i18n.invite_guide import InviteGuideService
+from app.i18n.service import normalize_language_code
 from app.oauth_server import revoke_google_token
 from app.telegram.media import (
     cleanup_media_files as _cleanup_media_files,
@@ -23,6 +23,7 @@ from app.telegram.media import (
 )
 
 if TYPE_CHECKING:
+    from app.i18n.service import I18nService, UserI18nView
     from app.telegram.retry_queue import RetryQueueService
 
 logger = logging.getLogger(__name__)
@@ -126,7 +127,17 @@ def _format_tg_identity(
 
 
 def _parse_invite_args(args: list[str] | None) -> tuple[str, str | None, bool]:
-    """Parse optional ``--lang <locale>`` and ``--no-guide`` flags alongside invite label."""
+    """Parse optional ``--lang <locale>`` and ``--no-guide`` flags alongside invite label.
+
+    Intent:
+        Allow admins to override the onboarding guide locale or suppress PDF
+        attachment while keeping free-text invite labels ergonomic.
+
+    Constraints:
+        - Raises ``ValueError`` if ``--lang`` is missing a locale or receives an
+          invalid language code.
+        - Truncates labels to 64 characters.
+    """
     if not args:
         return "", None, True
 
@@ -154,69 +165,25 @@ def _parse_invite_args(args: list[str] | None) -> tuple[str, str | None, bool]:
     return label, requested_lang, attach_guide
 
 
-def _resolve_guide_service(context: ContextTypes.DEFAULT_TYPE, settings: Settings) -> GuideService:
-    """Return shared ``GuideService`` from ``bot_data``, creating one lazily if omitted."""
+def _resolve_invite_guide_service(
+    context: ContextTypes.DEFAULT_TYPE,
+    settings: Settings,
+) -> InviteGuideService:
+    """Return shared ``InviteGuideService`` from ``bot_data``, creating one lazily if omitted.
+
+    Intent:
+        Share the in-memory localized guide cache and per-language locks across
+        ``/invite`` calls while supporting lightweight test contexts.
+    """
     bot_data = getattr(context, "bot_data", None)
     if isinstance(bot_data, dict):
-        existing = bot_data.get("guide_service")
-        if isinstance(existing, GuideService):
+        existing = bot_data.get("invite_guide")
+        if isinstance(existing, InviteGuideService):
             return existing
-        i18n = bot_data.get("i18n")
-        service = GuideService(
-            settings.i18n_locales_dir,
-            settings,
-            i18n=i18n if isinstance(i18n, I18nService) else None,
-        )
-        bot_data["guide_service"] = service
+        service = InviteGuideService(settings.i18n_locales_dir)
+        bot_data["invite_guide"] = service
         return service
-    return GuideService(settings.i18n_locales_dir, settings)
-
-
-async def _send_invite_guide_pdf(
-    message: Any,
-    *,
-    guide_service: GuideService,
-    artifact: GuideArtifact,
-    caption: str,
-) -> None:
-    """Deliver onboarding guide PDF reusing an in-memory Telegram ``file_id`` when available."""
-    cached_file_id = guide_service.get_cached_file_id(
-        content_hash=artifact.content_hash,
-        locale=artifact.locale,
-    )
-    if cached_file_id:
-        try:
-            await message.reply_document(
-                document=cached_file_id,
-                caption=caption,
-                parse_mode="HTML",
-            )
-            return
-        except TelegramError as exc:
-            logger.warning(
-                "Cached Telegram file_id failed for guide locale=%s (%s); re-uploading PDF bytes.",
-                artifact.locale,
-                exc,
-            )
-            guide_service.invalidate_cached_file_id(
-                content_hash=artifact.content_hash,
-                locale=artifact.locale,
-            )
-
-    sent = await message.reply_document(
-        document=artifact.pdf_bytes,
-        filename=artifact.filename,
-        caption=caption,
-        parse_mode="HTML",
-    )
-    doc = getattr(sent, "document", None)
-    file_id = getattr(doc, "file_id", None)
-    if isinstance(file_id, str) and file_id:
-        guide_service.set_cached_file_id(
-            content_hash=artifact.content_hash,
-            locale=artifact.locale,
-            telegram_file_id=file_id,
-        )
+    return InviteGuideService(settings.i18n_locales_dir)
 
 
 async def handle_invite_redemption(
@@ -307,7 +274,16 @@ async def handle_invite_redemption(
 
 
 async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin-only: generate a single-use invite deep-link and forwardable guide PDF."""
+    """Admin-only: generate a single-use invite deep-link and forwardable onboarding guide.
+
+    Intent:
+        Issue an invite token within ``max_users`` capacity and deliver an
+        admin summary followed by a clean, forwardable localized HTML guide.
+
+    Constraints:
+        - Guide translation or delivery failures must be logged and never abort
+          delivery of the primary invite link.
+    """
     settings: Settings = context.bot_data["settings"]
     db: Database = context.bot_data["db"]
     user = await get_authorized_user(update, db)
@@ -365,8 +341,8 @@ async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         disable_web_page_preview=True,
     )
 
-    if attach_guide and hasattr(update.message, "reply_document"):
-        guide_service = _resolve_guide_service(context, settings)
+    if attach_guide:
+        invite_guide = _resolve_invite_guide_service(context, settings)
         target_locale = requested_lang or user.language_code or "en-US"
         target_lang_name = None if requested_lang else user.language_name
         requester_llm = await db.get_user_llm_config(user.telegram_user_id)
@@ -374,36 +350,32 @@ async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         chat = getattr(update.message, "chat", None)
         if (
             target_locale
-            and not guide_service.has_cached_guide(target_locale)
+            and not invite_guide.has_cached_guide(target_locale)
             and requester_llm is not None
             and chat is not None
             and hasattr(chat, "send_action")
         ):
             try:
-                await chat.send_action(ChatAction.UPLOAD_DOCUMENT)
+                await chat.send_action(ChatAction.TYPING)
             except TelegramError:
                 pass
 
         try:
-            artifact = await guide_service.get_or_build(
-                target_locale,
+            guide_html = await invite_guide.render_invite_guide(
+                locale=target_locale,
                 language_name=target_lang_name,
-                llm_config=requester_llm,
-            )
-            caption = build_forwardable_invite_caption(
-                artifact,
                 invite_url=invite_url,
                 invite_ttl_days=settings.invite_ttl_days,
+                undo_retention_days=settings.undo_retention_days,
+                llm_config=requester_llm,
             )
-            await _send_invite_guide_pdf(
-                update.message,
-                guide_service=guide_service,
-                artifact=artifact,
-                caption=caption,
+            await update.message.reply_html(
+                guide_html,
+                disable_web_page_preview=True,
             )
         except Exception as exc:
             logger.warning(
-                "Failed to deliver onboarding guide PDF for locale=%s: %s",
+                "Failed to deliver onboarding guide message for locale=%s: %s",
                 target_locale,
                 exc.__class__.__name__,
             )
