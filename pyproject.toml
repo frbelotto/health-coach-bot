@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "health-coach-bot"
-version = "0.2.0"
+version = "0.3.0"
 description = "Private Mini Health Coach built with Telegram, Pydantic AI, and Google Health API v4"
 readme = "README.md"
 license = { file = "LICENSE" }
