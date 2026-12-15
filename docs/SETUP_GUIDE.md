@@ -136,7 +136,7 @@ python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).de
 | --- | --- | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | **Yes** | — | Bot token from `@BotFather`. |
 | `ADMIN_TELEGRAM_USER_ID` | **Yes** | — | Numeric Telegram ID of the administrator (`@userinfobot`). |
-| `TOKEN_ENCRYPTION_KEY` | **Yes** | — | Fernet key encrypting all non-key personal, health, conversation, identity, OAuth token, and BYOK key columns in SQLite. Startup aborts if missing/invalid. |
+| `TOKEN_ENCRYPTION_KEY` | **Yes** | — | Fernet key encrypting all non-key personal, health, Coach style/tip, conversation, announcement, identity, OAuth token, and BYOK key columns in SQLite. Startup aborts if missing/invalid. |
 | `GOOGLE_CLIENT_ID` | **Yes** | — | Google Cloud OAuth 2.0 Web Client ID. |
 | `GOOGLE_CLIENT_SECRET` | **Yes** | — | Google Cloud OAuth 2.0 Web Client Secret. |
 | `GOOGLE_REDIRECT_URI` | **Yes** | `http://127.0.0.1:8080/oauth/callback` | Set to `https://<your-machine>.<your-tailnet>.ts.net/oauth/callback`. |
@@ -187,7 +187,7 @@ The image and Compose stack enforce:
 
 ### Updating to a New Version
 
-> **Note:** Upgrading from a pre-encryption database runs an automatic, **one-way** startup migration (`Database.init()`) that encrypts legacy personal, health, conversation, and identity columns in place and runs `VACUUM`. **Back up `health-coach-data` first** and keep your existing `TOKEN_ENCRYPTION_KEY` unchanged in `.env` — downgrading back to an older commit after migration is not supported without restoring the pre-upgrade backup.
+> **Note:** Upgrading from a pre-encryption database runs an automatic, **one-way** startup migration (`Database.init()`) that encrypts legacy personal, health, conversation, and identity columns in place and runs `VACUUM`. Startup `Database.init()` also applies idempotent schema migrations automatically (such as adding v0.3.0 Coach Style, extended profile, and announcement columns/tables) without manual SQL steps. **Back up `health-coach-data` first** and keep your existing `TOKEN_ENCRYPTION_KEY` unchanged in `.env` — downgrading back to an older commit after migration is not supported without restoring the pre-upgrade backup.
 
 ```bash
 git pull
@@ -226,11 +226,17 @@ If you are upgrading an existing single-user deployment from `main`:
 2. **Invite users:**
    - `/invite [--lang <locale>] [--no-guide] [label]` — creates a single-use invite link (`https://t.me/<bot>?start=inv_<token>`, enforcing `MAX_USERS`) followed by a ready-to-forward localized onboarding guide message (defaulting to your Telegram UI language, translated lazily on first use in one LLM call and cached by template hash in `/app/locales/<lang>/invite_guide.json`; `--no-guide` sends only the admin summary).
    - The forwardable guide message contains zero admin metadata (`X/100` capacity, user limit, or internal label).
+   - If lazy translation fails (missing `/llm` config, temporary AI provider outage, or validation failure after a 1-shot `DEFAULT` repair retry), Message 2 is still delivered cleanly in English (without caching the fallback) followed by a separate admin-only `⚠️ Admin notice (do not forward)` explaining the classified reason.
    - You receive a Telegram notification whenever an invite is redeemed, showing the user's identity and updated capacity (`X/100`).
 3. **List users:**
    - `/users` — shows all registered users, roles, languages/timezones, and pending invite count.
 4. **Revoke a member:**
    - `/revoke <telegram_user_id>` — revokes their Google OAuth token, cancels pending retries, wipes `media_cache/<user_id>/`, clears `BotCommandScopeChat`, and cascade-deletes all SQLite rows. (Admin self-revocation is blocked.)
+5. **Broadcast operational notices (`/announce`):**
+   - `/announce [text]` (or send `/announce` alone and reply with the message; `/cancel` aborts) creates an ephemeral 30-minute confirmation preview with **0 LLM calls**, showing recipient counts (`Send now (09:00–18:00 local)`, `Queue for 09:00 local time`, `Skipped (24h anti-spam cooldown)`) and target locales.
+   - On **Confirm**, the bot translates once per eligible recipient locale via your BYOK `FAST` model (falling back cleanly to the original text per locale if `/llm` is unconfigured or translation fails), sends immediately to users in `09:00–18:00` local time (`Semaphore(3)`, `0.05s` throttle, `RetryAfter` backoff), and stores off-hours messages Fernet-encrypted in `pending_announcements` to be dispatched every 15 minutes once each recipient's `09:00` local window opens.
+   - Safeguards: excludes the admin from recipients, enforces a persistent 24-hour anti-spam cooldown per user (including already-queued users), and never logs announcement message text or recipient PII.
+   - `/announce status` reports onboarded recipient counts, business-hours eligibility, off-hours eligibility, pending queue count, and cooldown count without sending anything.
 
 ---
 

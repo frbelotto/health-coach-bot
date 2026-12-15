@@ -134,13 +134,13 @@ async def test_3_step_onboarding_flow_and_unauthorized_gate(
     assert state.stage == "awaiting_confirmation"
     assert "America/Sao_Paulo" in confirm_reply.await_args.args[0]
 
-    # 4. Confirming translates catalogs once, saves to users, syncs commands, and shows welcome
+    # 4. Confirming translates catalogs once, saves to users, syncs commands, and shows Step 3 Coach Style
     pt_catalogs = _make_catalogs(i18n, "[pt-BR]")
     monkeypatch.setattr(
         "app.i18n.service.translate_all_catalogs", AsyncMock(return_value=pt_catalogs)
     )
     edit_mock = AsyncMock()
-    welcome_reply = AsyncMock()
+    step3_reply = AsyncMock()
     with pytest.raises(ApplicationHandlerStop):
         await handle_onboarding_callback(
             SimpleNamespace(
@@ -149,7 +149,7 @@ async def test_3_step_onboarding_flow_and_unauthorized_gate(
                     data="onb:confirm",
                     answer=AsyncMock(),
                     edit_message_text=edit_mock,
-                    message=SimpleNamespace(reply_html=welcome_reply),
+                    message=SimpleNamespace(reply_html=step3_reply),
                 ),
             ),
             ctx,
@@ -160,7 +160,23 @@ async def test_3_step_onboarding_flow_and_unauthorized_gate(
     assert user.language_code == "pt-BR"
     assert user.iana_timezone == "America/Sao_Paulo"
     assert i18n.has_cached_locale("pt-BR")
-    assert "[pt-BR]" in welcome_reply.await_args.args[0]
+    assert "[pt-BR]" in step3_reply.await_args.args[0]
+
+    # 5. Keeping default Coach Style shows the localized /start welcome message
+    welcome_edit = AsyncMock()
+    with pytest.raises(ApplicationHandlerStop):
+        await handle_onboarding_callback(
+            SimpleNamespace(
+                effective_user=SimpleNamespace(id=555),
+                callback_query=SimpleNamespace(
+                    data="onb:keep_default",
+                    answer=AsyncMock(),
+                    edit_message_text=welcome_edit,
+                ),
+            ),
+            ctx,
+        )
+    assert "[pt-BR]" in welcome_edit.await_args.args[0]
 
 
 @pytest.mark.asyncio

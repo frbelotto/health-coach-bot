@@ -10,12 +10,17 @@ from zoneinfo import ZoneInfo
 from telegram.ext import ContextTypes
 
 from app.ai.coach import CoachDeps, generate_weekly_summary_text
+from app.ai.personas import CoachBehaviorConfig
 from app.config import Settings
 from app.db import Database, UserRecord
 from app.google_health.client import GoogleHealthAuthError, GoogleHealthClient
 from app.google_health.queries import get_health_range_summary
 from app.i18n.service import I18nService
 from app.oauth_server import build_authorization_url
+from app.telegram.announcements import (
+    ANNOUNCEMENT_DISPATCH_INTERVAL_SECONDS,
+    dispatch_due_pending_announcements,
+)
 from app.telegram.media import cleanup_media_files as _cleanup_media_files
 from app.telegram.retry_queue import RetryQueueService, edit_message_safe, send_message_safe
 
@@ -151,6 +156,7 @@ async def _dispatch_weekly_summary_for_user(
             telegram_user_id=user.telegram_user_id,
             language=user_i18n.language_code,
             tz=user_i18n.tz,
+            coach_config=CoachBehaviorConfig.from_user(user),
         )
 
         async def _run_weekly_summary(_is_retry: bool) -> None:
@@ -282,6 +288,29 @@ async def weekly_summary_dispatcher_job(
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def pending_announcement_dispatcher_job(
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    now_utc: datetime | None = None,
+) -> None:
+    """Deliver queued off-hours /announce messages once recipients enter ``09:00–18:00`` local time.
+
+    Intent:
+        Ensure manual admin announcements sent outside a recipient's business
+        hours are delivered smoothly when their local window opens.
+    """
+    db: Database = context.bot_data["db"]
+    bot = getattr(context, "bot", None)
+    if bot is None:
+        return
+    await dispatch_due_pending_announcements(
+        bot,
+        db,
+        bot_data=getattr(context, "bot_data", None),
+        now_utc=now_utc,
+    )
+
+
 def register_jobs(application, settings: Settings, i18n: I18nService) -> None:
     """Schedule media cleanup, multi-user weekly summary dispatcher, and optional OAuth expiry check."""
     job_queue = application.job_queue
@@ -295,6 +324,12 @@ def register_jobs(application, settings: Settings, i18n: I18nService) -> None:
         interval=60,
         first=15,
         name=WEEKLY_JOB_NAME,
+    )
+    job_queue.run_repeating(
+        pending_announcement_dispatcher_job,
+        interval=ANNOUNCEMENT_DISPATCH_INTERVAL_SECONDS,
+        first=45,
+        name="pending_announcements",
     )
     if settings.oauth_testing_expiry_alert:
         job_queue.run_repeating(check_oauth_expiry_job, interval=6 * 3600, first=30)

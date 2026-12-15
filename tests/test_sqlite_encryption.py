@@ -73,6 +73,11 @@ async def test_raw_sqlite_and_disk_bytes_contain_zero_plaintext_pii_or_health_da
     prefs = "Mediterranean high-protein secret"
     restr = "Severe peanut allergy secret"
     notes = "Trains 5x per week secret"
+    routine = "3x/week 30m resistance secret"
+    active_plan = "1950 kcal 150g protein secret"
+    custom_persona = "Direct pirate nutrition coach secret"
+    coach_tip_secret = "Add 30g whey after workout secret"
+    pending_ann_secret = "Queued maintenance announcement secret"
     coach_json = json.dumps([{"role": "user", "text": "Coach secret blood sugar question"}])
     draft_json = json.dumps({"meal": "Grilled salmon quinoa secret"})
     history_json = json.dumps([{"part": "Refine olive oil portion secret"}])
@@ -101,6 +106,13 @@ async def test_raw_sqlite_and_disk_bytes_contain_zero_plaintext_pii_or_health_da
         dietary_preferences=prefs,
         restrictions=restr,
         notes=notes,
+        routine_and_training=routine,
+        active_plan=active_plan,
+    )
+    await db.update_user_coach_settings(
+        200,
+        persona="custom",
+        custom_prompt=custom_persona,
     )
     await db.save_coach_messages_json(200, coach_json)
     draft = await db.create_meal_draft(
@@ -117,6 +129,13 @@ async def test_raw_sqlite_and_disk_bytes_contain_zero_plaintext_pii_or_health_da
         data_type="nutrition-log",
         resource_names=[resource_name],
         summary_text=summary_text,
+        coach_tip=coach_tip_secret,
+        meal_type="LUNCH",
+    )
+    await db.enqueue_pending_announcement(
+        telegram_user_id=200,
+        message_text=pending_ann_secret,
+        deliver_after=datetime.now(UTC) + timedelta(hours=2),
     )
     await db.save_oauth_tokens(
         200,
@@ -138,13 +157,13 @@ async def test_raw_sqlite_and_disk_bytes_contain_zero_plaintext_pii_or_health_da
 
         u_row = await (
             await conn.execute(
-                "SELECT username, display_name FROM users WHERE telegram_user_id = 200"
+                "SELECT username, display_name, coach_custom_prompt FROM users WHERE telegram_user_id = 200"
             )
         ).fetchone()
         inv_row = await (await conn.execute("SELECT label FROM invite_tokens")).fetchone()
         prof_row = await (
             await conn.execute(
-                "SELECT goal, dietary_preferences, restrictions, notes FROM user_profile WHERE telegram_user_id = 200"
+                "SELECT goal, dietary_preferences, restrictions, notes, routine_and_training, active_plan FROM user_profile WHERE telegram_user_id = 200"
             )
         ).fetchone()
         coach_row = await (
@@ -160,7 +179,12 @@ async def test_raw_sqlite_and_disk_bytes_contain_zero_plaintext_pii_or_health_da
         ).fetchone()
         log_row = await (
             await conn.execute(
-                "SELECT summary_text, resource_names_json FROM logged_entries WHERE telegram_user_id = 200"
+                "SELECT summary_text, resource_names_json, coach_tip FROM logged_entries WHERE telegram_user_id = 200"
+            )
+        ).fetchone()
+        pending_ann_row = await (
+            await conn.execute(
+                "SELECT message_text FROM pending_announcements WHERE telegram_user_id = 200"
             )
         ).fetchone()
         state_row = await (
@@ -172,12 +196,20 @@ async def test_raw_sqlite_and_disk_bytes_contain_zero_plaintext_pii_or_health_da
     assert u_row is not None
     assert str(u_row["username"]).startswith("fernet:")
     assert str(u_row["display_name"]).startswith("fernet:")
+    assert str(u_row["coach_custom_prompt"]).startswith("fernet:")
 
     assert inv_row is not None
     assert str(inv_row["label"]).startswith("fernet:")
 
     assert prof_row is not None
-    for col in ("goal", "dietary_preferences", "restrictions", "notes"):
+    for col in (
+        "goal",
+        "dietary_preferences",
+        "restrictions",
+        "notes",
+        "routine_and_training",
+        "active_plan",
+    ):
         assert str(prof_row[col]).startswith("fernet:")
 
     assert coach_row is not None
@@ -190,6 +222,10 @@ async def test_raw_sqlite_and_disk_bytes_contain_zero_plaintext_pii_or_health_da
     assert log_row is not None
     assert str(log_row["summary_text"]).startswith("fernet:")
     assert str(log_row["resource_names_json"]).startswith("fernet:")
+    assert str(log_row["coach_tip"]).startswith("fernet:")
+
+    assert pending_ann_row is not None
+    assert str(pending_ann_row["message_text"]).startswith("fernet:")
 
     assert state_row is not None
     assert _SHA256_RE.fullmatch(str(state_row["state"]))
@@ -205,6 +241,11 @@ async def test_raw_sqlite_and_disk_bytes_contain_zero_plaintext_pii_or_health_da
         prefs,
         restr,
         notes,
+        routine,
+        active_plan,
+        custom_persona,
+        coach_tip_secret,
+        pending_ann_secret,
         "Coach secret blood sugar question",
         "Grilled salmon quinoa secret",
         "Refine olive oil portion secret",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -35,7 +36,7 @@ COMMAND_ORDER = (
     "disconnect",
     "delete_data",
 )
-ADMIN_COMMAND_ORDER = ("invite", "users", "revoke")
+ADMIN_COMMAND_ORDER = ("invite", "users", "revoke", "announce")
 
 _SAFE_LANG_CODE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
 
@@ -124,6 +125,7 @@ _UNTRANSLATED_STOPWORDS = frozenset(
         "llm",
         "utc",
         "iana",
+        "heni",
     }
 )
 _HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
@@ -335,6 +337,17 @@ def _atomic_write_json(
         raise
 
 
+def _hash_catalog(catalog: dict[str, str]) -> str:
+    """Return a deterministic SHA-256 hex digest for an English base catalog.
+
+    Intent:
+        Detect any text edits in ``buttons.json``, ``commands.json``, or
+        ``messages.json`` even when the set of keys remains unchanged.
+    """
+    canonical = json.dumps(catalog, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _load_json_dict(path: Path) -> dict[str, str] | None:
     """Read a flat string dictionary from JSON, returning None if missing or invalid."""
     if not path.is_file():
@@ -431,9 +444,19 @@ class I18nService:
             commands=dict(self._base_commands),
             messages=dict(self._base_messages),
         )
+        self._template_hashes: dict[str, str] = {
+            "buttons": _hash_catalog(self._base_buttons),
+            "commands": _hash_catalog(self._base_commands),
+            "messages": _hash_catalog(self._base_messages),
+        }
         self._cache: dict[str, LocaleCatalog] = {}
         self._lang_locks: dict[str, asyncio.Lock] = {}
         self._english_view = self.for_user("en-US", language_name="English", iana_timezone="UTC")
+
+    @property
+    def commands_template_hash(self) -> str:
+        """Return the SHA-256 digest of the English ``commands.json`` template."""
+        return self._template_hashes["commands"]
 
     def locale_dir_for(self, language_code: str) -> Path:
         """Resolve the on-disk locale directory safely inside locales_dir."""
@@ -448,6 +471,14 @@ class I18nService:
         try:
             target_dir = self.locale_dir_for(language_code)
         except ValueError:
+            return None
+
+        loaded_manifest = _load_json_dict(target_dir / "manifest.json")
+        if loaded_manifest != self._template_hashes:
+            logger.info(
+                "Persisted locale %s template manifest mismatch or missing; scheduling regeneration.",
+                language_code,
+            )
             return None
 
         loaded_buttons = _load_json_dict(target_dir / "buttons.json")
@@ -485,6 +516,7 @@ class I18nService:
         _atomic_write_json(target_dir / "buttons.json", catalog.buttons)
         _atomic_write_json(target_dir / "commands.json", catalog.commands)
         _atomic_write_json(target_dir / "messages.json", catalog.messages)
+        _atomic_write_json(target_dir / "manifest.json", self._template_hashes)
 
     def has_cached_locale(self, language_code: str | None) -> bool:
         """Return True when the locale is English or already cached validly in memory or on disk."""

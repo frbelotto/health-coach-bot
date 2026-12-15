@@ -34,12 +34,13 @@ Strict rules:
 - Keep the exact `key` string unchanged for every entry and return every single key provided in the input.
 - Use natural, idiomatic, typo-free UI phrasing. Keep inline `buttons` concise and action-oriented.
 - Preserve ALL Python `.format(...)` placeholders (such as `{status}`, `{calories}`, `{title}`, `{rollback_note}`) EXACTLY as written — do NOT translate or rename placeholder keys inside `{...}`.
-- Preserve ALL literal Telegram slash commands (`/start`, `/barcode`, `/today`, `/summary`, `/profile`, `/profile clear`, `/llm`, `/auth`, `/disconnect`, `/delete_data`, `/invite`, `/users`, `/revoke`) verbatim.
+- Preserve ALL literal Telegram slash commands (`/start`, `/barcode`, `/today`, `/summary`, `/profile`, `/profile clear`, `/llm`, `/auth`, `/disconnect`, `/delete_data`, `/cancel`, `/invite`, `/users`, `/revoke`, `/announce`) verbatim.
 - Preserve ALL Telegram HTML tags (`<b>`, `</b>`, `<i>`, `</i>`, `<code>`, `</code>`, `<a href="...">`, `</a>`) and emojis intact.
 - NEVER convert HTML `<a href="...">...</a>` tags into Markdown `[label](url)` links, and ensure every opening HTML tag is properly closed with matching `>` and `</tag>`.
 - Use actual newline characters for line breaks — NEVER double-escape newlines or quotes as literal `\\n` or `\\"`.
-- NEVER leave English UI prose untranslated when translating into a non-English target language (keep brand/product names such as `Open Food Facts`, `Google Health`, `Tailscale`, and `Mini Health Coach` intact, while translating all surrounding UI prose).
-- Keep standard metric units (`kcal`, `g`, `ml`) natural for the target language.
+- NEVER leave English UI prose untranslated when translating into a non-English target language (keep brand/product names such as `Open Food Facts`, `Google Health`, `Tailscale`, `HENI`, and `Mini Health Coach` intact, while translating all surrounding UI prose).
+- Translate "7-Day Meal & Tip Memory" / "Meal & Tip Consistency" using clear memory/consistency wording (never billing/charging terms).
+- Keep standard metric units (`kcal`, `g`, `ml`, `min`) natural for the target language.
 """.strip()
 
 
@@ -176,3 +177,57 @@ async def translate_all_catalogs(
     )
     result = await translator.run("\n\n".join(prompt_parts))
     return result.output.to_dicts()
+
+
+ANNOUNCEMENT_TRANSLATOR_SYSTEM_PROMPT = """
+You are a professional localization assistant translating a short operational Telegram notice from a group administrator.
+
+Rules:
+- Translate the notice naturally and accurately into the requested target language (`language_name` / `language_code`).
+- If the source text is already written in the target language, return it unchanged.
+- Preserve all Telegram slash commands (e.g., `/profile`, `/auth`, `/today`), URLs, numbers, and emojis verbatim.
+- Preserve paragraph breaks and return ONLY the translated plain text (no Markdown code fences, no commentary).
+""".strip()
+
+
+def create_announcement_translator_agent(
+    llm_config: UserLLMConfig,
+    *,
+    role: ModelRole = ModelRole.FAST,
+) -> Agent[None, str]:
+    """Create the Pydantic AI agent used to translate admin /announce messages per locale.
+
+    Intent:
+        Allow an administrator's broadcast notice to be localized once per
+        recipient language using the admin's BYOK key.
+    """
+    return Agent(
+        model=build_model(llm_config, role=role),
+        output_type=str,
+        system_prompt=ANNOUNCEMENT_TRANSLATOR_SYSTEM_PROMPT,
+        retries=1,
+    )
+
+
+async def translate_announcement_text(
+    llm_config: UserLLMConfig,
+    *,
+    text: str,
+    language_code: str,
+    language_name: str,
+    role: ModelRole = ModelRole.FAST,
+    agent: Agent[None, str] | None = None,
+) -> str:
+    """Translate an ad-hoc admin announcement into a single target locale.
+
+    Intent:
+        Produce a clean localized version of an admin broadcast text for a
+        group of users sharing ``language_code``.
+
+    Constraints:
+        - Returns plain text without surrounding code fences or extra framing.
+    """
+    translator = agent or create_announcement_translator_agent(llm_config, role=role)
+    prompt = f"Target language: {language_name} ({language_code})\n\nMessage to translate:\n{text}"
+    result = await translator.run(prompt)
+    return result.output.strip()

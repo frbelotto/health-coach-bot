@@ -86,8 +86,16 @@ class MealAnalysisResult(BaseModel):
     coach_tip: str = Field(
         default="",
         description=(
-            "Concise 1-2 sentence practical, non-judgmental tip evaluating this meal against "
-            "the user's profile/goals and today's intake so far. Empty if only plain water is logged."
+            "Concise 1-2 sentence practical tip in the active Coach persona's voice evaluating "
+            "this meal against the user's profile/goals, active plan, and intake/history context. "
+            "Empty if only plain water is logged."
+        ),
+    )
+    life_impact_minutes: int | None = Field(
+        default=None,
+        description=(
+            "Optional HENI-inspired net healthy-life minutes gained (positive), lost (negative), "
+            "or 0 if neutral when HENI Life Impact is enabled and `items` is non-empty; null otherwise."
         ),
     )
 

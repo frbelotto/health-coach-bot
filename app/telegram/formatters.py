@@ -5,6 +5,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from app.ai.models import MealAnalysisResult
+from app.ai.personas import CoachBehaviorConfig, CoachPersona
 from app.config import Settings
 from app.db import UserProfileRecord, UserRecord
 from app.google_health.models import DailyHealthSummary
@@ -25,6 +26,7 @@ def format_meal_preview(
     granularity_mode: str,
     tz: ZoneInfo,
     i18n: I18nLike,
+    show_life_impact: bool = False,
 ) -> str:
     """Format the detailed meal/hydration preview in localized Telegram-safe HTML."""
     consumed_dt = result.parsed_consumed_at(datetime.now(tz))
@@ -77,6 +79,11 @@ def format_meal_preview(
 
     if result.coach_tip.strip():
         lines.append("\n" + i18n.msg("meal.coach_tip", tip=html.escape(result.coach_tip.strip())))
+
+    if show_life_impact and result.items and result.life_impact_minutes is not None:
+        minutes = result.life_impact_minutes
+        delta = f"{minutes:+d}" if minutes != 0 else "0"
+        lines.append(i18n.msg("meal.life_impact", delta=delta))
 
     lines.append(f"\n{i18n.msg('meal.refine_hint')}")
     return "\n".join(lines)
@@ -306,6 +313,57 @@ def format_weekly_schedule_label(
     )
 
 
+def format_coach_style_summary(user: UserRecord | None, *, i18n: I18nLike) -> str:
+    """Format a compact 1-line Coach Style summary for /profile Account Settings."""
+    cfg = CoachBehaviorConfig.from_user(user)
+    persona_label = i18n.button(f"persona_{cfg.persona.value}")
+    badges: list[str] = []
+    if cfg.history_feedback_enabled:
+        badges.append(i18n.msg("coach_style.summary_badge_history"))
+    if cfg.life_impact_enabled:
+        badges.append(i18n.msg("coach_style.summary_badge_heni"))
+    if badges:
+        return f"{persona_label} ({', '.join(badges)})"
+    return persona_label
+
+
+def format_coach_style_menu(
+    user: UserRecord | None,
+    *,
+    i18n: I18nLike,
+    switched: bool = False,
+) -> str:
+    """Format the /profile -> Coach Style submenu in localized Telegram HTML."""
+    cfg = CoachBehaviorConfig.from_user(user)
+    persona_label = i18n.button(f"persona_{cfg.persona.value}")
+    persona_desc = i18n.msg(f"coach_style.desc.{cfg.persona.value}")
+    custom_line = (
+        i18n.msg("coach_style.custom_line", custom_prompt=html.escape(cfg.custom_prompt))
+        if cfg.persona == CoachPersona.CUSTOM and cfg.custom_prompt
+        else ""
+    )
+    history_status = (
+        i18n.msg("coach_style.status_on")
+        if cfg.history_feedback_enabled
+        else i18n.msg("coach_style.status_off")
+    )
+    heni_status = (
+        i18n.msg("coach_style.status_on")
+        if cfg.life_impact_enabled
+        else i18n.msg("coach_style.status_off")
+    )
+    notice = i18n.msg("coach_style.switched_notice") if switched else ""
+    return i18n.msg(
+        "coach_style.menu_header",
+        persona_label=html.escape(persona_label),
+        persona_desc=html.escape(persona_desc),
+        custom_line=custom_line,
+        history_status=html.escape(history_status),
+        heni_status=html.escape(heni_status),
+        notice=notice,
+    )
+
+
 def format_profile(
     profile: UserProfileRecord | None,
     *,
@@ -315,8 +373,21 @@ def format_profile(
     llm_provider_label: str | None = None,
     has_oauth: bool | None = None,
 ) -> str:
-    """Format the user's Coach profile and account settings in localized Telegram HTML."""
-    if not profile:
+    """Format the user's personal profile and account settings in localized Telegram HTML."""
+    has_any_profile_field = bool(
+        profile
+        and any(
+            [
+                profile.goal.strip(),
+                profile.dietary_preferences.strip(),
+                profile.restrictions.strip(),
+                profile.routine_and_training.strip(),
+                profile.active_plan.strip(),
+                profile.notes.strip(),
+            ]
+        )
+    )
+    if not has_any_profile_field or profile is None:
         base_block = i18n.msg("profile.empty")
     else:
         not_set, none_value = i18n.msg("profile.not_set"), i18n.msg("profile.none_value")
@@ -325,11 +396,14 @@ def format_profile(
             goal=html.escape(profile.goal or not_set),
             preferences=html.escape(profile.dietary_preferences or not_set),
             restrictions=html.escape(profile.restrictions or none_value),
+            routine=html.escape(profile.routine_and_training or not_set),
+            active_plan=html.escape(profile.active_plan or not_set),
             notes=html.escape(profile.notes or "-"),
         )
 
     language_display = html.escape(f"{i18n.language_name} ({i18n.language_code})")
     timezone_display = html.escape(i18n.iana_timezone)
+    coach_style_display = html.escape(format_coach_style_summary(user, i18n=i18n))
     schedule = format_weekly_schedule_label(user, settings, i18n=i18n)
     if schedule is None:
         weekly_status = html.escape(i18n.msg("profile.weekly_not_set"))
@@ -350,6 +424,7 @@ def format_profile(
         "profile.account_summary",
         language=language_display,
         timezone=timezone_display,
+        coach_style=coach_style_display,
         weekly_status=weekly_status,
         llm_status=llm_status,
         oauth_status=oauth_status,
