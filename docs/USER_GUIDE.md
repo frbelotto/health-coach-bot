@@ -35,6 +35,8 @@ When you join for the first time, the bot guides you through 3 quick setup steps
 2. Review the confirmation card and tap **Confirm**.
 3. The bot translates all buttons, menus, and `/` command descriptions into your language automatically.
 
+> **Optional — Choose Your Coach Style:** Right after confirming your language and timezone, the bot offers a non-blocking **Coach Style** picker where you can choose one of the 5 curated personas, write a **Custom Style**, or tap **Keep Default & Continue** (Gentle Nutritionist). You can change this anytime later in `/profile` → **Coach Style**.
+
 ### Step 3 — Connect Google Health (`/auth`)
 1. Make sure your Google account has already signed in to the **Google Health mobile app** (or completed Google Health onboarding at https://developers.google.com/health/setup).
 2. Run `/auth`.
@@ -57,7 +59,8 @@ Send any of the following directly in chat:
 - **Text message** (e.g., *"2 scrambled eggs, 1 slice whole-wheat toast, black coffee, 500ml water"*).
 
 The bot replies with an **interactive preview** (calories, protein, carbs, fat, hydration, and a personalized **Coach tip**):
-- **Save to Google Health:** Writes the entries to your Google Health account and shows your updated daily totals plus an **Undo** button (available during the configured retention window, 7 days by default; tapping **Undo** after it has already been undone or expired displays a clear expiration notice without modifying Google Health).
+- **Coach tip & optional modifiers:** The tip is written in your active **Coach Style** persona. If **7-Day Meal & Tip Memory** is enabled, the analysis also considers a compact 7-day Google Health nutrition digest (including meals logged directly in Fitbit / Google Health outside the bot) and up to 5 recent saved meal tips. If **HENI Life Impact** is enabled, meal previews also display an illustrative healthy-life minutes estimate (`+min` / `-min`, inspired by the University of Michigan HENI study; omitted for pure water and zero-AI `/barcode` previews).
+- **Save to Google Health:** Writes the entries to your Google Health account and shows your updated daily totals plus an **Undo** button (available during the configured retention window, 7 days by default; tapping **Undo** after it has already been undone or expired displays a clear expiration notice without modifying Google Health). When 7-Day Meal & Tip Memory is ON, the saved meal's Coach tip is stored encrypted for short-term consistency and is deleted immediately if you tap **Undo**.
 - **Group into 1 entry / Split items:** Toggle between saving a single combined meal or separate items.
 - **Refine before saving:** Send a follow-up text or voice note (e.g., *"make it 150g instead"* or *"lunch at 13:00"*) to update the preview.
 - **Cancel:** Discards the draft and its temporary data immediately.
@@ -77,18 +80,45 @@ Run `/today` anytime for a fast, deterministic breakdown of today's:
 
 ### Health Coach Chat & Weekly Summary (`/summary`)
 - **Ask anything in chat:** Ask questions about your meals, macros, workouts, sleep trends, or goals (e.g., *"How much protein do I still need today?"* or *"Compare my sleep this week vs last week"*).
-- **Update your Coach profile naturally:** Tell the bot your goals, preferences, or restrictions in chat (e.g., *"My goal is body recomposition, I'm lactose intolerant"*), and it remembers them for future tips and coaching.
-- **On-demand 7-day report (`/summary`):** Generates a comprehensive 7-day coaching summary in a single AI request.
+- **Update your Coach profile naturally:** Tell the bot your goals, preferences, restrictions, training routine, or notes in chat (e.g., *"My goal is body recomposition, I train 4x/week, and I'm lactose intolerant"*), and it saves them across your profile fields (`Goal`, `Preferences`, `Restrictions`, `Routine & Training`, `Active Plan`, and `Notes`).
+- **On-demand 7-day report (`/summary`):** Generates a comprehensive 7-day coaching summary in a single AI request, written in your active **Coach Style** and evaluating adherence against your **Active Plan** when configured (scheduled weekly summaries follow the same behavior).
+- **Changing Coach Style:** Persona switches and coaching toggles are managed exclusively via `/profile` → **Coach Style** buttons (asking to switch styles in free-text chat will direct you to that menu).
 
 ---
 
 ## 4. Customizing Your Account (`/profile`)
 
-Run `/profile` to view **Your Profile** (`Goal`, `Preferences`, `Restrictions`, `Routine & Training`, `Active Plan`, and `Notes`) and manage your account settings:
-- **Coach Style (`🎭 Coach Style`):** Choose among 5 curated personas (**Gentle Nutritionist** default, **80/20 Strategist**, **Detailed Doctor**, **Toxic Friend**, **Honest Partner**) or write a **Custom Style** instruction (up to 300 characters, encrypted at rest). Switching persona automatically clears Coach chat memory so the new tone takes effect immediately. Inside this menu you can also independently toggle:
-  - **7-Day Meal & Tip Memory** *(OFF by default, opt-in)*: injects a compact 7-day Google Health nutrition digest and your last 3–5 saved meal tips into meal analysis (and recent tips into Coach chat).
-  - **HENI Life Impact** *(OFF by default, opt-in)*: displays an illustrative healthy-life minutes estimate (`+min` / `-min`, inspired by the University of Michigan HENI study) in meal previews (omitted for plain water and zero-AI `/barcode` previews).
-- **Strategy & Plan (`🎯 Strategy & Plan`):** Evaluates your goal, timeline, and training routine against your last 30 days of real Google Health metrics and proposes concrete daily targets to save into your **Active Plan** after your confirmation in chat.
+Run `/profile` to view **Your Profile** (`Goal`, `Preferences`, `Restrictions`, `Routine & Training`, `Active Plan`, and `Notes`) and manage your account settings.
+
+### Coach Style (`🎭 Coach Style`)
+
+Your selected **Coach Style** shapes the tone of all 3 AI touchpoints: meal preview tips (`coach_tip`), Coach chat, and `/summary` / automatic weekly summaries.
+
+| Style | Tone & Focus |
+| --- | --- |
+| **🥗 Gentle Nutritionist** *(default)* | Warm, empathetic, practical habit building without guilt or shame. |
+| **⚡ 80/20 Strategist** | Direct, Pareto-driven focus on concrete numeric targets (protein floor, calorie balance, fiber, hydration) and high-ROI workouts. |
+| **🩺 Detailed Doctor** | Analytical, calm, evidence-based wellness tone focusing on nutrient density, alert micronutrients (sodium, sugar, saturated fat, fiber), glycemic load, sleep, HRV, resting HR, and recovery. |
+| **🔥 Toxic Friend** | Witty sarcasm and playful tough love roasting questionable meal choices or excuses while always ending with 1 concrete, constructive tip (strictly targets food choices and habits, never personal dignity). |
+| **👀 Honest Partner** | Affectionate, candid, slightly dramatic everyday check-in tone gently reminding you of your own stated goals. |
+| **✍️ Custom Style** | Your own 1–2 sentence tone instruction (up to 300 characters, encrypted at rest); immutable safety, factual, and non-medical guardrails always apply. |
+
+> **Fresh Conversation Tone:** Switching personas automatically clears short-term Coach chat memory so the new tone takes effect immediately, while leaving your `/profile` and Google Health data untouched.
+
+### Opt-In Coaching Modifiers (Inside `🎭 Coach Style`)
+
+- **🧠 7-Day Meal & Tip Memory** *(OFF by default, opt-in)*: Injects a compact 7-day Google Health nutrition digest (including meals logged directly in Fitbit / Google Health outside the bot) and up to 5 saved meal tips from the last 7 days into meal analysis, and injects up to 5 recent saved tips into Coach chat to track weekly patterns and follow-through (~300–500 extra input tokens on meal analysis, 0 extra LLM calls).
+- **⏳ HENI Life Impact** *(OFF by default, opt-in)*: Displays an illustrative healthy-life minutes estimate (`+min` / `-min`, inspired by the University of Michigan HENI study) inside meal previews (0 extra LLM calls; omitted for pure water/hydration entries and zero-AI `/barcode` previews; informational only, not medical advice).
+
+### Strategy & Plan (`🎯 Strategy & Plan`)
+
+Tap **🎯 Strategy & Plan** in `/profile` to run an on-demand 30-day reality check:
+1. The bot pre-fetches up to 30 days of real Google Health telemetry (calories, protein, hydration, steps, energy burned, sleep, Active Zone Minutes, workouts, weight/7-day average/30-day delta, body fat, BMI, VO2 max, resting HR, and HRV) alongside your `/profile` (degrading gracefully to your profile alone if Google Health is not connected yet).
+2. If your goal, timeline, or training routine is missing, the Coach asks 1–2 concise clarifying questions first.
+3. Otherwise, it delivers an honest 80/20 reality check in your active persona's voice, proposes 1–2 compact lines of concrete daily nutrition and exercise targets, and waits for your explicit confirmation in chat before saving into **Active Plan** (and **Routine & Training** when discussed).
+
+### Account & Schedule Settings
+
 - **Language & Timezone:** Switch your UI language or `ZoneInfo` timezone anytime.
 - **AI Provider (`/llm`):** Change provider, rotate your API key, customize model tiers, or remove your key.
 - **Weekly Summary (Opt-In):** Automatic weekly summaries are **OFF by default** until you choose a schedule:
@@ -96,7 +126,7 @@ Run `/profile` to view **Your Profile** (`Goal`, `Preferences`, `Restrictions`, 
   2. Pick your preferred **day of the week**.
   3. Tap a **preset hour** (e.g., `09:00`, `20:00`) or send an exact **`HH:MM`** time (e.g., `08:30` or `21:15`) in chat.
   4. Your schedule is saved in your local timezone and automatically enabled. You can pause or resume it anytime using the **Weekly Summary: ON/OFF** toggle without losing your chosen day and time.
-- **Clear Personal Profile:** Run `/profile clear` to erase your saved personal profile fields (`Goal`, `Preferences`, `Restrictions`, `Routine & Training`, `Active Plan`, `Notes`) while preserving your **Coach Style** settings.
+- **Clear Personal Profile:** Run `/profile clear` (or `/profile reset`) to erase your saved personal profile fields (`Goal`, `Preferences`, `Restrictions`, `Routine & Training`, `Active Plan`, `Notes`) while preserving your **Coach Style** settings.
 - **Cancel Active Prompts (`/cancel`):** Cancel an in-progress custom Coach Style prompt, weekly time entry, or admin `/announce` text input anytime.
 
 ---
@@ -107,8 +137,8 @@ You are always in control of your data:
 - **`/disconnect`:** Revokes and deletes your Google Health OAuth tokens. Your `/profile`, `/llm` key, and bot access remain intact, and you can reconnect anytime with `/auth`.
 - **`/delete_data`:** Asks for confirmation, then permanently:
   - Revokes and deletes your Google Health OAuth tokens
-  - Deletes your BYOK AI key, profile, drafts, undo history, any legacy cached media, and chat history
-  - Offboards member accounts from the bot (members will need a new `/invite` link from the admin to rejoin; for the group admin, personal data is wiped while preserving admin access)
+  - Deletes your BYOK AI key, profile, custom Coach Style instruction, saved meal Coach tips, queued announcements, drafts, undo history, any legacy cached media, and chat history
+  - Offboards member accounts from the bot (members will need a new `/invite` link from the admin to rejoin; for the group admin, personal data and Coach Style settings are reset while preserving admin access)
 
 ---
 

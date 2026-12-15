@@ -32,9 +32,9 @@ flowchart LR
 
     subgraph Host["VPS / Docker Container (appuser 10001)"]
         Main["app.main (Asyncio Runner)"]
-        Bot["app.telegram (Admin, Onboarding, /llm, Handlers, Callbacks, Jobs, RetryQueue)"]
+        Bot["app.telegram (Admin, Announcements, Onboarding, /llm, Handlers, Callbacks, Jobs, RetryQueue)"]
         I18n["app.i18n (Lazy Shared Cache, UserI18nView & InviteGuideService)"]
-        AI["app.ai (Explicit Per-Request Factory, Router, Analyzer, Coach, Errors)"]
+        AI["app.ai (Explicit Per-Request Factory, Personas, Router, Analyzer, Coach, Errors)"]
         GH["app.google_health (GoogleHealthClient + ScopedGoogleHealthClient)"]
         OAuth["app.oauth_server (FastAPI /healthz + /oauth/callback)"]
         DB[("SQLite WAL (Fernet Encrypted)")]
@@ -104,6 +104,12 @@ sequenceDiagram
     TG->>I18n: ensure_locale() under per-language asyncio.Lock
     I18n-->>TG: Cached /app/locales/<lang>/ + BotCommandScopeChat
 
+    opt Optional Coach Style Picker (non-blocking)
+        TG-->>User: Coach Style selector (5 presets / Custom / Keep Default)
+        User->>TG: Tap preset, enter Custom prompt, or Keep Default
+        TG->>DB: update_user_coach_settings (Fernet-encrypted custom_prompt)
+    end
+
     User->>TG: /auth
     TG-->>User: Privacy & Non-Medical Notice [I Understand & Continue]
     User->>TG: Tap [I Understand & Continue]
@@ -137,18 +143,18 @@ sequenceDiagram
 
     User->>TG: Send meal photo / voice / text
     TG->>TG: optimize_image_bytes in memory (<=1280px JPEG, 0 disk writes)
-    par Load Lightweight Context
-        TG->>DB: get_user_profile + get_user_llm_config
-        TG->>GH: get_today_meal_context (4 parallel rollups)
+    par Load Lightweight Context & Coach Style
+        TG->>DB: get_user_profile + get_user_llm_config + optional 7d saved tips (limit=5)
+        TG->>GH: get_meal_context_bundle (4 rollups + optional 7d nutrition-log reconcile)
     end
-    TG->>AI: analyze_new_meal (BinaryContent + profile + today context)
-    AI-->>TG: MealAnalysisResult (nutrients + coach_tip) + message_history_json
+    TG->>AI: analyze_new_meal (BinaryContent + profile + context + CoachBehaviorConfig)
+    AI-->>TG: MealAnalysisResult (nutrients, coach_tip, optional HENI life_impact_minutes) + history
     TG->>DB: create_meal_draft (status='active', media_paths=[])
-    TG-->>User: Preview + coach_tip + [Save] [Group/Split] [Cancel]
+    TG-->>User: Preview + coach_tip + optional HENI + [Save] [Group/Split] [Cancel]
 
     opt Iterative Refinement
         User->>TG: Send text or voice adjustment
-        TG->>AI: refine_meal (message_history_json preserves BinaryContent)
+        TG->>AI: refine_meal (message_history_json + CoachBehaviorConfig)
         AI-->>TG: Updated MealAnalysisResult + message_history_json
         TG->>DB: update_meal_draft
         TG-->>User: Updated preview
@@ -161,7 +167,7 @@ sequenceDiagram
         TG->>GH: batch_delete(created_resource_names)
         TG-->>User: Sanitized error + rollback status
     else All Entries Created
-        TG->>DB: create_logged_entry + delete_meal_draft(draft.id)
+        TG->>DB: create_logged_entry (encrypted coach_tip if 7d memory ON) + delete_meal_draft
         Note over DB: logged_entries.draft_id transitions to NULL (ON DELETE SET NULL)
         TG->>GH: get_today_meal_context (0 LLM calls)
         TG-->>User: Saved confirmation + daily totals + [Undo] button
@@ -185,7 +191,7 @@ sequenceDiagram
 - **`/summary` & Weekly Dispatcher (1 LLM Call):** `get_health_range_summary()` pre-fetches 7 days of metrics and passes `preloaded_summary` into `generate_weekly_summary_text()` (`ModelRole.COACH`) so the report completes in a single tool-free request, modulated by the user's active `CoachPersona` and evaluating adherence against `active_plan` when configured.
 - **Health Coach Chat (`run_coach_chat`), 7-Day Memory, HENI & Strategy:**
   - `CoachBehaviorConfig` (`app/ai/personas.py`) modulates tone across all 3 AI touchpoints (meal `coach_tip`, Coach chat, and `/summary` / weekly job) while enforcing immutable safety, factual, and Telegram formatting guardrails (`custom_prompt` is wrapped in `<custom_style_preference>`).
-  - **7-Day Meal & Tip Memory** (opt-in, OFF by default): meal analysis executes 1 parallel `nutrition-log` `reconcile` call (`page_size=1000`, compacted to ~300–500 tokens) and injects the last 3–5 saved `logged_entries.coach_tip` entries (`coach_tip` is persisted only when enabled and purged on Undo). Coach chat injects only the last 3–5 saved tips (`RECENT_TIPS_PREFIX`).
+  - **7-Day Meal & Tip Memory** (opt-in, OFF by default): meal analysis executes 1 parallel `nutrition-log` `reconcile` call (`page_size=1000`, compacted to ~300–500 tokens) and injects up to 5 saved `logged_entries.coach_tip` entries from the last 7 days (`coach_tip` is persisted only when enabled and purged on Undo). Coach chat injects only up to 5 recent saved tips from the last 7 days (`RECENT_TIPS_PREFIX`).
   - **HENI Life Impact** (opt-in, OFF by default): meal analysis optionally populates `life_impact_minutes` in the same LLM call and renders it in meal previews only (omitted for plain water and zero-LLM `/barcode` previews).
   - **Strategy & Reality Check (`run_strategy_reality_check`):** Pre-fetches 30 days of Google Health telemetry (`STRATEGY_CONTEXT_PREFIX`), degrades gracefully if disconnected, and proposes concrete daily targets for conversational confirmation before saving `active_plan` via `update_user_profile_context`.
   - Before saving `coach_messages` to SQLite, `sanitize_history_for_storage()` strips binary media and injected snapshot/profile/tips/strategy context parts.
@@ -207,6 +213,7 @@ erDiagram
     USERS ||--o{ LOGGED_ENTRIES : "logs (CASCADE)"
     USERS ||--o| USER_PROFILE : "maintains (CASCADE)"
     USERS ||--o| COACH_MESSAGES : "stores (CASCADE)"
+    USERS ||--o{ PENDING_ANNOUNCEMENTS : "queues (CASCADE)"
     MEAL_DRAFTS |o--o{ LOGGED_ENTRIES : "links (SET NULL)"
 ```
 
@@ -236,9 +243,9 @@ Startup `Database._run_schema_migrations()` applies idempotent `PRAGMA table_inf
 - **Per-Request Client Construction:** `build_single_model()` and `build_model()` instantiate explicit `Provider(api_key=...)` objects per request without mutating `os.environ`.
 
 ### 5.2 3-Tier `ModelRole` Routing & `FallbackModel`
-- `ModelRole.FAST` — intent routing (`classify_intent`), onboarding language/timezone parsing (`parse_onboarding_input`), and lazy i18n catalog translation/repair (`translate_all_catalogs` with `DEFAULT` fallback repair pass).
+- `ModelRole.FAST` — intent routing (`classify_intent`), onboarding language/timezone parsing (`parse_onboarding_input`), lazy i18n catalog translation/repair (`translate_all_catalogs` with `DEFAULT` fallback repair pass), and `/announce` per-locale translation (`translate_announcement_text`).
 - `ModelRole.DEFAULT` — multimodal meal analysis/refinement (`analyze_new_meal`, `refine_meal`) and `/barcode` consumption scaling.
-- `ModelRole.COACH` — Health Coach Q&A (`run_coach_chat`) and weekly summary prose (`generate_weekly_summary_text`).
+- `ModelRole.COACH` — Health Coach Q&A (`run_coach_chat`), 30-day Strategy & Reality Check (`run_strategy_reality_check`), and weekly summary prose (`generate_weekly_summary_text`).
 - `FallbackModel` uses `_should_fallback_on_exception()` to advance on `ModelAPIError`, `NotImplementedError`, and unsupported-media `UserError`/`RuntimeError`, while **stopping immediately** on `AIErrorKind.INVALID_API_KEY`.
 
 ### 5.3 Transient AI Error Classifier & `RetryQueueService` (`app/ai/errors.py`, `app/telegram/retry_queue.py`)
@@ -274,6 +281,8 @@ Startup `Database._run_schema_migrations()` applies idempotent `PRAGMA table_inf
 - **OAuth & Tailscale Funnel Hardening:** FastAPI binds to `127.0.0.1:8080` on the host with Swagger/ReDoc disabled and only `/oauth/callback` exposed via Tailscale Funnel (`/oauth/start` and `/authcode` removed). [`users.getIdentity`](https://developers.google.com/health/reference/rest/v4/users/getIdentity) verifies account linkage before saving tokens; all rendered HTML escapes dynamic values with `html.escape()` and sets `Cache-Control: no-store`, `Pragma: no-cache`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
 - **Locale Path-Traversal Protection:** `normalize_language_code()` enforces `^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$` and rejects `..`, `/`, `\`, and NUL bytes before resolving `/app/locales/<lang>/`.
 - **Container Hardening:** Runs as unprivileged `USER appuser` (`10001:10001`) with `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, `health-coach-data:/app/data` named volume, and bounded `json-file` log rotation (`10m × 3 = 30 MB` cap).
+- **Coach Style Prompt-Injection & Guardrail Boundaries:** User-supplied `users.coach_custom_prompt` (<= 300 chars, Fernet-encrypted) is wrapped in `<custom_style_preference>` untrusted delimiters and subordinated to `_IMMUTABLE_GUARDRAILS`. Persona switches and coaching toggles are strictly UI-driven (`/profile` → **Coach Style**) and cannot be modified via LLM tools or free-text chat.
+- **Admin `/announce` Safeguards:** Broadcasts enforce `is_admin(...)` and draft-owner checks (`draft.admin_user_id == user.id`), a 30-minute single-use draft TTL, a shared `asyncio.Lock` across manual sends and the 15-minute queue dispatcher, a 24-hour anti-spam cooldown per user, and zero announcement body or PII logging.
 
 ---
 
@@ -313,6 +322,16 @@ Startup `Database._run_schema_migrations()` applies idempotent `PRAGMA table_inf
 - **Decision:** Process meal photos strictly in memory (`media_paths=[]`), delete `meal_drafts` immediately on save/cancel (`logged_entries.draft_id` `ON DELETE SET NULL`), drop `logged_entries.undone` in favor of deleting rows on Undo, and run a unified 5-minute `Database.run_periodic_cleanup()` honoring `UNDO_RETENTION_DAYS` (default `7`) and `INVITE_TOKEN_PURGE_DAYS` (`30`).
 - **Rationale:** Eliminates unencrypted meal photos on disk, ensures clicking an expired or already-undone Undo button returns a truthful `callbacks.undo_expired` message, and bounds SQLite growth automatically.
 - **Trade-off:** Undo availability is bounded by `UNDO_RETENTION_DAYS` (configurable `1..90` days).
+
+### ADR-08: Prompt-Modulated Coach Personas, Opt-In 7-Day Memory/HENI & 30-Day Strategy
+- **Decision:** Implement 5 curated Coach personas plus encrypted Custom mode (`CoachBehaviorConfig`), opt-in 7-Day Meal & Tip Memory (`get_meal_context_bundle` + `get_recent_coach_tips`), and opt-in HENI Life Impact (`life_impact_minutes`) inside existing single-call LLM prompts, while pre-fetching 30 days of Google Health telemetry (`format_30d_strategy_telemetry`) for conversational Strategy & Plan confirmation.
+- **Rationale:** Delivers rich personalization and longitudinal coaching with zero extra LLM calls on meal analysis, predictable BYOK token budgets (~300–500 tokens for 7d memory), and immutable safety/factual guardrails.
+- **Trade-off:** Clearing `coach_messages` on persona switch drops prior chat turns (while preserving `/profile` and Google Health data), and 7-day memory adds one parallel Google Health `reconcile` call when enabled.
+
+### ADR-09: Manual `/announce` with Local Business-Hours Queueing & 24h Cooldown
+- **Decision:** Provide an admin-only `/announce` preview-and-confirm workflow that translates once per eligible recipient locale via the admin's `FAST` model, delivers immediately within each user's `09:00–18:00` local window, queues off-hours recipients encrypted in `pending_announcements` for `09:00` local delivery, and enforces a 24-hour per-user cooldown.
+- **Rationale:** Lets admins communicate operational updates respectfully across timezones without waking off-hours users, hitting Telegram flood limits, or spamming recipients.
+- **Trade-off:** Off-hours recipients wait until their next `09:00` local window (polled every 15 minutes), and translation falls back to the admin's original text if the admin has no `/llm` key configured.
 
 ---
 
