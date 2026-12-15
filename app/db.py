@@ -26,15 +26,39 @@ INVITE_TOKEN_PURGE_DAYS = 30
 _SQLITE_DELETE_CHUNK_SIZE = 500
 _FERNET_PREFIX = "fernet:"
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_UNSET = object()
 _ENCRYPTED_COLUMN_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    ("users", "telegram_user_id", ("username", "display_name")),
+    ("users", "telegram_user_id", ("username", "display_name", "coach_custom_prompt")),
     ("invite_tokens", "token_hash", ("label",)),
-    ("user_profile", "telegram_user_id", ("goal", "dietary_preferences", "restrictions", "notes")),
+    (
+        "user_profile",
+        "telegram_user_id",
+        (
+            "goal",
+            "dietary_preferences",
+            "restrictions",
+            "notes",
+            "routine_and_training",
+            "active_plan",
+        ),
+    ),
     ("coach_messages", "telegram_user_id", ("messages_json",)),
     ("meal_drafts", "id", ("draft_json", "message_history_json", "media_paths_json")),
-    ("logged_entries", "id", ("summary_text", "resource_names_json")),
+    ("logged_entries", "id", ("summary_text", "resource_names_json", "coach_tip")),
     ("oauth_tokens", "telegram_user_id", ("access_token", "refresh_token")),
     ("user_llm_config", "telegram_user_id", ("api_key_encrypted",)),
+    ("pending_announcements", "id", ("message_text",)),
+)
+_SCHEMA_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
+    ("users", "last_announced_at", "TEXT"),
+    ("users", "coach_persona", "TEXT NOT NULL DEFAULT 'gentle_nutritionist'"),
+    ("users", "coach_custom_prompt", "TEXT"),
+    ("users", "coach_history_feedback_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("users", "coach_life_impact_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("logged_entries", "coach_tip", "TEXT NOT NULL DEFAULT ''"),
+    ("logged_entries", "meal_type", "TEXT NOT NULL DEFAULT ''"),
+    ("user_profile", "routine_and_training", "TEXT NOT NULL DEFAULT ''"),
+    ("user_profile", "active_plan", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -100,6 +124,11 @@ class UserRecord:
     privacy_accepted_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    last_announced_at: datetime | None = None
+    coach_persona: str = "gentle_nutritionist"
+    coach_custom_prompt: str | None = None
+    coach_history_feedback_enabled: bool = False
+    coach_life_impact_enabled: bool = False
 
 
 @dataclass(slots=True)
@@ -149,6 +178,29 @@ class LoggedEntryRecord:
     resource_names: list[str]
     summary_text: str
     created_at: datetime
+    coach_tip: str = ""
+    meal_type: str = ""
+
+
+@dataclass(slots=True)
+class RecentCoachTip:
+    """Saved meal coach tip hydrated for short-term meal and chat consistency memory."""
+
+    created_at: datetime
+    summary_text: str
+    meal_type: str
+    coach_tip: str
+
+
+@dataclass(slots=True)
+class PendingAnnouncementRecord:
+    """Queued /announce message waiting for the recipient's local business hours."""
+
+    id: int
+    telegram_user_id: int
+    message_text: str
+    deliver_after: datetime
+    created_at: datetime
 
 
 @dataclass(slots=True)
@@ -159,6 +211,8 @@ class UserProfileRecord:
     restrictions: str
     notes: str
     updated_at: datetime
+    routine_and_training: str = ""
+    active_plan: str = ""
 
 
 @dataclass(slots=True)
@@ -297,7 +351,12 @@ class Database:
                     last_weekly_summary_key TEXT,
                     privacy_accepted_at TEXT,
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    last_announced_at TEXT,
+                    coach_persona TEXT NOT NULL DEFAULT 'gentle_nutritionist',
+                    coach_custom_prompt TEXT,
+                    coach_history_feedback_enabled INTEGER NOT NULL DEFAULT 0,
+                    coach_life_impact_enabled INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS invite_tokens (
@@ -369,6 +428,8 @@ class Database:
                     resource_names_json TEXT NOT NULL,
                     summary_text TEXT NOT NULL,
                     created_at TEXT NOT NULL,
+                    coach_tip TEXT NOT NULL DEFAULT '',
+                    meal_type TEXT NOT NULL DEFAULT '',
                     FOREIGN KEY (draft_id) REFERENCES meal_drafts(id) ON DELETE SET NULL,
                     FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
                 );
@@ -380,6 +441,8 @@ class Database:
                     restrictions TEXT NOT NULL DEFAULT '',
                     notes TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL,
+                    routine_and_training TEXT NOT NULL DEFAULT '',
+                    active_plan TEXT NOT NULL DEFAULT '',
                     FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
                 );
 
@@ -389,8 +452,22 @@ class Database:
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
                 );
+
+                CREATE TABLE IF NOT EXISTS pending_announcements (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    telegram_user_id INTEGER NOT NULL,
+                    message_text TEXT NOT NULL,
+                    deliver_after TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_pending_announcements_due
+                    ON pending_announcements (deliver_after ASC);
                 """
             )
+            await conn.commit()
+            await self._run_schema_migrations(conn)
             await conn.commit()
             await self._verify_existing_ciphertext_key(conn)
             migrated_counts, purged_states = await self._migrate_plaintext_fields_in_conn(conn)
@@ -404,6 +481,28 @@ class Database:
                     purged_states,
                 )
         self._restrict_db_files()
+
+    async def _run_schema_migrations(self, conn: aiosqlite.Connection) -> None:
+        """Apply idempotent additive column migrations for pre-existing SQLite databases.
+
+        Intent:
+            Upgrade existing databases non-destructively on startup before key
+            verification or plaintext-to-Fernet column migration runs.
+
+        Constraints:
+            - Must only issue additive ``ALTER TABLE ... ADD COLUMN`` statements
+              for columns absent from ``PRAGMA table_info(...)``.
+            - Must execute strictly before ``_verify_existing_ciphertext_key()``.
+        """
+        existing_cols_by_table: dict[str, set[str]] = {}
+        for table, column, col_spec in _SCHEMA_MIGRATIONS:
+            if table not in existing_cols_by_table:
+                cur = await conn.execute(f"PRAGMA table_info({table})")
+                rows = await cur.fetchall()
+                existing_cols_by_table[table] = {str(r["name"]) for r in rows}
+            if column not in existing_cols_by_table[table]:
+                await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_spec}")
+                existing_cols_by_table[table].add(column)
 
     async def _verify_existing_ciphertext_key(self, conn: aiosqlite.Connection) -> None:
         """Verify ``TOKEN_ENCRYPTION_KEY`` against existing ``fernet:`` samples before migrating.
@@ -527,6 +626,13 @@ class Database:
             ),
             created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
             updated_at=_parse_iso(str(row["updated_at"])) or _utc_now(),
+            last_announced_at=_parse_iso(
+                str(row["last_announced_at"]) if row["last_announced_at"] else None
+            ),
+            coach_persona=str(row["coach_persona"] or "gentle_nutritionist"),
+            coach_custom_prompt=self._decrypt_optional(row["coach_custom_prompt"]),
+            coach_history_feedback_enabled=bool(row["coach_history_feedback_enabled"]),
+            coach_life_impact_enabled=bool(row["coach_life_impact_enabled"]),
         )
 
     def _row_to_invite(self, row: aiosqlite.Row) -> InviteTokenRecord:
@@ -808,6 +914,7 @@ class Database:
                 "user_llm_config",
                 "oauth_tokens",
                 "oauth_states",
+                "pending_announcements",
             ):
                 await conn.execute(
                     f"DELETE FROM {table} WHERE telegram_user_id = ?",
@@ -826,6 +933,11 @@ class Database:
                     weekly_summary_minute = NULL,
                     last_weekly_summary_key = NULL,
                     privacy_accepted_at = NULL,
+                    last_announced_at = NULL,
+                    coach_persona = 'gentle_nutritionist',
+                    coach_custom_prompt = NULL,
+                    coach_history_feedback_enabled = 0,
+                    coach_life_impact_enabled = 0,
                     updated_at = ?
                 WHERE telegram_user_id = ?
                 """,
@@ -1179,6 +1291,11 @@ class Database:
                     u.privacy_accepted_at AS u_privacy_accepted_at,
                     u.created_at AS u_created_at,
                     u.updated_at AS u_updated_at,
+                    u.last_announced_at AS u_last_announced_at,
+                    u.coach_persona AS u_coach_persona,
+                    u.coach_custom_prompt AS u_coach_custom_prompt,
+                    u.coach_history_feedback_enabled AS u_coach_history_feedback_enabled,
+                    u.coach_life_impact_enabled AS u_coach_life_impact_enabled,
                     t.telegram_user_id,
                     t.access_token,
                     t.refresh_token,
@@ -1228,6 +1345,13 @@ class Database:
                     ),
                     created_at=_parse_iso(str(row["u_created_at"])) or _utc_now(),
                     updated_at=_parse_iso(str(row["u_updated_at"])) or _utc_now(),
+                    last_announced_at=_parse_iso(
+                        str(row["u_last_announced_at"]) if row["u_last_announced_at"] else None
+                    ),
+                    coach_persona=str(row["u_coach_persona"] or "gentle_nutritionist"),
+                    coach_custom_prompt=self._decrypt_optional(row["u_coach_custom_prompt"]),
+                    coach_history_feedback_enabled=bool(row["u_coach_history_feedback_enabled"]),
+                    coach_life_impact_enabled=bool(row["u_coach_life_impact_enabled"]),
                 )
                 results.append((user, self._row_to_oauth_record(row)))
             return results
@@ -1524,6 +1648,11 @@ class Database:
                 conn,
                 now_iso=now_iso,
             )
+            stale_announce_cutoff = _iso(now_dt - timedelta(days=7))
+            await conn.execute(
+                "DELETE FROM pending_announcements WHERE created_at <= ?",
+                (stale_announce_cutoff,),
+            )
             await conn.commit()
         return CleanupStats(
             stale_media_paths=stale_paths,
@@ -1544,15 +1673,20 @@ class Database:
         data_type: str,
         resource_names: list[str],
         summary_text: str,
+        coach_tip: str = "",
+        meal_type: str = "",
     ) -> LoggedEntryRecord:
         now = _utc_now()
+        clean_tip = coach_tip.strip()
+        clean_meal_type = meal_type.strip()
         async with self._connect() as conn:
             cur = await conn.execute(
                 """
                 INSERT INTO logged_entries (
                     draft_id, telegram_user_id, data_type,
-                    resource_names_json, summary_text, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    resource_names_json, summary_text, created_at,
+                    coach_tip, meal_type
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     draft_id,
@@ -1561,6 +1695,8 @@ class Database:
                     self._encrypt(json.dumps(resource_names)),
                     self._encrypt(summary_text),
                     _iso(now),
+                    self._encrypt(clean_tip),
+                    clean_meal_type,
                 ),
             )
             entry_id = int(cur.lastrowid)
@@ -1583,7 +1719,61 @@ class Database:
                 resource_names=self._decrypt_json_list(row["resource_names_json"]),
                 summary_text=self._decrypt(str(row["summary_text"])),
                 created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
+                coach_tip=self._decrypt(str(row["coach_tip"] or "")),
+                meal_type=str(row["meal_type"] or ""),
             )
+
+    async def get_recent_coach_tips(
+        self,
+        telegram_user_id: int,
+        *,
+        limit: int = 5,
+        within_days: int = 7,
+    ) -> list[RecentCoachTip]:
+        """Return recent non-empty meal coach tips for short-term accountability memory.
+
+        Intent:
+            Provide the last 3-5 saved meal tips within the retention window so
+            meal analysis and Coach chat can follow up on prior advice.
+
+        Constraints:
+            - Scoped strictly to ``telegram_user_id`` and ``data_type = 'nutrition-log'``.
+            - Returns entries ordered newest-first, capped at ``max(limit, 1)``.
+        """
+        cutoff = _iso(_utc_now() - timedelta(days=max(within_days, 1)))
+        max_rows = max(limit, 1)
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                """
+                SELECT created_at, summary_text, meal_type, coach_tip
+                FROM logged_entries
+                WHERE telegram_user_id = ?
+                  AND data_type = 'nutrition-log'
+                  AND created_at >= ?
+                  AND coach_tip != ''
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (telegram_user_id, cutoff, max_rows * 2),
+            )
+            rows = await cur.fetchall()
+
+        tips: list[RecentCoachTip] = []
+        for row in rows:
+            tip_text = self._decrypt(str(row["coach_tip"] or "")).strip()
+            if not tip_text:
+                continue
+            tips.append(
+                RecentCoachTip(
+                    created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
+                    summary_text=self._decrypt(str(row["summary_text"] or "")),
+                    meal_type=str(row["meal_type"] or ""),
+                    coach_tip=tip_text,
+                )
+            )
+            if len(tips) >= max_rows:
+                break
+        return tips
 
     async def delete_logged_entry(self, entry_id: int) -> bool:
         """Delete a logged_entries row immediately after successful Undo."""
@@ -1611,6 +1801,8 @@ class Database:
                 restrictions=self._decrypt(str(row["restrictions"])),
                 notes=self._decrypt(str(row["notes"])),
                 updated_at=_parse_iso(str(row["updated_at"])) or _utc_now(),
+                routine_and_training=self._decrypt(str(row["routine_and_training"] or "")),
+                active_plan=self._decrypt(str(row["active_plan"] or "")),
             )
 
     async def upsert_user_profile(
@@ -1621,6 +1813,8 @@ class Database:
         dietary_preferences: str | None = None,
         restrictions: str | None = None,
         notes: str | None = None,
+        routine_and_training: str | None = None,
+        active_plan: str | None = None,
     ) -> UserProfileRecord:
         existing = await self.get_user_profile(telegram_user_id)
         now = _iso(_utc_now())
@@ -1636,18 +1830,29 @@ class Database:
             else (existing.restrictions if existing else "")
         )
         new_notes = notes if notes is not None else (existing.notes if existing else "")
+        new_routine = (
+            routine_and_training
+            if routine_and_training is not None
+            else (existing.routine_and_training if existing else "")
+        )
+        new_plan = (
+            active_plan if active_plan is not None else (existing.active_plan if existing else "")
+        )
 
         async with self._connect() as conn:
             await conn.execute(
                 """
                 INSERT INTO user_profile (
-                    telegram_user_id, goal, dietary_preferences, restrictions, notes, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    telegram_user_id, goal, dietary_preferences, restrictions, notes,
+                    routine_and_training, active_plan, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(telegram_user_id) DO UPDATE SET
                     goal = excluded.goal,
                     dietary_preferences = excluded.dietary_preferences,
                     restrictions = excluded.restrictions,
                     notes = excluded.notes,
+                    routine_and_training = excluded.routine_and_training,
+                    active_plan = excluded.active_plan,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -1656,6 +1861,8 @@ class Database:
                     self._encrypt(new_prefs),
                     self._encrypt(new_restr),
                     self._encrypt(new_notes),
+                    self._encrypt(new_routine),
+                    self._encrypt(new_plan),
                     now,
                 ),
             )
@@ -1663,6 +1870,242 @@ class Database:
         profile = await self.get_user_profile(telegram_user_id)
         assert profile is not None
         return profile
+
+    async def mark_user_announced(
+        self,
+        telegram_user_id: int,
+        *,
+        announced_at: datetime | None = None,
+    ) -> None:
+        """Record the timestamp when a user was last sent an admin /announce broadcast.
+
+        Intent:
+            Enforce a persistent 24-hour anti-spam cooldown per recipient across
+            immediate and queued deliveries.
+        """
+        ts = _iso(announced_at or _utc_now())
+        async with self._connect() as conn:
+            await conn.execute(
+                """
+                UPDATE users
+                SET last_announced_at = ?,
+                    updated_at = ?
+                WHERE telegram_user_id = ?
+                """,
+                (ts, ts, telegram_user_id),
+            )
+            await conn.commit()
+
+    async def enqueue_pending_announcement(
+        self,
+        *,
+        telegram_user_id: int,
+        message_text: str,
+        deliver_after: datetime,
+    ) -> PendingAnnouncementRecord:
+        """Encrypt and queue an off-hours /announce message for local business-hours delivery.
+
+        Intent:
+            Avoid disturbing users outside ``09:00–18:00`` local time while
+            persisting queued messages securely at rest with Fernet.
+
+        Constraints:
+            - Encrypts ``message_text`` via Fernet before persisting.
+        """
+        now = _utc_now()
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO pending_announcements (
+                    telegram_user_id, message_text, deliver_after, created_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (
+                    telegram_user_id,
+                    self._encrypt(message_text),
+                    _iso(deliver_after),
+                    _iso(now),
+                ),
+            )
+            ann_id = int(cur.lastrowid)
+            await conn.commit()
+        return PendingAnnouncementRecord(
+            id=ann_id,
+            telegram_user_id=telegram_user_id,
+            message_text=message_text,
+            deliver_after=deliver_after.astimezone(UTC),
+            created_at=now,
+        )
+
+    async def list_due_pending_announcements(
+        self,
+        *,
+        now_utc: datetime | None = None,
+    ) -> list[tuple[PendingAnnouncementRecord, UserRecord]]:
+        """Return queued announcements whose ``deliver_after`` timestamp is due.
+
+        Intent:
+            Allow the periodic dispatcher to process due off-hours messages
+            alongside each recipient's current timezone and profile.
+        """
+        now_iso = _iso(now_utc or _utc_now())
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                """
+                SELECT
+                    p.id AS p_id,
+                    p.telegram_user_id AS p_telegram_user_id,
+                    p.message_text AS p_message_text,
+                    p.deliver_after AS p_deliver_after,
+                    p.created_at AS p_created_at,
+                    u.*
+                FROM pending_announcements p
+                INNER JOIN users u ON u.telegram_user_id = p.telegram_user_id
+                WHERE p.deliver_after <= ?
+                ORDER BY p.deliver_after ASC
+                """,
+                (now_iso,),
+            )
+            rows = await cur.fetchall()
+
+        results: list[tuple[PendingAnnouncementRecord, UserRecord]] = []
+        for row in rows:
+            rec = PendingAnnouncementRecord(
+                id=int(row["p_id"]),
+                telegram_user_id=int(row["p_telegram_user_id"]),
+                message_text=self._decrypt(str(row["p_message_text"])),
+                deliver_after=_parse_iso(str(row["p_deliver_after"])) or _utc_now(),
+                created_at=_parse_iso(str(row["p_created_at"])) or _utc_now(),
+            )
+            results.append((rec, self._row_to_user(row)))
+        return results
+
+    async def list_pending_announcement_user_ids(self) -> set[int]:
+        """Return the set of user IDs that currently have a queued /announce message."""
+        async with self._connect() as conn:
+            cur = await conn.execute("SELECT DISTINCT telegram_user_id FROM pending_announcements")
+            rows = await cur.fetchall()
+            return {int(row["telegram_user_id"]) for row in rows}
+
+    async def count_pending_announcements(self) -> int:
+        """Return the total number of queued /announce messages."""
+        async with self._connect() as conn:
+            cur = await conn.execute("SELECT COUNT(*) AS cnt FROM pending_announcements")
+            row = await cur.fetchone()
+            return int(row["cnt"]) if row else 0
+
+    async def delete_pending_announcement(self, announcement_id: int) -> bool:
+        """Delete a queued /announce row after delivery or permanent failure."""
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "DELETE FROM pending_announcements WHERE id = ?",
+                (announcement_id,),
+            )
+            await conn.commit()
+            return cur.rowcount > 0
+
+    async def list_onboarded_users(
+        self,
+        *,
+        exclude_user_id: int | None = None,
+    ) -> list[UserRecord]:
+        """Return all users who completed language and timezone onboarding.
+
+        Intent:
+            Provide the recipient list for admin ``/announce`` broadcasts,
+            optionally excluding the sending admin account.
+        """
+        async with self._connect() as conn:
+            if exclude_user_id is not None:
+                cur = await conn.execute(
+                    """
+                    SELECT * FROM users
+                    WHERE language_code IS NOT NULL
+                      AND iana_timezone IS NOT NULL
+                      AND telegram_user_id != ?
+                    ORDER BY created_at ASC
+                    """,
+                    (exclude_user_id,),
+                )
+            else:
+                cur = await conn.execute(
+                    """
+                    SELECT * FROM users
+                    WHERE language_code IS NOT NULL
+                      AND iana_timezone IS NOT NULL
+                    ORDER BY created_at ASC
+                    """
+                )
+            rows = await cur.fetchall()
+            return [self._row_to_user(row) for row in rows]
+
+    async def update_user_coach_settings(
+        self,
+        telegram_user_id: int,
+        *,
+        persona: str | None = None,
+        custom_prompt: Any = _UNSET,
+        history_feedback_enabled: bool | None = None,
+        life_impact_enabled: bool | None = None,
+    ) -> UserRecord:
+        """Update per-user Coach Style persona and independent opt-in modifiers.
+
+        Intent:
+            Persist Coach behavior preferences on ``users`` independently from
+            personal health data in ``user_profile`` so ``/profile clear`` never
+            erases Coach Style settings.
+
+        Constraints:
+            - Validates ``custom_prompt`` length <= 300 characters when provided.
+            - Encrypts non-empty ``custom_prompt`` at rest with Fernet.
+        """
+        fields: list[str] = ["updated_at = ?"]
+        values: list[Any] = [_iso(_utc_now())]
+
+        if persona is not None:
+            fields.append("coach_persona = ?")
+            values.append(persona.strip())
+        if custom_prompt is not _UNSET:
+            if custom_prompt is None:
+                fields.append("coach_custom_prompt = ?")
+                values.append(None)
+            else:
+                cleaned = str(custom_prompt).strip()
+                if len(cleaned) > 300:
+                    raise ValueError("Custom persona prompt must be 300 characters or fewer.")
+                fields.append("coach_custom_prompt = ?")
+                values.append(self._encrypt_optional(cleaned or None))
+        if history_feedback_enabled is not None:
+            fields.append("coach_history_feedback_enabled = ?")
+            values.append(1 if history_feedback_enabled else 0)
+        if life_impact_enabled is not None:
+            fields.append("coach_life_impact_enabled = ?")
+            values.append(1 if life_impact_enabled else 0)
+
+        values.append(telegram_user_id)
+        async with self._connect() as conn:
+            await conn.execute(
+                f"UPDATE users SET {', '.join(fields)} WHERE telegram_user_id = ?",
+                values,
+            )
+            await conn.commit()
+        user = await self.get_user(telegram_user_id)
+        assert user is not None
+        return user
+
+    async def clear_coach_messages(self, telegram_user_id: int) -> None:
+        """Delete persisted Coach chat history for a user so persona changes take effect immediately.
+
+        Intent:
+            Prevent previous in-context tone from bleeding into subsequent turns
+            after the user switches Coach persona.
+        """
+        async with self._connect() as conn:
+            await conn.execute(
+                "DELETE FROM coach_messages WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            await conn.commit()
 
     async def get_coach_messages_json(self, telegram_user_id: int) -> str | None:
         async with self._connect() as conn:

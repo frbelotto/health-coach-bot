@@ -10,6 +10,7 @@ from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from app.ai.models import MealAnalysisResult
+from app.ai.personas import PRESET_PERSONAS, CoachBehaviorConfig, CoachPersona
 from app.ai.providers import PROVIDER_PRESETS
 from app.config import Settings
 from app.db import Database, UserRecord
@@ -26,8 +27,15 @@ from app.google_health.models import (
 from app.google_health.queries import get_today_meal_context
 from app.i18n.service import I18nService, UserI18nView
 from app.oauth_server import build_authorization_url, revoke_google_token
-from app.telegram.admin import get_authorized_user
+from app.telegram.admin import get_authorized_user, is_admin
+from app.telegram.announcements import (
+    ADMIN_ANNOUNCE_DRAFTS_KEY,
+    ADMIN_ANNOUNCE_STATES_KEY,
+    AdminAnnouncementDraft,
+    broadcast_admin_announcement,
+)
 from app.telegram.formatters import (
+    format_coach_style_menu,
     format_meal_preview,
     format_post_save_daily_totals,
     format_profile,
@@ -46,6 +54,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 I18nLike = I18nService | UserI18nView
 WEEKLY_TIME_STATES_KEY = "weekly_time_states"
+CUSTOM_PERSONA_STATES_KEY = "custom_persona_states"
 
 
 async def answer_callback_safe(
@@ -105,6 +114,14 @@ def build_profile_keyboard(user: UserRecord, *, i18n: I18nLike) -> InlineKeyboar
     return InlineKeyboardMarkup(
         [
             [
+                InlineKeyboardButton(
+                    i18n.button("profile_coach_style"), callback_data="prof:coach"
+                ),
+                InlineKeyboardButton(
+                    i18n.button("profile_strategy"), callback_data="prof:strategy"
+                ),
+            ],
+            [
                 InlineKeyboardButton(i18n.button("profile_lang_tz"), callback_data="prof:lang_tz"),
                 InlineKeyboardButton(weekly_btn, callback_data="prof:toggle_weekly"),
             ],
@@ -116,6 +133,40 @@ def build_profile_keyboard(user: UserRecord, *, i18n: I18nLike) -> InlineKeyboar
             ],
         ]
     )
+
+
+def build_coach_style_keyboard(user: UserRecord, *, i18n: I18nLike) -> InlineKeyboardMarkup:
+    """Build the /profile -> Coach Style submenu keyboard (5 presets + Custom + 2 toggles)."""
+    cfg = CoachBehaviorConfig.from_user(user)
+
+    def _persona_btn(persona: CoachPersona, cb_data: str) -> InlineKeyboardButton:
+        base_label = i18n.button(f"persona_{persona.value}")
+        label = f"✅ {base_label}" if cfg.persona == persona else base_label
+        return InlineKeyboardButton(label, callback_data=cb_data)
+
+    history_btn = i18n.button(
+        "coach_history_on" if cfg.history_feedback_enabled else "coach_history_off"
+    )
+    heni_btn = i18n.button("coach_heni_on" if cfg.life_impact_enabled else "coach_heni_off")
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            _persona_btn(PRESET_PERSONAS[0], f"prof:persona:{PRESET_PERSONAS[0].value}"),
+            _persona_btn(PRESET_PERSONAS[1], f"prof:persona:{PRESET_PERSONAS[1].value}"),
+        ],
+        [
+            _persona_btn(PRESET_PERSONAS[2], f"prof:persona:{PRESET_PERSONAS[2].value}"),
+            _persona_btn(PRESET_PERSONAS[3], f"prof:persona:{PRESET_PERSONAS[3].value}"),
+        ],
+        [
+            _persona_btn(PRESET_PERSONAS[4], f"prof:persona:{PRESET_PERSONAS[4].value}"),
+            _persona_btn(CoachPersona.CUSTOM, "prof:persona_custom"),
+        ],
+        [InlineKeyboardButton(history_btn, callback_data="prof:toggle_history")],
+        [InlineKeyboardButton(heni_btn, callback_data="prof:toggle_heni")],
+        [InlineKeyboardButton(i18n.button("profile_back"), callback_data="prof:back")],
+    ]
+    return InlineKeyboardMarkup(rows)
 
 
 def build_weekly_days_keyboard(i18n: I18nLike) -> InlineKeyboardMarkup:
@@ -268,6 +319,8 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
             for state_key in (
                 WEEKLY_TIME_STATES_KEY,
+                CUSTOM_PERSONA_STATES_KEY,
+                ADMIN_ANNOUNCE_STATES_KEY,
                 "onboarding_states",
                 "llm_setup_states",
                 "lang_tz_states",
@@ -275,6 +328,16 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 state_map = context.bot_data.get(state_key)
                 if isinstance(state_map, dict):
                     state_map.pop(user.id, None)
+
+            drafts_map = context.bot_data.get(ADMIN_ANNOUNCE_DRAFTS_KEY)
+            if isinstance(drafts_map, dict):
+                owned_ids = [
+                    did
+                    for did, d in drafts_map.items()
+                    if getattr(d, "admin_user_id", None) == user.id
+                ]
+                for did in owned_ids:
+                    drafts_map.pop(did, None)
 
             if active_user.role == "admin":
                 media_paths = await db.reset_user_personal_data(user.id)
@@ -304,8 +367,183 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             return
         return
 
+    if action == "ann":
+        if not is_admin(active_user, settings):
+            await query.edit_message_text(text=i18n.msg("callbacks.unauthorized"))
+            return
+        sub_action, _, draft_id = target.partition(":")
+        drafts: dict[str, AdminAnnouncementDraft] = context.bot_data.setdefault(
+            ADMIN_ANNOUNCE_DRAFTS_KEY, {}
+        )
+        draft = drafts.pop(draft_id, None)
+        if sub_action == "cancel":
+            await query.edit_message_text(text="❌ Admin broadcast cancelled.", reply_markup=None)
+            return
+        if sub_action == "confirm":
+            if draft is None or draft.admin_user_id != user.id or draft.is_expired:
+                await query.edit_message_text(
+                    text="⏳ This broadcast preview has expired. Run /announce again.",
+                    reply_markup=None,
+                )
+                return
+            await query.edit_message_text(
+                text="⏳ Translating and delivering announcement...",
+                reply_markup=None,
+            )
+            stats = await broadcast_admin_announcement(
+                context.bot,
+                db,
+                admin_user_id=user.id,
+                raw_text=draft.raw_text,
+                bot_data=context.bot_data,
+            )
+            loc_info = ""
+            if stats.translated_locales:
+                loc_info += "\n🌐 <b>Translated:</b> " + ", ".join(
+                    f"<code>{html.escape(c)}</code>" for c in stats.translated_locales
+                )
+            if stats.fallback_locales:
+                loc_info += "\n📝 <b>Original text fallback:</b> " + ", ".join(
+                    f"<code>{html.escape(c)}</code>" for c in stats.fallback_locales
+                )
+            await query.edit_message_text(
+                text=(
+                    "📢 <b>Admin Broadcast Processed</b>\n\n"
+                    f"• <b>Sent now:</b> {stats.sent}\n"
+                    f"• <b>Queued for 09:00 local:</b> {stats.queued}\n"
+                    f"• <b>Skipped (24h cooldown):</b> {stats.skipped_cooldown}\n"
+                    f"• <b>Blocked/deactivated:</b> {stats.blocked}\n"
+                    f"• <b>Failed:</b> {stats.failed}"
+                    f"{loc_info}"
+                ),
+                parse_mode="HTML",
+            )
+            return
+        return
+
     if action == "prof":
         time_states: dict[int, int] = context.bot_data.setdefault(WEEKLY_TIME_STATES_KEY, {})
+        custom_states: dict[int, str] = context.bot_data.setdefault(CUSTOM_PERSONA_STATES_KEY, {})
+        if target != "persona_custom":
+            custom_states.pop(user.id, None)
+        if target == "coach":
+            time_states.pop(user.id, None)
+            await query.edit_message_text(
+                text=format_coach_style_menu(active_user, i18n=i18n),
+                parse_mode="HTML",
+                reply_markup=build_coach_style_keyboard(active_user, i18n=i18n),
+            )
+            return
+
+        if target.startswith("persona:"):
+            slug = target.split(":", 1)[1]
+            try:
+                chosen = CoachPersona(slug)
+            except ValueError:
+                return
+            if chosen == CoachPersona.CUSTOM:
+                return
+            time_states.pop(user.id, None)
+            updated_user = await db.update_user_coach_settings(user.id, persona=chosen.value)
+            await db.clear_coach_messages(user.id)
+            await query.edit_message_text(
+                text=format_coach_style_menu(updated_user, i18n=i18n, switched=True),
+                parse_mode="HTML",
+                reply_markup=build_coach_style_keyboard(updated_user, i18n=i18n),
+            )
+            return
+
+        if target == "persona_custom":
+            time_states.pop(user.id, None)
+            custom_states[user.id] = "profile"
+            await query.edit_message_text(
+                text=i18n.msg("coach_style.custom_prompt_ask"),
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                i18n.button("profile_back"), callback_data="prof:coach"
+                            )
+                        ]
+                    ]
+                ),
+            )
+            return
+
+        if target == "toggle_history":
+            updated_user = await db.update_user_coach_settings(
+                user.id,
+                history_feedback_enabled=not active_user.coach_history_feedback_enabled,
+            )
+            await query.edit_message_text(
+                text=format_coach_style_menu(updated_user, i18n=i18n),
+                parse_mode="HTML",
+                reply_markup=build_coach_style_keyboard(updated_user, i18n=i18n),
+            )
+            return
+
+        if target == "toggle_heni":
+            updated_user = await db.update_user_coach_settings(
+                user.id,
+                life_impact_enabled=not active_user.coach_life_impact_enabled,
+            )
+            await query.edit_message_text(
+                text=format_coach_style_menu(updated_user, i18n=i18n),
+                parse_mode="HTML",
+                reply_markup=build_coach_style_keyboard(updated_user, i18n=i18n),
+            )
+            return
+
+        if target == "strategy":
+            time_states.pop(user.id, None)
+            llm_config = await db.get_user_llm_config(user.id)
+            if llm_config is None:
+                if query.message:
+                    await query.message.reply_text(i18n.msg("llm.not_configured"))
+                return
+
+            from app.ai.coach import CoachDeps, run_strategy_reality_check
+            from app.telegram.handlers import (
+                _execute_ai_flow,
+                _reply_text_for_flow,
+                _scope_gh_client,
+                send_typing_safe,
+            )
+
+            if query.message and getattr(query.message, "chat", None) is not None:
+                await send_typing_safe(query.message.chat)
+            if query.message is not None:
+                await query.message.reply_text(i18n.msg("strategy.running"))
+
+            deps = CoachDeps(
+                settings=settings,
+                llm_config=llm_config,
+                db=db,
+                gh_client=_scope_gh_client(raw_gh, user.id, i18n.language_code)
+                if raw_gh is not None
+                else raw_gh,
+                telegram_user_id=user.id,
+                language=i18n.language_code,
+                tz=i18n.tz,
+                coach_config=CoachBehaviorConfig.from_user(active_user),
+            )
+
+            async def _run_strategy(is_retry: bool) -> None:
+                reply = await run_strategy_reality_check(deps)
+                await _reply_text_for_flow(update, context, reply, is_retry=is_retry)
+
+            await _execute_ai_flow(
+                update,
+                context,
+                user_i18n=i18n,
+                operation=_run_strategy,
+                task_label="strategy_plan",
+                error_msg_key="strategy.error",
+                log_msg="Error running Strategy & Reality Check",
+                dedup_key="strategy_plan",
+            )
+            return
         if target == "toggle_weekly":
             has_schedule = (
                 active_user.weekly_summary_day_of_week is not None
@@ -448,7 +686,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         new_mode = "grouped" if draft.granularity_mode == "separated" else "separated"
         await db.update_meal_draft(draft_id, granularity_mode=new_mode)
         analysis = MealAnalysisResult.model_validate_json(draft.draft_json)
-        text = format_meal_preview(analysis, granularity_mode=new_mode, tz=i18n.tz, i18n=i18n)
+        text = format_meal_preview(
+            analysis,
+            granularity_mode=new_mode,
+            tz=i18n.tz,
+            i18n=i18n,
+            show_life_impact=active_user.coach_life_impact_enabled,
+        )
         keyboard = build_draft_keyboard(draft_id, new_mode, len(analysis.items) > 1, i18n)
         await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=keyboard)
         return
@@ -559,12 +803,17 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
         entry_ids: list[int] = []
         if nutrition_names:
+            saved_tip = (
+                analysis.coach_tip.strip() if active_user.coach_history_feedback_enabled else ""
+            )
             rec = await db.create_logged_entry(
                 draft_id=draft.id,
                 telegram_user_id=user.id,
                 data_type="nutrition-log",
                 resource_names=nutrition_names,
                 summary_text=analysis.summary_title,
+                coach_tip=saved_tip,
+                meal_type=analysis.meal_type.value,
             )
             entry_ids.append(rec.id)
         if hydration_names:

@@ -606,35 +606,147 @@ async def get_daily_summary(
     return day_summary
 
 
-async def get_today_meal_context(
+def _compact_meal_bucket(meal_type: str, time_label: str) -> str:
+    """Map Google Health mealType + local HH:MM into a short readable bucket."""
+    mapping = {
+        "BREAKFAST": "Breakfast",
+        "LUNCH": "Lunch",
+        "DINNER": "Dinner",
+        "SNACK": "Snack",
+    }
+    label = mapping.get(meal_type.upper(), "")
+    if label:
+        return f"{label} ({time_label})"
+    return time_label
+
+
+def compact_7d_nutrition_history(
+    points: list[dict[str, Any]],
+    *,
+    target_date: date,
+    tz: ZoneInfo,
+    max_chars: int = 1800,
+) -> str:
+    """Compact 7 days of Google Health nutrition-log points into ~300-500 tokens.
+
+    Intent:
+        Give meal analysis visibility into weekly eating patterns (including
+        meals logged directly in Fitbit / Google Health outside the bot) while
+        staying safely within BYOK free-tier TPM limits.
+
+    Constraints:
+        - Days ``-6`` to ``-2``: 1 compact daily summary line per day.
+        - Yesterday and Today: meals grouped by date and meal bucket.
+        - Hard-capped at ``max_chars``.
+    """
+    if not points:
+        return ""
+
+    by_day: dict[date, list[MealLogSummary]] = {}
+    start_day = target_date - timedelta(days=6)
+    for point in points:
+        parsed = _parse_meal_log_point(point, tz)
+        if parsed is None:
+            continue
+        day_d, meal = parsed
+        if start_day <= day_d <= target_date:
+            by_day.setdefault(day_d, []).append(meal)
+
+    if not by_day:
+        return ""
+
+    lines: list[str] = ["7-Day Nutrition History (Google Health):"]
+    yesterday = target_date - timedelta(days=1)
+
+    for day_d in sorted(by_day):
+        meals = sorted(by_day[day_d], key=lambda m: m.time_label)
+        if day_d < yesterday:
+            kcal = sum(m.calories_kcal for m in meals)
+            prot = sum(m.protein_grams for m in meals)
+            carbs = sum(m.carbs_grams for m in meals)
+            fat = sum(m.fat_grams for m in meals)
+            foods: list[str] = []
+            for m in meals:
+                name = m.food_name.strip()
+                if name and name not in foods:
+                    foods.append(name[:35])
+                if len(foods) >= 6:
+                    break
+            foods_str = ", ".join(foods)
+            lines.append(
+                f"- {day_d.isoformat()}: {kcal:.0f} kcal | P:{prot:.0f}g C:{carbs:.0f}g F:{fat:.0f}g"
+                + (f" ({foods_str})" if foods_str else "")
+            )
+        else:
+            day_tag = "Today" if day_d == target_date else "Yesterday"
+            lines.append(f"- {day_tag} ({day_d.isoformat()}):")
+            for m in meals:
+                bucket = _compact_meal_bucket(m.meal_type, m.time_label)
+                lines.append(
+                    f"  * {bucket}: {m.food_name[:60]} — "
+                    f"{m.calories_kcal:.0f} kcal (P:{m.protein_grams:.0f}g C:{m.carbs_grams:.0f}g F:{m.fat_grams:.0f}g)"
+                )
+
+    result = "\n".join(lines)
+    if len(result) > max_chars:
+        result = result[: max(max_chars - 3, 0)].rstrip() + "..."
+    return result
+
+
+async def get_meal_context_bundle(
     client: GoogleHealthClientLike,
     *,
     target_date: date,
     tz: ZoneInfo,
-) -> DailyHealthSummary | None:
-    """Lightweight 4-call context fetch (nutrition, hydration, total calories, workouts) that never fails."""
+    include_7d_history: bool = False,
+) -> tuple[DailyHealthSummary | None, str | None]:
+    """Fetch today's lightweight meal context and optional compacted 7-day nutrition history.
+
+    Intent:
+        Extend meal coaching with 7-day Google Health nutrition patterns using a
+        single parallel ``reconcile`` call inside the existing ``asyncio.gather``.
+
+    Constraints:
+        - Never raises on Google Health auth or API errors; degrades gracefully
+          to ``(None, None)``.
+    """
     start_local = datetime.combine(target_date, time.min, tzinfo=tz)
     end_excl = target_date + timedelta(days=1)
     end_local = datetime.combine(end_excl, time.min, tzinfo=tz)
     start_str, end_str = target_date.isoformat(), end_excl.isoformat()
 
-    try:
-        nutrition_pts, hydration_pts, total_cal_pts, exercise_pts = await asyncio.gather(
-            _safe_daily_rollup(client, "nutrition-log", start_local, end_local),
-            _safe_daily_rollup(client, "hydration-log", start_local, end_local),
-            _safe_daily_rollup(client, "total-calories", start_local, end_local),
+    coros: list[Awaitable[list[dict[str, Any]]]] = [
+        _safe_daily_rollup(client, "nutrition-log", start_local, end_local),
+        _safe_daily_rollup(client, "hydration-log", start_local, end_local),
+        _safe_daily_rollup(client, "total-calories", start_local, end_local),
+        _safe_reconcile(
+            client,
+            "exercise",
+            _range_filter("exercise.interval.civil_start_time", start_str, end_str),
+        ),
+    ]
+    if include_7d_history:
+        start_7d_str = (target_date - timedelta(days=6)).isoformat()
+        coros.append(
             _safe_reconcile(
                 client,
-                "exercise",
-                _range_filter("exercise.interval.civil_start_time", start_str, end_str),
-            ),
+                "nutrition-log",
+                _range_filter("nutrition_log.interval.civil_start_time", start_7d_str, end_str),
+                page_size=1000,
+            )
         )
+
+    try:
+        results = await asyncio.gather(*coros)
     except (GoogleHealthAuthError, GoogleHealthAPIError) as exc:
         logger.info("Skipping Google Health meal context fetch: %s", exc)
-        return None
+        return None, None
     except Exception as exc:
         logger.warning("Unexpected error fetching Google Health meal context: %s", exc)
-        return None
+        return None, None
+
+    nutrition_pts, hydration_pts, total_cal_pts, exercise_pts = results[:4]
+    history_pts = results[4] if include_7d_history else []
 
     summary = DailyHealthSummary(day=target_date)
     for p in nutrition_pts:
@@ -651,4 +763,25 @@ async def get_today_meal_context(
             summary.exercises.append(parsed_ex)
 
     _compute_calorie_balance(summary)
+    compact_7d = (
+        compact_7d_nutrition_history(history_pts, target_date=target_date, tz=tz) or None
+        if include_7d_history
+        else None
+    )
+    return summary, compact_7d
+
+
+async def get_today_meal_context(
+    client: GoogleHealthClientLike,
+    *,
+    target_date: date,
+    tz: ZoneInfo,
+) -> DailyHealthSummary | None:
+    """Lightweight 4-call context fetch (nutrition, hydration, total calories, workouts) that never fails."""
+    summary, _ = await get_meal_context_bundle(
+        client,
+        target_date=target_date,
+        tz=tz,
+        include_7d_history=False,
+    )
     return summary

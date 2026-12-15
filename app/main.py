@@ -21,11 +21,12 @@ from app.google_health.client import GoogleHealthClient
 from app.i18n.invite_guide import InviteGuideService
 from app.i18n.service import I18nService
 from app.oauth_server import create_oauth_app
-from app.telegram.admin import cmd_invite, cmd_revoke, cmd_users
+from app.telegram.admin import cmd_announce, cmd_invite, cmd_revoke, cmd_users
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.handlers import (
     cmd_auth,
     cmd_barcode,
+    cmd_cancel,
     cmd_delete_data,
     cmd_disconnect,
     cmd_profile,
@@ -107,10 +108,12 @@ def build_telegram_application(
     app.add_handler(CommandHandler("today", cmd_today))
     app.add_handler(CommandHandler("summary", cmd_summary))
     app.add_handler(CommandHandler("profile", cmd_profile))
+    app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("llm", cmd_llm))
     app.add_handler(CommandHandler("invite", cmd_invite))
     app.add_handler(CommandHandler("users", cmd_users))
     app.add_handler(CommandHandler("revoke", cmd_revoke))
+    app.add_handler(CommandHandler("announce", cmd_announce))
 
     app.add_handler(CallbackQueryHandler(handle_callback_query))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))

@@ -1,0 +1,439 @@
+"""Tests for Coach personas, /profile separation, i18n hash invalidation, and multi-user command sync."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import aiosqlite
+import pytest
+
+from app.ai.personas import MAX_CUSTOM_PERSONA_CHARS, CoachBehaviorConfig, CoachPersona
+from app.ai.prompts import build_analyzer_system_prompt, build_coach_system_prompt
+from app.config import Settings
+from app.db import Database
+from app.i18n.service import I18nService
+from app.telegram.admin import cmd_revoke
+from app.telegram.callbacks import CUSTOM_PERSONA_STATES_KEY, handle_callback_query
+from app.telegram.handlers import cmd_cancel, cmd_profile, handle_text
+from app.telegram.onboarding import resolve_user_i18n
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
+
+
+def _make_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        _env_file=None,
+        telegram_bot_token="123456:fake-token",
+        admin_telegram_user_id=100,
+        token_encryption_key=TEST_FERNET_KEY,
+        database_path=tmp_path / "health_coach.db",
+        media_cache_dir=tmp_path / "media_cache",
+        i18n_locales_dir=tmp_path / "locales",
+    )
+
+
+@pytest.mark.asyncio
+async def test_idempotent_migration_on_preexisting_encrypted_database(tmp_path: Path) -> None:
+    """Existing v0.2.0 encrypted SQLite DB upgrades cleanly with conservative OFF defaults."""
+    settings = _make_settings(tmp_path)
+    db_path = settings.database_path
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Create a minimal v0.2.0 schema without new columns
+    async with aiosqlite.connect(db_path) as conn:
+        await conn.executescript(
+            """
+            CREATE TABLE users (
+                telegram_user_id INTEGER PRIMARY KEY,
+                role TEXT NOT NULL,
+                username TEXT,
+                display_name TEXT,
+                language_code TEXT,
+                language_name TEXT,
+                iana_timezone TEXT,
+                weekly_summary_enabled INTEGER NOT NULL DEFAULT 0,
+                weekly_summary_day_of_week INTEGER,
+                weekly_summary_hour INTEGER,
+                weekly_summary_minute INTEGER,
+                last_weekly_summary_key TEXT,
+                privacy_accepted_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE invite_tokens (
+                token_hash TEXT PRIMARY KEY,
+                created_by INTEGER NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                expires_at TEXT NOT NULL,
+                used_by INTEGER,
+                used_at TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE user_llm_config (
+                telegram_user_id INTEGER PRIMARY KEY,
+                provider TEXT NOT NULL,
+                api_key_encrypted TEXT NOT NULL,
+                default_model TEXT NOT NULL,
+                fast_model TEXT NOT NULL,
+                coach_model TEXT NOT NULL,
+                fallback_models_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE oauth_tokens (
+                telegram_user_id INTEGER PRIMARY KEY,
+                access_token TEXT NOT NULL,
+                refresh_token TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                refresh_issued_at TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                expiry_alert_sent INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE oauth_states (
+                state TEXT PRIMARY KEY,
+                telegram_user_id INTEGER NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+            CREATE TABLE meal_drafts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_user_id INTEGER NOT NULL,
+                chat_id INTEGER NOT NULL,
+                preview_message_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'active',
+                granularity_mode TEXT NOT NULL DEFAULT 'separated',
+                draft_json TEXT NOT NULL,
+                message_history_json TEXT,
+                media_paths_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+            CREATE TABLE logged_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                draft_id INTEGER,
+                telegram_user_id INTEGER NOT NULL,
+                data_type TEXT NOT NULL,
+                resource_names_json TEXT NOT NULL,
+                summary_text TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE user_profile (
+                telegram_user_id INTEGER PRIMARY KEY,
+                goal TEXT NOT NULL DEFAULT '',
+                dietary_preferences TEXT NOT NULL DEFAULT '',
+                restrictions TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE coach_messages (
+                telegram_user_id INTEGER PRIMARY KEY,
+                messages_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO users (telegram_user_id, role, language_code, iana_timezone, created_at, updated_at)
+            VALUES (100, 'admin', 'en-US', 'UTC', '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00');
+            """
+        )
+        await conn.commit()
+
+    db = Database(db_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.init()  # Second init must remain idempotent
+
+    user = await db.get_user(100)
+    assert user is not None
+    assert user.last_announced_at is None
+    assert user.coach_persona == "gentle_nutritionist"
+    assert user.coach_custom_prompt is None
+    assert user.coach_history_feedback_enabled is False
+    assert user.coach_life_impact_enabled is False
+
+
+def test_persona_prompt_modulation_and_immutable_guardrails() -> None:
+    """Verify prompt modulation across all personas and untrusted delimiter wrapping for custom."""
+    toxic_cfg = CoachBehaviorConfig(
+        persona=CoachPersona.TOXIC_FRIEND,
+        history_feedback_enabled=True,
+        life_impact_enabled=True,
+    )
+    analyzer_prompt = build_analyzer_system_prompt("pt-BR", coach_config=toxic_cfg)
+    assert "Toxic Friend" in analyzer_prompt
+    assert "Immutable Guardrails" in analyzer_prompt
+    assert "7-Day Meal & Tip Memory (ENABLED)" in analyzer_prompt
+    assert "HENI Life Impact (ENABLED)" in analyzer_prompt
+
+    custom_cfg = CoachBehaviorConfig(
+        persona=CoachPersona.CUSTOM,
+        custom_prompt="Speak like a disciplined track coach.",
+        life_impact_enabled=False,
+    )
+    coach_prompt = build_coach_system_prompt("en-US", coach_config=custom_cfg, touchpoint="coach")
+    assert "<custom_style_preference>" in coach_prompt
+    assert "Speak like a disciplined track coach." in coach_prompt
+    assert "Your Profile" in coach_prompt or "personal profile" in coach_prompt
+
+
+@pytest.mark.asyncio
+async def test_profile_coach_style_switching_custom_limit_cancel_and_lifecycle(
+    tmp_path: Path,
+) -> None:
+    """Verify /profile Your Profile heading, persona switch resets chat, toggles preserve chat, and /profile clear preserves Coach Style."""
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    await db.update_user_locale(
+        100, language_code="en-US", language_name="English", iana_timezone="UTC"
+    )
+    await db.upsert_user_profile(100, goal="Reach 18% body fat")
+    await db.save_coach_messages_json(100, json.dumps([{"kind": "request", "parts": []}]))
+
+    i18n = I18nService(settings.i18n_locales_dir)
+    ctx = SimpleNamespace(
+        bot=SimpleNamespace(), bot_data={"settings": settings, "db": db, "i18n": i18n}
+    )
+
+    # 1. /profile shows "Your Profile" (not "Coach Profile") and Coach Style
+    prof_reply = AsyncMock()
+    await cmd_profile(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            message=SimpleNamespace(reply_html=prof_reply, reply_text=AsyncMock()),
+        ),
+        SimpleNamespace(bot_data=ctx.bot_data, args=[]),
+    )
+    prof_html = prof_reply.await_args.args[0]
+    assert "Your Profile" in prof_html
+    assert "Coach Profile" not in prof_html
+    assert "Gentle Nutritionist" in prof_html
+
+    # 2. Toggling 7d memory or HENI does NOT clear coach_messages
+    await handle_callback_query(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            callback_query=SimpleNamespace(
+                data="prof:toggle_history",
+                answer=AsyncMock(),
+                edit_message_text=AsyncMock(),
+            ),
+        ),
+        ctx,
+    )
+    assert (await db.get_user(100)).coach_history_feedback_enabled is True  # type: ignore[union-attr]
+    assert await db.get_coach_messages_json(100) is not None
+
+    # 3. Switching persona DOES clear coach_messages
+    switch_edit = AsyncMock()
+    await handle_callback_query(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            callback_query=SimpleNamespace(
+                data="prof:persona:strategist_80_20",
+                answer=AsyncMock(),
+                edit_message_text=switch_edit,
+            ),
+        ),
+        ctx,
+    )
+    assert (await db.get_user(100)).coach_persona == "strategist_80_20"  # type: ignore[union-attr]
+    assert await db.get_coach_messages_json(100) is None
+    assert "cleared" in switch_edit.await_args.kwargs["text"].lower()
+
+    # 4. Custom persona enforces 300-char limit and supports /cancel
+    await handle_callback_query(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            callback_query=SimpleNamespace(
+                data="prof:persona_custom",
+                answer=AsyncMock(),
+                edit_message_text=AsyncMock(),
+            ),
+        ),
+        ctx,
+    )
+    assert 100 in ctx.bot_data[CUSTOM_PERSONA_STATES_KEY]
+
+    too_long_reply = AsyncMock()
+    await handle_text(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            message=SimpleNamespace(
+                text="x" * (MAX_CUSTOM_PERSONA_CHARS + 1),
+                reply_html=too_long_reply,
+                reply_text=AsyncMock(),
+                chat=SimpleNamespace(send_action=AsyncMock()),
+            ),
+        ),
+        ctx,
+    )
+    assert "301" in too_long_reply.await_args.args[0]
+    assert 100 in ctx.bot_data[CUSTOM_PERSONA_STATES_KEY]
+
+    cancel_reply = AsyncMock()
+    await cmd_cancel(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            message=SimpleNamespace(reply_text=cancel_reply),
+        ),
+        ctx,
+    )
+    assert 100 not in ctx.bot_data[CUSTOM_PERSONA_STATES_KEY]
+
+    # 5. /profile clear clears user_profile ONLY, preserving Coach Style
+    await cmd_profile(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            message=SimpleNamespace(reply_html=AsyncMock(), reply_text=AsyncMock()),
+        ),
+        SimpleNamespace(bot_data=ctx.bot_data, args=["clear"]),
+    )
+    cleared_prof = await db.get_user_profile(100)
+    assert cleared_prof is not None and cleared_prof.goal == ""
+    assert (await db.get_user(100)).coach_persona == "strategist_80_20"  # type: ignore[union-attr]
+
+    # 6. /revoke clears ephemeral custom_persona_states for target user
+    tok, _ = await db.create_invite_token(created_by=100, label="m2")
+    await db.redeem_invite_token(tok, telegram_user_id=200)
+    ctx.bot_data[CUSTOM_PERSONA_STATES_KEY][200] = "profile"
+    await cmd_revoke(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            message=SimpleNamespace(reply_html=AsyncMock(), reply_text=AsyncMock()),
+        ),
+        SimpleNamespace(bot=SimpleNamespace(), bot_data=ctx.bot_data, args=["200"]),
+    )
+    assert 200 not in ctx.bot_data[CUSTOM_PERSONA_STATES_KEY]
+
+
+@pytest.mark.asyncio
+async def test_i18n_template_hash_invalidation_and_multi_user_command_sync(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Template edits invalidate cached locales via manifest.json and sync commands for ALL users."""
+    locales_dir = tmp_path / "locales"
+    i18n = I18nService(locales_dir)
+
+    pt_catalogs = (
+        {k: f"[pt-BR] {v}" for k, v in i18n._base_buttons.items()},  # noqa: SLF001
+        {k: f"[pt-BR] {v}" for k, v in i18n._base_commands.items()},  # noqa: SLF001
+        {k: f"[pt-BR] {v}" for k, v in i18n._base_messages.items()},  # noqa: SLF001
+    )
+    translator = AsyncMock(return_value=pt_catalogs)
+    await i18n.ensure_locale(
+        "pt-BR",
+        language_name="Português (Brasil)",
+        iana_timezone="America/Sao_Paulo",
+        llm_config=TEST_LLM_CONFIG,
+        translator=translator,
+    )
+    assert (locales_dir / "pt-BR" / "manifest.json").is_file()
+
+    # Simulate edited commands.json value (same keys, different text) -> must invalidate cache
+    i18n_edited = I18nService(locales_dir)
+    i18n_edited._base_commands["profile"] = "Edited command text"  # noqa: SLF001
+    i18n_edited._template_hashes["commands"] = "different-hash"  # noqa: SLF001
+    assert not i18n_edited.has_cached_locale("pt-BR")
+
+    # Multi-user command sync: user 1 triggers lazy translation, user 2 hits shared cache -> BOTH sync!
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    await db.save_user_llm_config(100, TEST_LLM_CONFIG)
+    await db.update_user_locale(
+        100, language_code="pt-BR", language_name="Português (Brasil)", iana_timezone="UTC"
+    )
+    tok, _ = await db.create_invite_token(created_by=100, label="u2")
+    await db.redeem_invite_token(tok, telegram_user_id=200)
+    await db.update_user_locale(
+        200, language_code="pt-BR", language_name="Português (Brasil)", iana_timezone="UTC"
+    )
+
+    i18n_fresh = I18nService(tmp_path / "locales_sync")
+    monkeypatch.setattr(
+        "app.i18n.service.translate_all_catalogs", AsyncMock(return_value=pt_catalogs)
+    )
+    bot = SimpleNamespace(set_my_commands=AsyncMock())
+    ctx = SimpleNamespace(bot=bot, bot_data={"settings": settings, "db": db, "i18n": i18n_fresh})
+
+    u1 = await db.get_user(100)
+    u2 = await db.get_user(200)
+    assert u1 is not None and u2 is not None
+
+    await resolve_user_i18n(ctx, u1)
+    await resolve_user_i18n(ctx, u2)
+    # Both users synced once; second call for u1 skips redundant sync
+    await resolve_user_i18n(ctx, u1)
+    assert bot.set_my_commands.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_cancel_onboarding_custom_sends_welcome_and_profile_clears_dangling_states(
+    tmp_path: Path,
+) -> None:
+    """/cancel during onboarding custom style sends /start welcome; /profile and callbacks clear stale states."""
+    from app.telegram.announcements import ADMIN_ANNOUNCE_STATES_KEY
+
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    await db.update_user_locale(
+        100, language_code="en-US", language_name="English", iana_timezone="UTC"
+    )
+    i18n = I18nService(settings.i18n_locales_dir)
+    ctx = SimpleNamespace(
+        bot=SimpleNamespace(),
+        bot_data={
+            "settings": settings,
+            "db": db,
+            "i18n": i18n,
+            CUSTOM_PERSONA_STATES_KEY: {100: "onboarding"},
+            ADMIN_ANNOUNCE_STATES_KEY: {},
+        },
+    )
+
+    cancel_text = AsyncMock()
+    cancel_html = AsyncMock()
+    await cmd_cancel(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            message=SimpleNamespace(reply_text=cancel_text, reply_html=cancel_html),
+        ),
+        ctx,
+    )
+    cancel_text.assert_awaited_once_with(i18n.msg("coach_style.custom_cancelled"))
+    cancel_html.assert_awaited_once()
+    assert "Mini Health Coach is active!" in cancel_html.await_args.args[0]
+    assert 100 not in ctx.bot_data[CUSTOM_PERSONA_STATES_KEY]
+
+    # /profile clears dangling custom_persona_states and admin_announce_states
+    ctx.bot_data[CUSTOM_PERSONA_STATES_KEY][100] = "profile"
+    ctx.bot_data[ADMIN_ANNOUNCE_STATES_KEY][100] = True
+    await cmd_profile(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            message=SimpleNamespace(reply_html=AsyncMock(), reply_text=AsyncMock()),
+        ),
+        SimpleNamespace(bot_data=ctx.bot_data, args=[]),
+    )
+    assert 100 not in ctx.bot_data[CUSTOM_PERSONA_STATES_KEY]
+    assert 100 not in ctx.bot_data[ADMIN_ANNOUNCE_STATES_KEY]
+
+    # Non-custom prof:* callback (e.g. prof:schedule) clears dangling custom_persona_states
+    ctx.bot_data[CUSTOM_PERSONA_STATES_KEY][100] = "profile"
+    await handle_callback_query(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            callback_query=SimpleNamespace(
+                data="prof:schedule",
+                answer=AsyncMock(),
+                edit_message_text=AsyncMock(),
+            ),
+        ),
+        ctx,
+    )
+    assert 100 not in ctx.bot_data[CUSTOM_PERSONA_STATES_KEY]

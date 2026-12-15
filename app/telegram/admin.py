@@ -3,9 +3,10 @@ from __future__ import annotations
 import html
 import logging
 import re
+import uuid
 from typing import TYPE_CHECKING, Any
 
-from telegram import BotCommandScopeChat, Update
+from telegram import BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes
@@ -92,22 +93,32 @@ async def sync_user_commands(
     *,
     is_admin_user: bool,
     i18n: I18nService | UserI18nView,
-) -> None:
-    """Register per-user BotCommandScopeChat menu, exposing admin commands only to the admin."""
+) -> bool:
+    """Register per-user BotCommandScopeChat menu, exposing admin commands only to the admin.
+
+    Intent:
+        Keep each user's Telegram slash-command menu localized and role-scoped
+        while letting callers track whether synchronization succeeded.
+
+    Constraints:
+        - Returns ``True`` only when ``set_my_commands`` completes without error.
+    """
     if not hasattr(bot, "set_my_commands"):
-        return
+        return False
     commands = i18n.bot_commands(is_admin=is_admin_user)
     try:
         await bot.set_my_commands(
             commands,
             scope=BotCommandScopeChat(chat_id=telegram_user_id),
         )
+        return True
     except Exception as exc:
         logger.warning(
             "Could not register scoped Telegram bot commands for user %s: %s",
             telegram_user_id,
             exc,
         )
+        return False
 
 
 def _format_tg_identity(
@@ -467,6 +478,18 @@ async def cmd_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 "Failed to clear BotCommandScopeChat for revoked user %s: %s", target_id, exc
             )
 
+    for state_key in (
+        "weekly_time_states",
+        "onboarding_states",
+        "llm_setup_states",
+        "lang_tz_states",
+        "custom_persona_states",
+        "admin_announce_states",
+    ):
+        state_map = getattr(context, "bot_data", {}).get(state_key)
+        if isinstance(state_map, dict):
+            state_map.pop(target_id, None)
+
     logger.info(
         "Admin %s revoked user %s (deleted=%s, cancelled_retries=%s, removed_media=%s)",
         user.telegram_user_id if user else settings.admin_telegram_user_id,
@@ -478,3 +501,144 @@ async def cmd_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.message.reply_html(
         f"🗑️ Access revoked and all data purged for user <code>{target_id}</code>."
     )
+
+
+async def build_announce_preview_and_keyboard(
+    *,
+    context: ContextTypes.DEFAULT_TYPE,
+    db: Database,
+    admin_user_id: int,
+    raw_text: str,
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Create an ephemeral admin broadcast draft and render an instant confirmation preview.
+
+    Intent:
+        Let the admin verify exact wording, recipient count, and target locales
+        with zero LLM calls before confirming broadcast translation/delivery.
+    """
+    from app.telegram.announcements import (
+        ADMIN_ANNOUNCE_DRAFTS_KEY,
+        AdminAnnouncementDraft,
+        classify_announce_recipients,
+    )
+
+    split = await classify_announce_recipients(db, admin_user_id=admin_user_id)
+    eligible = split.send_now + split.queue_for_business_hours
+    if not eligible:
+        if split.skipped_cooldown:
+            return (
+                "⏳ <b>Anti-spam cooldown active.</b>\n"
+                f"All {len(split.skipped_cooldown)} other onboarded user(s) already received or have a queued "
+                "announcement within the last 24 hours.",
+                None,
+            )
+        return (
+            "ℹ️ <b>No eligible recipients found.</b>\n"
+            "Only onboarded members (excluding you) receive <code>/announce</code> broadcasts.",
+            None,
+        )
+
+    locale_counts: dict[str, int] = {}
+    for recipient in eligible:
+        code = recipient.language_code or "en-US"
+        locale_counts[code] = locale_counts.get(code, 0) + 1
+
+    drafts: dict[str, AdminAnnouncementDraft] = context.bot_data.setdefault(
+        ADMIN_ANNOUNCE_DRAFTS_KEY, {}
+    )
+    stale_ids = [did for did, d in drafts.items() if d.is_expired]
+    for did in stale_ids:
+        drafts.pop(did, None)
+
+    draft_id = uuid.uuid4().hex[:10]
+    drafts[draft_id] = AdminAnnouncementDraft(
+        draft_id=draft_id,
+        admin_user_id=admin_user_id,
+        raw_text=raw_text,
+    )
+
+    locale_summary = ", ".join(
+        f"<code>{html.escape(loc)}</code> ({cnt})" for loc, cnt in sorted(locale_counts.items())
+    )
+    cooldown_line = (
+        f"\n⏳ <b>Skipped (24h anti-spam cooldown):</b> {len(split.skipped_cooldown)}"
+        if split.skipped_cooldown
+        else ""
+    )
+    preview_html = (
+        "📢 <b>Admin Broadcast Preview</b>\n\n"
+        f"<blockquote>{html.escape(raw_text)}</blockquote>\n\n"
+        f"• <b>Send now (09:00–18:00 local):</b> {len(split.send_now)}\n"
+        f"• <b>Queue for 09:00 local time:</b> {len(split.queue_for_business_hours)}"
+        f"{cooldown_line}\n"
+        f"🌐 <b>Target locales (translated on send):</b> {locale_summary}"
+    )
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    f"✅ Confirm ({len(eligible)} user(s))",
+                    callback_data=f"ann:confirm:{draft_id}",
+                ),
+                InlineKeyboardButton("❌ Cancel", callback_data=f"ann:cancel:{draft_id}"),
+            ]
+        ]
+    )
+    return preview_html, keyboard
+
+
+async def cmd_announce(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin-only: preview and broadcast operational notices or inspect queue status.
+
+    Intent:
+        Provide an explicit preview-and-confirm workflow for manual admin
+        announcements with business-hours queueing and 24h anti-spam cooldown,
+        plus ``/announce status``.
+
+    Constraints:
+        - Strictly restricted to ``is_admin(user, settings)``.
+    """
+    settings: Settings = context.bot_data["settings"]
+    db: Database = context.bot_data["db"]
+    user = await get_authorized_user(update, db)
+    if not is_admin(user, settings) or not update.message:
+        return
+
+    assert user is not None
+    raw_full = (update.message.text or "").strip()
+    trailing = re.sub(r"^/announce(?:@\w+)?\s*", "", raw_full, count=1, flags=re.IGNORECASE).strip()
+
+    if trailing.lower() == "status":
+        from app.telegram.announcements import get_announce_queue_status
+
+        status = await get_announce_queue_status(db, admin_user_id=user.telegram_user_id)
+        await update.message.reply_html(
+            "📊 <b>Admin /announce Status</b>\n\n"
+            f"• <b>Other onboarded users:</b> {status.total_other_onboarded}\n"
+            f"• <b>Eligible now (09:00–18:00 local):</b> {status.in_business_hours_now}\n"
+            f"• <b>Eligible off-hours (would queue for 09:00 local):</b> {status.off_hours_eligible}\n"
+            f"• <b>Queued for 09:00 local:</b> {status.queued_pending_count}\n"
+            f"• <b>In 24h anti-spam cooldown / queued:</b> {status.in_cooldown_or_queued}"
+        )
+        return
+
+    from app.telegram.announcements import ADMIN_ANNOUNCE_STATES_KEY
+
+    announce_states: dict[int, bool] = context.bot_data.setdefault(ADMIN_ANNOUNCE_STATES_KEY, {})
+    if not trailing:
+        announce_states[user.telegram_user_id] = True
+        await update.message.reply_html(
+            "📢 <b>New Admin Announcement</b>\n\n"
+            "Send the announcement text now (it will be translated per recipient locale after you confirm), "
+            "or send <code>/cancel</code>."
+        )
+        return
+
+    announce_states.pop(user.telegram_user_id, None)
+    preview_html, keyboard = await build_announce_preview_and_keyboard(
+        context=context,
+        db=db,
+        admin_user_id=user.telegram_user_id,
+        raw_text=trailing,
+    )
+    await update.message.reply_html(preview_html, reply_markup=keyboard)

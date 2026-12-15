@@ -9,9 +9,10 @@ from pydantic_ai.messages import ModelMessagesTypeAdapter
 
 from app.ai.factory import ModelRole, build_model
 from app.ai.models import MealAnalysisResult
+from app.ai.personas import CoachBehaviorConfig
 from app.ai.prompts import build_analyzer_system_prompt
 from app.ai.providers import UserLLMConfig
-from app.db import UserProfileRecord
+from app.db import RecentCoachTip, UserProfileRecord
 from app.google_health.models import DailyHealthSummary
 
 
@@ -32,8 +33,11 @@ def optimize_image_bytes(raw_bytes: bytes, max_side: int = 1280, quality: int = 
 def format_meal_coach_context(
     profile: UserProfileRecord | None,
     today_summary: DailyHealthSummary | None,
+    *,
+    recent_7d_nutrition: str | None = None,
+    recent_tips: list[RecentCoachTip] | None = None,
 ) -> str:
-    """Build a compact context block with user profile and today's totals for zero-extra-call tips."""
+    """Build a compact context block with profile, today's totals, and optional 7-day memory."""
     lines: list[str] = []
 
     if profile and any(
@@ -41,6 +45,8 @@ def format_meal_coach_context(
             profile.goal.strip(),
             profile.dietary_preferences.strip(),
             profile.restrictions.strip(),
+            profile.routine_and_training.strip(),
+            profile.active_plan.strip(),
             profile.notes.strip(),
         ]
     ):
@@ -51,6 +57,10 @@ def format_meal_coach_context(
             lines.append(f"- Dietary preferences: {profile.dietary_preferences.strip()}")
         if profile.restrictions.strip():
             lines.append(f"- Restrictions: {profile.restrictions.strip()}")
+        if profile.routine_and_training.strip():
+            lines.append(f"- Routine & training: {profile.routine_and_training.strip()}")
+        if profile.active_plan.strip():
+            lines.append(f"- Active plan & daily targets: {profile.active_plan.strip()}")
         if profile.notes.strip():
             lines.append(f"- Coach notes: {profile.notes.strip()}")
 
@@ -73,6 +83,18 @@ def format_meal_coach_context(
             ]
             lines.append(f"- Workouts today: {', '.join(workout_labels)}")
 
+    if recent_7d_nutrition and recent_7d_nutrition.strip():
+        lines.append(recent_7d_nutrition.strip())
+
+    if recent_tips:
+        lines.append("Recent saved meal coach tips (newest first):")
+        for tip in recent_tips[:5]:
+            meal_label = f" [{tip.meal_type}]" if tip.meal_type else ""
+            lines.append(
+                f"- {tip.created_at.date().isoformat()}{meal_label} {tip.summary_text[:50]}: "
+                f"{tip.coach_tip}"
+            )
+
     return "\n".join(lines)
 
 
@@ -80,13 +102,14 @@ def create_analyzer_agent(
     llm_config: UserLLMConfig,
     *,
     language: str = "en-US",
+    coach_config: CoachBehaviorConfig | None = None,
 ) -> Agent[None, MealAnalysisResult]:
     """Create the Pydantic AI agent responsible for meal and hydration analysis."""
     active_language = language.strip() or "en-US"
     return Agent(
         model=build_model(llm_config, role=ModelRole.DEFAULT),
         output_type=MealAnalysisResult,
-        system_prompt=build_analyzer_system_prompt(active_language),
+        system_prompt=build_analyzer_system_prompt(active_language, coach_config=coach_config),
         retries=2,
     )
 
@@ -102,10 +125,13 @@ async def analyze_new_meal(
     language: str = "en-US",
     iana_timezone: str = "UTC",
     user_profile_context: str | None = None,
+    coach_config: CoachBehaviorConfig | None = None,
     agent: Agent[None, MealAnalysisResult] | None = None,
 ) -> tuple[MealAnalysisResult, str]:
     """Analyze a new meal (photo/audio/text) and return (result, message_history_json)."""
-    analyzer = agent or create_analyzer_agent(llm_config, language=language)
+    analyzer = agent or create_analyzer_agent(
+        llm_config, language=language, coach_config=coach_config
+    )
     context_header = (
         f"User current local time: {now_local.isoformat()} (timezone: {iana_timezone})."
     )
@@ -136,10 +162,13 @@ async def refine_meal(
     language: str = "en-US",
     iana_timezone: str = "UTC",
     user_profile_context: str | None = None,
+    coach_config: CoachBehaviorConfig | None = None,
     agent: Agent[None, MealAnalysisResult] | None = None,
 ) -> tuple[MealAnalysisResult, str]:
     """Refine an existing meal draft while preserving conversation history and active media."""
-    analyzer = agent or create_analyzer_agent(llm_config, language=language)
+    analyzer = agent or create_analyzer_agent(
+        llm_config, language=language, coach_config=coach_config
+    )
     history = (
         ModelMessagesTypeAdapter.validate_json(previous_history_json.encode("utf-8"))
         if previous_history_json

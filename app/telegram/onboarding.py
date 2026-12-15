@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ApplicationHandlerStop, ContextTypes
 
+from app.ai.personas import PRESET_PERSONAS, CoachPersona
 from app.config import Settings
 from app.db import Database, UserRecord
 from app.i18n.service import I18nService, UserI18nView, normalize_language_code
@@ -22,7 +23,7 @@ from app.telegram.admin import (
     is_admin,
     sync_user_commands,
 )
-from app.telegram.callbacks import answer_callback_safe
+from app.telegram.callbacks import CUSTOM_PERSONA_STATES_KEY, answer_callback_safe
 from app.telegram.handlers import build_start_welcome_html, send_typing_safe
 from app.telegram.llm_setup import (
     build_provider_selection_keyboard,
@@ -77,6 +78,52 @@ def start_locale_reconfiguration(
     return state
 
 
+def build_onboarding_coach_style_keyboard(
+    i18n: I18nService | UserI18nView,
+) -> InlineKeyboardMarkup:
+    """Build the non-blocking Step 3 Coach Style selection keyboard for new users."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    i18n.button(f"persona_{PRESET_PERSONAS[0].value}"),
+                    callback_data=f"onb:persona:{PRESET_PERSONAS[0].value}",
+                ),
+                InlineKeyboardButton(
+                    i18n.button(f"persona_{PRESET_PERSONAS[1].value}"),
+                    callback_data=f"onb:persona:{PRESET_PERSONAS[1].value}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    i18n.button(f"persona_{PRESET_PERSONAS[2].value}"),
+                    callback_data=f"onb:persona:{PRESET_PERSONAS[2].value}",
+                ),
+                InlineKeyboardButton(
+                    i18n.button(f"persona_{PRESET_PERSONAS[3].value}"),
+                    callback_data=f"onb:persona:{PRESET_PERSONAS[3].value}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    i18n.button(f"persona_{PRESET_PERSONAS[4].value}"),
+                    callback_data=f"onb:persona:{PRESET_PERSONAS[4].value}",
+                ),
+                InlineKeyboardButton(
+                    i18n.button("persona_custom"),
+                    callback_data="onb:persona_custom",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    i18n.button("onb_keep_default"),
+                    callback_data="onb:keep_default",
+                )
+            ],
+        ]
+    )
+
+
 def build_onboarding_confirm_keyboard(
     i18n: I18nService | UserI18nView,
     *,
@@ -107,6 +154,42 @@ async def prompt_step2_language_timezone(
         await update.message.reply_html(i18n.onboarding("step2_intro"))
 
 
+async def _sync_user_commands_if_stale(
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    user: UserRecord,
+    view: UserI18nView,
+    i18n: I18nService,
+) -> None:
+    """Re-sync a user's Telegram slash menu once per updated commands template hash.
+
+    Intent:
+        Ensure every active user sharing a cached locale refreshes their
+        ``BotCommandScopeChat`` menu after template edits—not only the first user
+        who triggered locale regeneration.
+    """
+    bot = getattr(context, "bot", None)
+    if bot is None:
+        return
+    bot_data = getattr(context, "bot_data", None)
+    synced_hashes: dict[int, str] | None = (
+        bot_data.setdefault("synced_command_hashes", {}) if isinstance(bot_data, dict) else None
+    )
+    target_hash = i18n.commands_template_hash
+    if synced_hashes is not None and synced_hashes.get(user.telegram_user_id) == target_hash:
+        return
+
+    settings: Settings = context.bot_data["settings"]
+    ok = await sync_user_commands(
+        bot,
+        user.telegram_user_id,
+        is_admin_user=is_admin(user, settings),
+        i18n=view,
+    )
+    if ok and synced_hashes is not None:
+        synced_hashes[user.telegram_user_id] = target_hash
+
+
 async def resolve_user_i18n(
     context: ContextTypes.DEFAULT_TYPE,
     user: UserRecord,
@@ -117,14 +200,15 @@ async def resolve_user_i18n(
         return i18n.for_user("en-US", iana_timezone=user.iana_timezone)
 
     if i18n.has_cached_locale(user.language_code):
-        return i18n.for_user(
+        view = i18n.for_user(
             user.language_code,
             language_name=user.language_name,
             iana_timezone=user.iana_timezone,
         )
+        await _sync_user_commands_if_stale(context, user=user, view=view, i18n=i18n)
+        return view
 
     db: Database = context.bot_data["db"]
-    settings: Settings = context.bot_data["settings"]
     llm_config = await db.get_user_llm_config(user.telegram_user_id)
     view = await i18n.ensure_locale(
         user.language_code,
@@ -133,14 +217,8 @@ async def resolve_user_i18n(
         llm_config=llm_config,
         raise_on_error=False,
     )
-    bot = getattr(context, "bot", None)
-    if bot is not None and i18n.has_cached_locale(user.language_code):
-        await sync_user_commands(
-            bot,
-            user.telegram_user_id,
-            is_admin_user=is_admin(user, settings),
-            i18n=view,
-        )
+    if i18n.has_cached_locale(user.language_code):
+        await _sync_user_commands_if_stale(context, user=user, view=view, i18n=i18n)
     return view
 
 
@@ -328,6 +406,38 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
             await query.edit_message_text(msg, reply_markup=None)
             raise ApplicationHandlerStop
 
+        if query.data == "onb:keep_default":
+            user_view = await resolve_user_i18n(context, user)
+            welcome_html = await build_start_welcome_html(db, user_view, uid)
+            await query.edit_message_text(welcome_html, parse_mode="HTML", reply_markup=None)
+            raise ApplicationHandlerStop
+
+        if query.data.startswith("onb:persona:"):
+            slug = query.data.split(":", 2)[2]
+            try:
+                chosen = CoachPersona(slug)
+            except ValueError:
+                raise ApplicationHandlerStop from None
+            if chosen != CoachPersona.CUSTOM:
+                await db.update_user_coach_settings(uid, persona=chosen.value)
+            user_view = await resolve_user_i18n(context, user)
+            welcome_html = await build_start_welcome_html(db, user_view, uid)
+            await query.edit_message_text(welcome_html, parse_mode="HTML", reply_markup=None)
+            raise ApplicationHandlerStop
+
+        if query.data == "onb:persona_custom":
+            user_view = await resolve_user_i18n(context, user)
+            custom_states: dict[int, str] = context.bot_data.setdefault(
+                CUSTOM_PERSONA_STATES_KEY, {}
+            )
+            custom_states[uid] = "onboarding"
+            await query.edit_message_text(
+                user_view.msg("coach_style.custom_prompt_ask"),
+                parse_mode="HTML",
+                reply_markup=None,
+            )
+            raise ApplicationHandlerStop
+
         if query.data == "onb:retry":
             state.language_code = None
             state.language_name = None
@@ -397,12 +507,17 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
 
             bot = getattr(context, "bot", None)
             if bot is not None:
-                await sync_user_commands(
+                ok = await sync_user_commands(
                     bot,
                     uid,
                     is_admin_user=is_admin(user, settings),
                     i18n=user_view,
                 )
+                bot_data = getattr(context, "bot_data", None)
+                if ok and isinstance(bot_data, dict):
+                    bot_data.setdefault("synced_command_hashes", {})[uid] = (
+                        i18n.commands_template_hash
+                    )
 
             if was_reconfigure:
                 if query.message:
@@ -415,7 +530,9 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
                     )
                 raise ApplicationHandlerStop
 
-            welcome_html = await build_start_welcome_html(db, user_view, uid)
             if query.message:
-                await query.message.reply_html(welcome_html)
+                await query.message.reply_html(
+                    user_view.msg("onboarding.coach_style_prompt"),
+                    reply_markup=build_onboarding_coach_style_keyboard(user_view),
+                )
             raise ApplicationHandlerStop
