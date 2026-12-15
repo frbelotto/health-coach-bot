@@ -144,7 +144,11 @@ async def test_manual_announce_business_hours_queue_cooldown_and_per_locale_tran
     i18n = I18nService(settings.i18n_locales_dir)
     ctx = SimpleNamespace(bot=bot, bot_data={"settings": settings, "db": db, "i18n": i18n})
     preview_html, preview_kb = await build_announce_preview_and_keyboard(
-        context=ctx, db=db, admin_user_id=100, raw_text="Another test"
+        context=ctx,
+        db=db,
+        admin_user_id=100,
+        raw_text="Another test",
+        now_utc=ref_utc + timedelta(minutes=10),
     )
     assert "Anti-spam cooldown active" in preview_html
     assert preview_kb is None
@@ -204,9 +208,10 @@ async def test_pending_queue_resilience_forbidden_retryafter_network_error(
     assert await db.count_pending_announcements() == 1
 
     # 2. RetryAfter -> sleeps & succeeds, deleting row
+    monkeypatch.setenv("PTB_TIMEDELTA", "1")
     monkeypatch.setattr(
         "app.telegram.announcements.send_message_safe",
-        AsyncMock(side_effect=[RetryAfter(0.1), SimpleNamespace(message_id=1)]),
+        AsyncMock(side_effect=[RetryAfter(timedelta(seconds=0.1)), SimpleNamespace(message_id=1)]),
     )
     sent, blocked, failed = await dispatch_due_pending_announcements(
         bot, db, now_utc=datetime(2026, 12, 14, 11, 5, tzinfo=UTC)

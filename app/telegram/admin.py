@@ -4,6 +4,7 @@ import html
 import logging
 import re
 import uuid
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from telegram import BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -509,6 +510,7 @@ async def build_announce_preview_and_keyboard(
     db: Database,
     admin_user_id: int,
     raw_text: str,
+    now_utc: datetime | None = None,
 ) -> tuple[str, InlineKeyboardMarkup | None]:
     """Create an ephemeral admin broadcast draft and render an instant confirmation preview.
 
@@ -522,7 +524,7 @@ async def build_announce_preview_and_keyboard(
         classify_announce_recipients,
     )
 
-    split = await classify_announce_recipients(db, admin_user_id=admin_user_id)
+    split = await classify_announce_recipients(db, admin_user_id=admin_user_id, now_utc=now_utc)
     eligible = split.send_now + split.queue_for_business_hours
     if not eligible:
         if split.skipped_cooldown:
