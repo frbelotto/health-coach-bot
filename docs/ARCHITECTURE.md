@@ -300,7 +300,7 @@ Startup `Database._run_schema_migrations()` applies idempotent `PRAGMA table_inf
 - **Trade-off:** Self-hosted custom endpoints (such as local Ollama URLs) are intentionally excluded in multi-user mode.
 
 ### ADR-05: Ephemeral Shared Lazy `/app/locales` Cache for UI & Forwardable Invite Guide
-- **Decision:** Store only English templates in the image (`app/i18n/templates/`, including `invite_guide.html`) and translate UI catalogs and the forwardable invite guide lazily on demand into `/app/locales/<lang>/` using the requesting user's `FAST` model under a per-language `asyncio.Lock` (with Telegram HTML + placeholder validation and English fallback).
+- **Decision:** Store only English templates in the image (`app/i18n/templates/`, including `invite_guide.html`) and translate UI catalogs and the forwardable invite guide lazily on demand into `/app/locales/<lang>/` using the requesting user's `FAST` model under a per-language `asyncio.Lock` (with Telegram HTML + placeholder validation, a 1-shot `DEFAULT` repair retry on validation failure, uncached English fallback, and a separate admin-only fallback notice on `/invite`).
 - **Rationale:** Eliminates startup translation delays, shares translations across users speaking the same language, keeps `/invite` onboarding messages lightweight with zero PDF/font dependencies, and guarantees clean cache invalidation across upgrades without polluting `health-coach-data`.
 - **Trade-off:** After a container rebuild, the first request or `/invite` in a non-English locale incurs a one-time translation call.
 

@@ -226,6 +226,7 @@ If you are upgrading an existing single-user deployment from `main`:
 2. **Invite users:**
    - `/invite [--lang <locale>] [--no-guide] [label]` — creates a single-use invite link (`https://t.me/<bot>?start=inv_<token>`, enforcing `MAX_USERS`) followed by a ready-to-forward localized onboarding guide message (defaulting to your Telegram UI language, translated lazily on first use in one LLM call and cached by template hash in `/app/locales/<lang>/invite_guide.json`; `--no-guide` sends only the admin summary).
    - The forwardable guide message contains zero admin metadata (`X/100` capacity, user limit, or internal label).
+   - If lazy translation fails (missing `/llm` config, temporary AI provider outage, or validation failure after a 1-shot `DEFAULT` repair retry), Message 2 is still delivered cleanly in English (without caching the fallback) followed by a separate admin-only `⚠️ Admin notice (do not forward)` explaining the classified reason.
    - You receive a Telegram notification whenever an invite is redeemed, showing the user's identity and updated capacity (`X/100`).
 3. **List users:**
    - `/users` — shows all registered users, roles, languages/timezones, and pending invite count.

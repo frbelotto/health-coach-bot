@@ -198,6 +198,43 @@ def _resolve_invite_guide_service(
     return InviteGuideService(settings.i18n_locales_dir)
 
 
+def _format_invite_guide_notice(*, target_locale: str, reason: str, fallback_sent: bool) -> str:
+    """Format an admin-only notice for English fallback or guide delivery failure.
+
+    Intent:
+        Alert the admin separately whenever Message 2 falls back to English or
+        fails to render/deliver, keeping Message 2 completely clean.
+
+    Constraints:
+        - Escapes all dynamic inputs for Telegram HTML safety.
+        - Must never include API keys, invite tokens, or raw provider payloads.
+    """
+    safe_locale = html.escape(target_locale)
+    safe_reason = html.escape(reason)
+    if fallback_sent:
+        return (
+            "⚠️ <b>Admin notice (do not forward)</b>\n"
+            f"Could not localize the onboarding guide to <code>{safe_locale}</code>, "
+            "so the message above was sent in <b>English</b> as a fallback.\n\n"
+            f"<b>Reason:</b> {safe_reason}\n"
+            "<i>This English fallback was not cached — future <code>/invite</code> calls "
+            "will retry translation automatically.</i>"
+        )
+    return (
+        "⚠️ <b>Admin notice (do not forward)</b>\n"
+        "The invite link above is valid, but delivering the onboarding guide for "
+        f"<code>{safe_locale}</code> failed (<code>{safe_reason}</code>)."
+    )
+
+
+async def _reply_admin_notice(message: Any, text_html: str) -> None:
+    """Send an admin-only HTML notice without letting secondary Telegram errors propagate."""
+    try:
+        await message.reply_html(text_html, disable_web_page_preview=True)
+    except TelegramError as exc:
+        logger.warning("Failed to send admin notice for invite guide: %s", exc.__class__.__name__)
+
+
 async def handle_invite_redemption(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -290,11 +327,15 @@ async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     Intent:
         Issue an invite token within ``max_users`` capacity and deliver an
-        admin summary followed by a clean, forwardable localized HTML guide.
+        admin summary followed by a clean, forwardable localized HTML guide,
+        alerting the admin separately whenever English fallback or guide
+        delivery failure occurs.
 
     Constraints:
         - Guide translation or delivery failures must be logged and never abort
           delivery of the primary invite link.
+        - Message 2 (the forwardable guide) must never contain admin notices or
+          internal metadata; fallback alerts go in a separate Message 3.
     """
     settings: Settings = context.bot_data["settings"]
     db: Database = context.bot_data["db"]
@@ -373,7 +414,7 @@ async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 pass
 
         try:
-            guide_html = await invite_guide.render_invite_guide(
+            guide = await invite_guide.render_invite_guide(
                 locale=target_locale,
                 language_name=target_lang_name,
                 invite_url=invite_url,
@@ -381,16 +422,31 @@ async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 undo_retention_days=settings.undo_retention_days,
                 llm_config=requester_llm,
             )
-            await update.message.reply_html(
-                guide_html,
-                disable_web_page_preview=True,
-            )
+            await update.message.reply_html(guide.html, disable_web_page_preview=True)
         except Exception as exc:
             logger.warning(
                 "Failed to deliver onboarding guide message for locale=%s: %s",
                 target_locale,
                 exc.__class__.__name__,
             )
+            await _reply_admin_notice(
+                update.message,
+                _format_invite_guide_notice(
+                    target_locale=target_locale,
+                    reason=exc.__class__.__name__,
+                    fallback_sent=False,
+                ),
+            )
+        else:
+            if guide.is_fallback_english:
+                await _reply_admin_notice(
+                    update.message,
+                    _format_invite_guide_notice(
+                        target_locale=guide.locale,
+                        reason=guide.fallback_reason or "Localized translation was unavailable.",
+                        fallback_sent=True,
+                    ),
+                )
 
 
 async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

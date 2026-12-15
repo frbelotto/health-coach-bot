@@ -6,7 +6,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic_ai.exceptions import FallbackExceptionGroup, ModelHTTPError
 from telegram import BotCommandScopeChat
+from telegram.error import TelegramError
 
 from app.config import Settings
 from app.db import Database
@@ -405,13 +407,174 @@ async def test_invite_uses_requester_locale_caches_supports_lang_and_no_guide_fl
     upd_bad.message.reply_html.assert_awaited_once()
     assert "Usage:" in upd_bad.message.reply_html.await_args.args[0]
 
-    # 6. Unexpected error in render_invite_guide never aborts delivery of Msg 1
+    # 6. Unexpected error in render_invite_guide never aborts Msg 1 and sends concise error notice
     monkeypatch.setattr(
         invite_guide,
         "render_invite_guide",
-        AsyncMock(side_effect=RuntimeError("unexpected")),
+        AsyncMock(side_effect=RuntimeError("secret-internal-detail")),
     )
     upd_err = _admin_msg()
     await cmd_invite(upd_err, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Resilient"]))
-    upd_err.message.reply_html.assert_awaited_once()
-    assert "Resilient" in upd_err.message.reply_html.await_args.args[0]
+    assert upd_err.message.reply_html.await_count == 2
+    assert "Resilient" in upd_err.message.reply_html.await_args_list[0].args[0]
+    err_notice = upd_err.message.reply_html.await_args_list[1].args[0]
+    assert "Admin notice (do not forward)" in err_notice
+    assert "RuntimeError" in err_notice
+    assert "secret-internal-detail" not in err_notice
+
+
+def _make_admin_invite_update(*, reply_html: AsyncMock | None = None) -> SimpleNamespace:
+    return SimpleNamespace(
+        effective_user=SimpleNamespace(
+            id=100, username="admin_u", first_name="Admin", last_name=None
+        ),
+        message=SimpleNamespace(
+            reply_html=reply_html or AsyncMock(),
+            reply_text=AsyncMock(),
+            chat=SimpleNamespace(send_action=AsyncMock()),
+        ),
+    )
+
+
+async def _setup_ptbr_admin(
+    tmp_path: Path,
+    *,
+    with_llm: bool = True,
+) -> tuple[SimpleNamespace, dict[str, object], InviteGuideService]:
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100, username="admin_u", display_name="Admin")
+    await db.update_user_locale(
+        100,
+        language_code="pt-BR",
+        language_name="Português (Brasil)",
+        iana_timezone="America/Sao_Paulo",
+    )
+    if with_llm:
+        await db.save_user_llm_config(100, TEST_LLM_CONFIG)
+    invite_guide = InviteGuideService(settings.i18n_locales_dir)
+    bot = _make_bot_mock()
+    bot_data: dict[str, object] = {
+        "settings": settings,
+        "db": db,
+        "i18n": I18nService(settings.i18n_locales_dir),
+        "invite_guide": invite_guide,
+    }
+    return bot, bot_data, invite_guide
+
+
+@pytest.mark.asyncio
+async def test_invite_sends_admin_fallback_notice_when_missing_llm_config(tmp_path: Path) -> None:
+    bot, bot_data, _ = await _setup_ptbr_admin(tmp_path, with_llm=False)
+    upd = _make_admin_invite_update()
+    await cmd_invite(upd, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Maria"]))
+
+    assert upd.message.reply_html.await_count == 3
+    msg2 = upd.message.reply_html.await_args_list[1].args[0]
+    msg3 = upd.message.reply_html.await_args_list[2].args[0]
+    assert "You're invited to Mini Health Coach!" in msg2
+    assert "Admin notice" not in msg2 and "Maria" not in msg2 and "1/100" not in msg2
+    assert all(
+        tok in msg3 for tok in ("Admin notice (do not forward)", "pt-BR", "/llm", "not cached")
+    )
+
+
+@pytest.mark.asyncio
+async def test_invite_sends_admin_fallback_notice_on_503_and_retries_automatically_next_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bot, bot_data, invite_guide = await _setup_ptbr_admin(tmp_path, with_llm=True)
+    group_503 = FallbackExceptionGroup(
+        "all failed",
+        [
+            ModelHTTPError(503, "gemini-3.5-flash-lite", "overloaded"),
+            ModelHTTPError(503, "gemini-3.8-flash", "overloaded"),
+            ModelHTTPError(503, "gemini-4-hydrogen", "overloaded"),
+        ],
+    )
+    monkeypatch.setattr(
+        "app.i18n.invite_guide.translate_invite_guide",
+        AsyncMock(side_effect=group_503),
+    )
+
+    upd_fail = _make_admin_invite_update()
+    await cmd_invite(upd_fail, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Maria"]))
+
+    assert upd_fail.message.reply_html.await_count == 3
+    msg2_fail = upd_fail.message.reply_html.await_args_list[1].args[0]
+    msg3_fail = upd_fail.message.reply_html.await_args_list[2].args[0]
+    assert "You're invited to Mini Health Coach!" in msg2_fail
+    assert "Admin notice" not in msg2_fail
+    assert all(
+        tok in msg3_fail for tok in ("Admin notice (do not forward)", "pt-BR", "503", "not cached")
+    )
+    assert not invite_guide.has_cached_guide("pt-BR")
+
+    # Provider recovers: next /invite automatically translates and sends only 2 messages
+    async def _recovered_translate(
+        llm_config,
+        *,
+        language_code: str,
+        language_name: str,
+        template: str,
+        repair_hint: str | None = None,
+        role=None,
+    ) -> str:
+        return template.replace(
+            "You're invited to Mini Health Coach!",
+            f"[{language_code}] Você foi convidado!",
+        )
+
+    monkeypatch.setattr(
+        "app.i18n.invite_guide.translate_invite_guide",
+        AsyncMock(side_effect=_recovered_translate),
+    )
+
+    upd_ok = _make_admin_invite_update()
+    await cmd_invite(upd_ok, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Bob"]))
+    assert upd_ok.message.reply_html.await_count == 2
+    assert "[pt-BR] Você foi convidado!" in upd_ok.message.reply_html.await_args_list[1].args[0]
+    assert invite_guide.has_cached_guide("pt-BR")
+
+
+@pytest.mark.asyncio
+async def test_invite_sends_admin_fallback_notice_on_validation_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bot, bot_data, _ = await _setup_ptbr_admin(tmp_path, with_llm=True)
+    monkeypatch.setattr(
+        "app.i18n.invite_guide.translate_invite_guide",
+        AsyncMock(return_value="<b>broken {invite_url} {invite_ttl_days} {undo_retention_days}"),
+    )
+
+    upd = _make_admin_invite_update()
+    await cmd_invite(upd, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Ana"]))
+
+    assert upd.message.reply_html.await_count == 3
+    assert (
+        "You're invited to Mini Health Coach!" in upd.message.reply_html.await_args_list[1].args[0]
+    )
+    msg3 = upd.message.reply_html.await_args_list[2].args[0]
+    assert "Admin notice (do not forward)" in msg3 and "validation" in msg3
+
+
+@pytest.mark.asyncio
+async def test_invite_sends_admin_error_notice_when_guide_send_fails_with_telegram_error(
+    tmp_path: Path,
+) -> None:
+    bot, bot_data, _ = await _setup_ptbr_admin(tmp_path, with_llm=False)
+    reply_html = AsyncMock(
+        side_effect=[None, TelegramError("Bad Request: can't parse entities"), None]
+    )
+    upd = _make_admin_invite_update(reply_html=reply_html)
+    await cmd_invite(upd, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Carlos"]))
+
+    assert reply_html.await_count == 3
+    assert "Carlos" in reply_html.await_args_list[0].args[0]
+    err_notice = reply_html.await_args_list[2].args[0]
+    assert "Admin notice (do not forward)" in err_notice
+    assert "TelegramError" in err_notice
+    assert "can't parse entities" not in err_notice
