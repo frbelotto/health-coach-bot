@@ -182,8 +182,13 @@ sequenceDiagram
 ### 3.3 Health Coach Q&A, `/today`, `/summary` & `/barcode`
 
 - **`/today` (0 LLM Calls):** `get_daily_summary()` queries Google Health API v4 across nutrition (calories, macros, fiber, sugar, saturated fat, sodium, individual meals), hydration, `total-calories`, `active-zone-minutes`, `sedentary-period`, sleep, workouts, and optional body/recovery metrics (`weight`, `body-fat`, `height`, resting HR, HRV, VO2 max). Missing/ungranted `health_metrics_and_measurements.readonly` permissions degrade gracefully on HTTP `403`, and `format_daily_summary()` renders adaptive Telegram HTML deterministically.
-- **`/summary` & Weekly Dispatcher (1 LLM Call):** `get_health_range_summary()` pre-fetches 7 days of metrics and passes `preloaded_summary` into `generate_weekly_summary_text()` (`ModelRole.COACH`) so the report completes in a single tool-free request.
-- **Health Coach Chat (`run_coach_chat`):** Pre-injects the user's `/profile` and today's Google Health snapshot (`PROFILE_CONTEXT_PREFIX`, `HEALTH_SNAPSHOT_PREFIX`) so today-focused questions resolve in 1 request, while historical tools (`fetch_daily_health_data`, `fetch_range_health_data`, `get_user_profile_context`, `update_user_profile_context`) handle multi-day queries and chat profile updates. Before saving `coach_messages` to SQLite, `sanitize_history_for_storage()` strips binary media and injected snapshot/profile parts.
+- **`/summary` & Weekly Dispatcher (1 LLM Call):** `get_health_range_summary()` pre-fetches 7 days of metrics and passes `preloaded_summary` into `generate_weekly_summary_text()` (`ModelRole.COACH`) so the report completes in a single tool-free request, modulated by the user's active `CoachPersona` and evaluating adherence against `active_plan` when configured.
+- **Health Coach Chat (`run_coach_chat`), 7-Day Memory, HENI & Strategy:**
+  - `CoachBehaviorConfig` (`app/ai/personas.py`) modulates tone across all 3 AI touchpoints (meal `coach_tip`, Coach chat, and `/summary` / weekly job) while enforcing immutable safety, factual, and Telegram formatting guardrails (`custom_prompt` is wrapped in `<custom_style_preference>`).
+  - **7-Day Meal & Tip Memory** (opt-in, OFF by default): meal analysis executes 1 parallel `nutrition-log` `reconcile` call (`page_size=1000`, compacted to ~300–500 tokens) and injects the last 3–5 saved `logged_entries.coach_tip` entries (`coach_tip` is persisted only when enabled and purged on Undo). Coach chat injects only the last 3–5 saved tips (`RECENT_TIPS_PREFIX`).
+  - **HENI Life Impact** (opt-in, OFF by default): meal analysis optionally populates `life_impact_minutes` in the same LLM call and renders it in meal previews only (omitted for plain water and zero-LLM `/barcode` previews).
+  - **Strategy & Reality Check (`run_strategy_reality_check`):** Pre-fetches 30 days of Google Health telemetry (`STRATEGY_CONTEXT_PREFIX`), degrades gracefully if disconnected, and proposes concrete daily targets for conversational confirmation before saving `active_plan` via `update_user_profile_context`.
+  - Before saving `coach_messages` to SQLite, `sanitize_history_for_storage()` strips binary media and injected snapshot/profile/tips/strategy context parts.
 - **Stateless `/barcode` Lookup:** `decode_barcode_async()` decodes EAN/UPC locally via `zxing-cpp` + `Pillow` (0 image tokens) and queries Open Food Facts API v2 (`0` LLM calls when no consumption text is given; `1` `DEFAULT` call only when natural-language portion scaling text is supplied).
 
 ---
@@ -207,15 +212,18 @@ erDiagram
 
 | Table | Key / Relations | Stored Columns & Purpose |
 | --- | --- | --- |
-| `users` | `telegram_user_id` (PK) | `role` (`admin`\|`member`), Fernet-encrypted `username` & `display_name`, `language_code`, `language_name`, `iana_timezone`, `weekly_summary_enabled` (`0` default), `weekly_summary_day_of_week` (`0..6`), `weekly_summary_hour` (`0..23`), `weekly_summary_minute` (`0..59`), `last_weekly_summary_key` (`YYYY-Www`), `privacy_accepted_at`, `created_at`, `updated_at`. |
+| `users` | `telegram_user_id` (PK) | `role` (`admin`\|`member`), Fernet-encrypted `username`, `display_name`, & `coach_custom_prompt`, `language_code`, `language_name`, `iana_timezone`, `weekly_summary_enabled` (`0` default), `weekly_summary_day_of_week` (`0..6`), `weekly_summary_hour` (`0..23`), `weekly_summary_minute` (`0..59`), `last_weekly_summary_key` (`YYYY-Www`), `privacy_accepted_at`, `last_announced_at`, `coach_persona` (`'gentle_nutritionist'` default), `coach_history_feedback_enabled` (`0` default), `coach_life_impact_enabled` (`0` default), `created_at`, `updated_at`. |
 | `invite_tokens` | `token_hash` (PK), `created_by` (FK) | `SHA-256` hex digest of raw invite token, Fernet-encrypted `label`, `expires_at`, `used_by`, `used_at`, `created_at`. |
 | `user_llm_config` | `telegram_user_id` (PK/FK) | `provider`, `api_key_encrypted` (Fernet), `default_model`, `fast_model`, `coach_model`, `fallback_models_json`, `updated_at`. (`masked_api_key` is computed in memory on `UserLLMConfig`, never persisted.) |
 | `oauth_tokens` | `telegram_user_id` (PK/FK) | Fernet-encrypted `access_token` & `refresh_token`, `expires_at`, `refresh_issued_at`, `scope`, `expiry_alert_sent`, `updated_at`. |
 | `oauth_states` | `state` (PK), `telegram_user_id` (FK) | `SHA-256` hex digest of single-use anti-CSRF state bound to a user with 15-minute `expires_at`. |
 | `meal_drafts` | `id` (PK), `telegram_user_id` (FK) | `chat_id`, `preview_message_id`, `status`, `granularity_mode`, Fernet-encrypted `draft_json`, `message_history_json`, & `media_paths_json` (`'[]'`), `created_at`, `updated_at`, `expires_at`; index `idx_meal_drafts_user_status`. |
-| `logged_entries` | `id` (PK), `draft_id` (FK `SET NULL`), `telegram_user_id` (FK) | `data_type`, Fernet-encrypted `resource_names_json` & `summary_text`, `created_at`. Presence of a row represents an active undoable entry within `UNDO_RETENTION_DAYS` (no `undone` column). |
-| `user_profile` | `telegram_user_id` (PK/FK) | Fernet-encrypted `goal`, `dietary_preferences`, `restrictions`, & `notes`, `updated_at`. |
+| `logged_entries` | `id` (PK), `draft_id` (FK `SET NULL`), `telegram_user_id` (FK) | `data_type`, Fernet-encrypted `resource_names_json`, `summary_text`, & `coach_tip`, `meal_type`, `created_at`. Presence of a row represents an active undoable entry within `UNDO_RETENTION_DAYS` (no `undone` column). |
+| `user_profile` | `telegram_user_id` (PK/FK) | Fernet-encrypted `goal`, `dietary_preferences`, `restrictions`, `notes`, `routine_and_training`, & `active_plan`, `updated_at`. |
 | `coach_messages` | `telegram_user_id` (PK/FK) | Fernet-encrypted `messages_json` (sanitized Pydantic AI conversation history), `updated_at`. |
+| `pending_announcements` | `id` (PK), `telegram_user_id` (FK) | Fernet-encrypted `message_text`, `deliver_after` (next `09:00` local in UTC), `created_at`; index `idx_pending_announcements_due`. |
+
+Startup `Database._run_schema_migrations()` applies idempotent `PRAGMA table_info(...)` + `ALTER TABLE ... ADD COLUMN` upgrades before `_verify_existing_ciphertext_key()` and `_migrate_plaintext_fields_in_conn()`.
 
 ---
 
@@ -247,8 +255,11 @@ erDiagram
   2. Delete `logged_entries` older than `UNDO_RETENTION_DAYS` (default `7`, range `1..90`).
   3. Purge expired or already-used `invite_tokens` older than `30` days (`INVITE_TOKEN_PURGE_DAYS`).
   4. Purge expired `oauth_states`.
+  5. Purge stale `pending_announcements` older than `7` days.
 - **In-Memory Photo Processing & Legacy Media Safety:** `handle_photo()` keeps resized JPEGs in memory (`media_paths=[]`) while `refine_meal()` preserves `BinaryContent` inside `message_history_json`. `cleanup_media_files()` and `cleanup_user_media_dir()` remain active with `.resolve().is_relative_to(...)` path checks for legacy `media_cache/<user_id>/` cleanup, `/delete_data`, and `/revoke`.
 - **Weekly Summary Dispatcher (`weekly_summary_dispatcher_job`):** Polls every `60s` (first run `15s`) for users who opted in via `/profile` and configured `(day_of_week, hour, minute)` in their `ZoneInfo` (disabled by default for new accounts). Executes under `asyncio.Semaphore(3)` with per-user error isolation and persists `last_weekly_summary_key` (`YYYY-Www`) **only after** Telegram delivery succeeds.
+- **Manual `/announce` & Business-Hours Queue (`pending_announcement_dispatcher_job`):** Admins trigger broadcasts manually via `/announce` with an instant preview-and-confirm flow (single-use 30m draft, global broadcast lock, per-locale FAST translation on send, `Semaphore(3)` + `0.05s` throttle + `RetryAfter` backoff). Recipients in `09:00–18:00` local time receive immediately; off-hours recipients are queued encrypted in `pending_announcements` and flushed every `15m` (`900s`) once their `09:00` local window opens. A persistent `24h` cooldown (`users.last_announced_at`) + queue dedup prevents repeat spam.
+- **i18n Cache Invalidation & Multi-User Command Sync:** `I18nService` persists a `manifest.json` SHA-256 hash map alongside cached catalogs so any template text edit triggers lazy re-translation, and `resolve_user_i18n()` tracks `bot_data["synced_command_hashes"]` so every user sharing a locale refreshes their `BotCommandScopeChat` menu once per updated template hash.
 - **Conditional Testing Expiry Alert:** `check_oauth_expiry_job` (`6h` interval) is registered and executed **only** when `OAUTH_TESTING_EXPIRY_ALERT=true`.
 - **Data Autonomy & Offboarding:** `/disconnect` revokes and deletes Google OAuth tokens. `/delete_data` (member) and `/revoke <id>` (admin) revoke Google tokens, cancel `RetryQueueService` tasks, clear in-memory states, delete `media_cache/<user_id>/`, clear `BotCommandScopeChat`, and cascade-delete all SQLite rows (admin `/delete_data` calls `reset_user_personal_data()` to wipe personal data while preserving `role='admin'`).
 
@@ -310,4 +321,5 @@ erDiagram
 - [Google Health API Setup & Onboarding](https://developers.google.com/health/setup)
 - [Google Health API Scopes](https://developers.google.com/health/scopes)
 - [`users.getIdentity` REST Reference](https://developers.google.com/health/reference/rest/v4/users/getIdentity)
+- [`users.dataTypes.dataPoints.reconcile` REST Reference](https://developers.google.com/health/reference/rest/v4/users.dataTypes.dataPoints/reconcile)
 - [Troubleshooting `400 ACCOUNT_NOT_LINKED`](https://developers.google.com/health/troubleshooting#412-precondition-failed)

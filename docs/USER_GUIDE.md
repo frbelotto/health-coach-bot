@@ -84,7 +84,11 @@ Run `/today` anytime for a fast, deterministic breakdown of today's:
 
 ## 4. Customizing Your Account (`/profile`)
 
-Run `/profile` to view your Coach profile and manage your account settings:
+Run `/profile` to view **Your Profile** (`Goal`, `Preferences`, `Restrictions`, `Routine & Training`, `Active Plan`, and `Notes`) and manage your account settings:
+- **Coach Style (`🎭 Coach Style`):** Choose among 5 curated personas (**Gentle Nutritionist** default, **80/20 Strategist**, **Detailed Doctor**, **Toxic Friend**, **Honest Partner**) or write a **Custom Style** instruction (up to 300 characters, encrypted at rest). Switching persona automatically clears Coach chat memory so the new tone takes effect immediately. Inside this menu you can also independently toggle:
+  - **7-Day Meal & Tip Memory** *(OFF by default, opt-in)*: injects a compact 7-day Google Health nutrition digest and your last 3–5 saved meal tips into meal analysis (and recent tips into Coach chat).
+  - **HENI Life Impact** *(OFF by default, opt-in)*: displays an illustrative healthy-life minutes estimate (`+min` / `-min`, inspired by the University of Michigan HENI study) in meal previews (omitted for plain water and zero-AI `/barcode` previews).
+- **Strategy & Plan (`🎯 Strategy & Plan`):** Evaluates your goal, timeline, and training routine against your last 30 days of real Google Health metrics and proposes concrete daily targets to save into your **Active Plan** after your confirmation in chat.
 - **Language & Timezone:** Switch your UI language or `ZoneInfo` timezone anytime.
 - **AI Provider (`/llm`):** Change provider, rotate your API key, customize model tiers, or remove your key.
 - **Weekly Summary (Opt-In):** Automatic weekly summaries are **OFF by default** until you choose a schedule:
@@ -92,7 +96,8 @@ Run `/profile` to view your Coach profile and manage your account settings:
   2. Pick your preferred **day of the week**.
   3. Tap a **preset hour** (e.g., `09:00`, `20:00`) or send an exact **`HH:MM`** time (e.g., `08:30` or `21:15`) in chat.
   4. Your schedule is saved in your local timezone and automatically enabled. You can pause or resume it anytime using the **Weekly Summary: ON/OFF** toggle without losing your chosen day and time.
-- **Clear Coach Profile:** Run `/profile clear` to erase your saved goals/preferences/notes.
+- **Clear Personal Profile:** Run `/profile clear` to erase your saved personal profile fields (`Goal`, `Preferences`, `Restrictions`, `Routine & Training`, `Active Plan`, `Notes`) while preserving your **Coach Style** settings.
+- **Cancel Active Prompts (`/cancel`):** Cancel an in-progress custom Coach Style prompt, weekly time entry, or admin `/announce` text input anytime.
 
 ---
 
@@ -117,3 +122,13 @@ You are always in control of your data:
 | **`ACCOUNT_NOT_LINKED` during `/auth`** | Your Google account hasn't completed Google Health onboarding yet. Open the link sent by the bot, finish Google Health setup, and run `/auth` again. |
 | **OAuth session expired (`Testing` mode)** | If the server uses Google Cloud *Testing* mode, tokens expire every 7 days. Tap the renewal reminder link or run `/auth`. |
 | **Barcode not detected** | Take a well-lit photo with the barcode flat, or send the photo as a **File/Document** (without Telegram compression). |
+
+---
+
+## 7. Administrator Commands
+
+Group administrators have access to additional scoped commands:
+- `/invite [--lang <locale>] [--no-guide] [label]` — Generate a single-use invite link (`MAX_USERS=100`) and localized onboarding guide.
+- `/users` — List authorized users, roles, locales, and capacity.
+- `/revoke <telegram_user_id>` — Revoke a member, revoke their Google token, and purge all their data.
+- `/announce [text | status]` — Preview and broadcast an operational notice (translated once per recipient locale on confirm using the admin's BYOK key), delivering immediately during `09:00–18:00` local time, queueing off-hours recipients for `09:00` local, and enforcing a 24-hour anti-spam cooldown per user (`/announce status` shows queue and eligibility counts).

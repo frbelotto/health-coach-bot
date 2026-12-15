@@ -11,7 +11,8 @@ A private, **invite-only multi-user BYOK** (Bring Your Own Key) health assistant
 - **Multimodal Meal & Hydration Logging + Contextual Tips:** Meal photos are EXIF-normalized and resized (`<= 1280px` JPEG) in memory (zero unused `.jpg` files written to disk). Meal analysis injects the user's `/profile` and today's Google Health snapshot into a single LLM call for a localized `coach_tip`.
 - **Stateless Barcode Lookup (`/barcode`):** Decodes EAN/UPC locally via `zxing-cpp` + `Pillow` (0 image tokens) and queries Open Food Facts API v2 (0 LLM calls unless consumption scaling text is provided).
 - **Interactive Preview, Atomic Rollback & Bounded Undo:** Drafts support inline **Save**, **Split/Merge**, **Cancel**, text/voice refinement, `:batchDelete` rollback on partial save failures, post-save totals, and **Undo** (configurable via `UNDO_RETENTION_DAYS`, default `7`, with truthful expiration feedback). Finalized/expired drafts, stale undo entries, old invite tokens, and expired OAuth states are purged automatically every 5 minutes in SQLite, while container logs are capped at `30 MB`.
-- **Customizable Weekly Summary & Data Autonomy:** Users customize their weekly summary ON/OFF toggle, weekday, and `HH:MM` time in `/profile` (in their own `ZoneInfo`), disconnect Google Health via `/disconnect`, or permanently erase their data via `/delete_data`.
+- **Customizable Weekly Summary, Coach Style & Strategy (`/profile`):** Users view **Your Profile** (`Goal`, `Preferences`, `Restrictions`, `Routine & Training`, `Active Plan`, `Notes`), customize **Coach Style** (5 curated personas + encrypted Custom mode, opt-in **7-Day Meal & Tip Memory**, and opt-in **HENI Life Impact**), trigger a 30-day **Strategy & Plan** reality check, customize their weekly summary ON/OFF toggle/weekday/`HH:MM` in their own `ZoneInfo`, disconnect Google Health via `/disconnect`, or permanently erase their data via `/delete_data`.
+- **Manual Admin `/announce` with Business Hours & Anti-Spam:** Admins can preview, confirm, and broadcast per-locale translated operational notices via `/announce` (delivering immediately during `09:00–18:00` local time, queueing off-hours users in SQLite for `09:00` local, and enforcing a 24h per-user anti-spam cooldown).
 
 ## Tech Stack
 
@@ -33,7 +34,8 @@ A private, **invite-only multi-user BYOK** (Bring Your Own Key) health assistant
 | `/barcode` | All users | Decode product barcode locally and query Open Food Facts | Optional (only with consumption text) |
 | `/today` | All users | Deterministic daily nutrition, hydration, activity, sleep, workouts & body summary | No |
 | `/summary` | All users | On-demand 7-day Coach health summary (single tool-free request) | Yes |
-| `/profile` | All users | View/clear Coach profile and customize language/timezone, weekly schedule, & `/llm` | No |
+| `/profile` | All users | View Your Profile, Coach Style, Strategy & Plan, weekly schedule, & `/llm` | No (Strategy uses 1 Coach call on tap) |
+| `/cancel` | All users | Cancel an active text-input setup flow (custom persona, weekly time, or `/announce`) | No |
 | `/llm` | All users | Configure, customize tiers, or remove your BYOK AI provider & API key | No |
 | `/auth` | All users | Accept privacy notice and generate a 1-tap Google Health OAuth link | No |
 | `/disconnect` | All users | Revoke and delete your Google Health OAuth tokens | No |
@@ -41,6 +43,7 @@ A private, **invite-only multi-user BYOK** (Bring Your Own Key) health assistant
 | `/invite [--lang <locale>] [--no-guide] [label]` | Admin only | Generate a single-use invite link plus forwardable localized onboarding guide message (enforces `MAX_USERS=100`) | Optional (lazy 1-time translation for new non-English locales) |
 | `/users` | Admin only | List authorized users, roles, locales, and active capacity (`X/100`) | No |
 | `/revoke <id>` | Admin only | Revoke a member, revoke their Google token, cancel retries, & purge all data | No |
+| `/announce [text \| status]` | Admin only | Preview, confirm, and broadcast an operational notice (or inspect business-hours queue status) | Optional (1 call per target locale on send) |
 
 ## Required Model Capabilities (BYOK `/llm`)
 
