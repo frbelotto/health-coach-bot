@@ -112,6 +112,8 @@ class FakeBot:
     def __init__(self) -> None:
         self.sent_messages: list[dict[str, Any]] = []
         self.edited_messages: list[dict[str, Any]] = []
+        self.deleted_messages: list[dict[str, Any]] = []
+        self.chat_actions: list[dict[str, Any]] = []
         self._next_id = 1000
 
     async def send_message(self, **kwargs: Any) -> SimpleNamespace:
@@ -122,6 +124,12 @@ class FakeBot:
 
     async def edit_message_text(self, **kwargs: Any) -> None:
         self.edited_messages.append(kwargs)
+
+    async def delete_message(self, **kwargs: Any) -> None:
+        self.deleted_messages.append(kwargs)
+
+    async def send_chat_action(self, **kwargs: Any) -> None:
+        self.chat_actions.append(kwargs)
 
 
 @pytest.fixture
@@ -240,13 +248,24 @@ async def test_text_auto_retry_backoff_no_spam_and_resolved_reply(
 
     await handle_text(_text_update("How much water?", message_id=77), env_bundle.ctx)
     assert len(env_bundle.bot.sent_messages) == 1
-    alert = env_bundle.bot.sent_messages[0]
-    assert alert["reply_to_message_id"] == 77
+    bubble = env_bundle.bot.sent_messages[0]
+    assert bubble["reply_to_message_id"] == 77
+    assert bubble["disable_notification"] is True
+    assert len(env_bundle.bot.edited_messages) == 1
+    assert env_bundle.bot.edited_messages[0]["message_id"] == bubble["message_id"]
+    assert env_bundle.bot.edited_messages[0]["reply_markup"] is not None
     assert 108.0 <= env_bundle.job_queue.jobs[0].when <= 132.0
 
-    # Attempt 1 fails with 503 -> silent reschedule (~300s +/- 10%), ZERO extra messages
+    # Attempt 1 fails with 503 -> live retrying_attempt + rescheduled card (~300s +/- 10%), ZERO extra messages
     await env_bundle.job_queue.jobs[0].callback(env_bundle.ctx)
     assert len(env_bundle.bot.sent_messages) == 1
+    assert len(env_bundle.bot.chat_actions) >= 1
+    assert env_bundle.bot.edited_messages[1]["text"] == env_bundle.i18n.msg(
+        "ai_retry.retrying_attempt", attempt=1, max_attempts=5
+    )
+    assert env_bundle.bot.edited_messages[1]["reply_markup"] is None
+    assert "5 min" in env_bundle.bot.edited_messages[2]["text"]
+    assert env_bundle.bot.edited_messages[2]["reply_markup"] is not None
     assert 270.0 <= env_bundle.job_queue.jobs[1].when <= 330.0
 
     # Attempt 2 succeeds -> replies to original_message_id=77 and edits alert to resolved
@@ -420,7 +439,7 @@ async def test_quota_manual_retry_callback_and_exhaustion(
 
     await handle_text(_text_update("Analyze my sleep", message_id=201), env_bundle.ctx)
     assert len(env_bundle.job_queue.jobs) == 0
-    retry_cb = env_bundle.bot.sent_messages[0]["reply_markup"].inline_keyboard[0][0].callback_data
+    retry_cb = env_bundle.bot.edited_messages[0]["reply_markup"].inline_keyboard[0][0].callback_data
     task_id = retry_cb.split(":", 1)[1]
     task = env_bundle.retry_queue.get_task(task_id)
     assert task is not None and task.status == RetryTaskStatus.AWAITING_MANUAL
@@ -482,7 +501,7 @@ async def test_multi_user_limits_deduplication_ttl_and_cancel_all(
     await cmd_summary(_text_update("/summary", message_id=1), env_bundle.ctx)
     await cmd_summary(_text_update("/summary", message_id=2), env_bundle.ctx)
     assert env_bundle.retry_queue.active_count_for_user(555) == 1
-    assert env_bundle.bot.sent_messages[-1]["text"] == env_bundle.i18n.msg(
+    assert env_bundle.bot.edited_messages[-1]["text"] == env_bundle.i18n.msg(
         "ai_retry.already_queued"
     )
 
@@ -561,18 +580,80 @@ async def test_multi_user_limits_deduplication_ttl_and_cancel_all(
 
 
 def test_i18n_ai_retry_templates_valid_html() -> None:
-    """All new ai_retry.* templates must pass Telegram HTML validation."""
+    """All new ai_retry.* and progress.* templates must pass Telegram HTML validation."""
     messages = json.loads((TEMPLATES_DIR / "messages.json").read_text(encoding="utf-8"))
     buttons = json.loads((TEMPLATES_DIR / "buttons.json").read_text(encoding="utf-8"))
     assert "retry_now" in buttons and "cancel_retry" in buttons
 
-    retry_keys = [k for k in messages if k.startswith("ai_retry.")]
-    assert len(retry_keys) >= 12
+    retry_keys = [k for k in messages if k.startswith(("ai_retry.", "progress."))]
+    assert len(retry_keys) >= 16
     for key in retry_keys:
         val = messages[key]
         assert isinstance(val, str) and val.strip()
         if _contains_telegram_html(val):
             assert _is_valid_telegram_html(val), f"Invalid Telegram HTML in {key}"
+
+
+@pytest.mark.asyncio
+async def test_queue_full_replaces_progress_bubble_and_cancel_in_flight_does_not_reschedule(
+    env_bundle: SimpleNamespace,
+) -> None:
+    """queue_full must edit the handed-off progress bubble without leaving orphans, and in-flight cancel must not reschedule."""
+    from app.telegram.progress import ProgressTracker
+
+    for idx in range(env_bundle.retry_queue.max_pending_per_user):
+        await env_bundle.retry_queue.run_with_retry(
+            operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
+            bot=env_bundle.bot,
+            job_queue=env_bundle.job_queue,
+            i18n=env_bundle.i18n,
+            telegram_user_id=555,
+            chat_id=555,
+            task_label=f"fill_{idx}",
+        )
+
+    sent_before = len(env_bundle.bot.sent_messages)
+    async with ProgressTracker(
+        env_bundle.bot,
+        555,
+        initial_text=env_bundle.i18n.msg("progress.processing"),
+        slow_delay=0,
+    ) as progress:
+        await env_bundle.retry_queue.run_with_retry(
+            operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
+            bot=env_bundle.bot,
+            job_queue=env_bundle.job_queue,
+            i18n=env_bundle.i18n,
+            telegram_user_id=555,
+            chat_id=555,
+            task_label="overflow",
+            progress=progress,
+        )
+    # 1 progress bubble sent, then edited in-place to queue_full (never deleted as orphan)
+    assert len(env_bundle.bot.sent_messages) == sent_before + 1
+    assert env_bundle.bot.edited_messages[-1]["text"] == env_bundle.i18n.msg("ai_retry.queue_full")
+    assert env_bundle.bot.deleted_messages == []
+
+    # Cancel in-flight task during execution must not overwrite ai_retry.cancelled
+    first_task = next(iter(env_bundle.retry_queue._tasks.values()))
+    task_id = first_task.task_id
+
+    async def cancel_mid_flight(_is_retry: bool) -> None:
+        await env_bundle.retry_queue.cancel_task(task_id, 555)
+        raise ModelUnavailableError("m", "503")
+
+    first_task.operation = cancel_mid_flight
+    edits_before = len(env_bundle.bot.edited_messages)
+    await env_bundle.retry_queue.execute_task(
+        task_id,
+        bot=env_bundle.bot,
+        job_queue=env_bundle.job_queue,
+        i18n=env_bundle.i18n,
+        manual_trigger=False,
+    )
+    # Only the initial retrying_attempt edit occurred; _handle_retry_exception was skipped
+    assert len(env_bundle.bot.edited_messages) == edits_before + 1
+    assert env_bundle.retry_queue.get_task(task_id) is None
 
 
 @pytest.mark.asyncio

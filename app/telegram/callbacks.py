@@ -508,13 +508,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 _execute_ai_flow,
                 _reply_text_for_flow,
                 _scope_gh_client,
-                send_typing_safe,
             )
-
-            if query.message and getattr(query.message, "chat", None) is not None:
-                await send_typing_safe(query.message.chat)
-            if query.message is not None:
-                await query.message.reply_text(i18n.msg("strategy.running"))
 
             deps = CoachDeps(
                 settings=settings,
@@ -542,6 +536,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 error_msg_key="strategy.error",
                 log_msg="Error running Strategy & Reality Check",
                 dedup_key="strategy_plan",
+                progress_text=i18n.msg("strategy.running"),
             )
             return
         if target == "toggle_weekly":

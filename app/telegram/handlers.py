@@ -8,8 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ChatAction
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from app.ai.analyzer import (
@@ -71,6 +70,7 @@ from app.telegram.formatters import (
     format_daily_summary,
     format_meal_preview,
 )
+from app.telegram.progress import ProgressTracker, keep_typing
 from app.telegram.retry_queue import (
     RetryOperation,
     RetryQueueService,
@@ -80,14 +80,6 @@ from app.telegram.retry_queue import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-async def send_typing_safe(chat: Any) -> None:
-    """Send a typing indicator on a best-effort basis without aborting message handling."""
-    try:
-        await chat.send_action(ChatAction.TYPING)
-    except TelegramError as exc:
-        logger.warning("Failed to send typing action: %s", exc)
 
 
 async def _get_authorized_and_i18n(
@@ -186,6 +178,11 @@ async def _reply_text_for_flow(
         await send_message_safe(context.bot, chat_id=update.effective_chat.id, text=text)
 
 
+def _effective_chat_id(update: Update) -> int | None:
+    """Return the effective chat ID safely for both real Updates and test stubs."""
+    return getattr(getattr(update, "effective_chat", None), "id", None)
+
+
 async def _execute_ai_flow(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -197,50 +194,75 @@ async def _execute_ai_flow(
     log_msg: str,
     dedup_key: str | None = None,
     draft_id: int | None = None,
+    progress_text: str | None = None,
 ) -> None:
-    """Execute an AI workflow with transparent retry queueing on transient failures."""
+    """Execute an AI workflow with live progress feedback and retry queueing on transient failures.
+
+    Intent:
+        Centralize silent progress bubbles, continuous typing keep-alive, slow
+        escalation, and RetryQueueService handoff across all AI-backed flows.
+
+    Constraints:
+        - Progress bubbles are always deleted on success or permanent error before
+          delivering the final error message, and handed off on transient failures.
+    """
     retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
     bot = getattr(context, "bot", None)
     user_id = update.effective_user.id if update.effective_user else None
+    effective_chat = getattr(update, "effective_chat", None)
+    chat_id = _effective_chat_id(update)
+    target_msg = _resolve_reply_target(update)
+    chat = getattr(target_msg, "chat", None)
+    original_msg_id = getattr(update.message, "message_id", None)
+    initial_text = progress_text or user_i18n.msg("progress.processing")
+    slow_text = user_i18n.msg("progress.still_working")
     started = time.monotonic()
     logger.info("[%s] Processing request (user=%s)", task_label, user_id)
     try:
-        if (
-            retry_queue is not None
-            and bot is not None
-            and update.effective_user
-            and update.effective_chat
-        ):
-            succeeded = await retry_queue.run_with_retry(
-                operation=operation,
-                bot=bot,
-                job_queue=getattr(context, "job_queue", None),
-                i18n=user_i18n,
-                telegram_user_id=update.effective_user.id,
-                chat_id=update.effective_chat.id,
-                task_label=task_label,
-                original_message_id=getattr(update.message, "message_id", None),
-                dedup_key=dedup_key,
-                draft_id=draft_id,
-            )
-            if succeeded:
+        async with ProgressTracker(
+            bot,
+            chat_id,
+            initial_text=initial_text,
+            slow_text=slow_text,
+            reply_to_message_id=original_msg_id,
+            chat=chat,
+        ) as progress:
+            if (
+                retry_queue is not None
+                and bot is not None
+                and update.effective_user
+                and effective_chat is not None
+            ):
+                succeeded = await retry_queue.run_with_retry(
+                    operation=operation,
+                    bot=bot,
+                    job_queue=getattr(context, "job_queue", None),
+                    i18n=user_i18n,
+                    telegram_user_id=update.effective_user.id,
+                    chat_id=effective_chat.id,
+                    task_label=task_label,
+                    original_message_id=original_msg_id,
+                    dedup_key=dedup_key,
+                    draft_id=draft_id,
+                    progress=progress,
+                )
+                if succeeded:
+                    logger.info(
+                        "[%s] Completed in %.1fs (user=%s)",
+                        task_label,
+                        time.monotonic() - started,
+                        user_id,
+                    )
+            else:
+                await operation(False)
                 logger.info(
                     "[%s] Completed in %.1fs (user=%s)",
                     task_label,
                     time.monotonic() - started,
                     user_id,
                 )
-        else:
-            await operation(False)
-            logger.info(
-                "[%s] Completed in %.1fs (user=%s)",
-                task_label,
-                time.monotonic() - started,
-                user_id,
-            )
     except Exception as exc:
         logger.exception(log_msg)
-        target_msg = _resolve_reply_target(update)
         err_key = (
             "llm.invalid_key_runtime"
             if classify_ai_error(exc).kind == AIErrorKind.INVALID_API_KEY
@@ -248,10 +270,8 @@ async def _execute_ai_flow(
         )
         if target_msg is not None:
             await target_msg.reply_text(user_i18n.msg(err_key))
-        elif bot is not None and update.effective_chat:
-            await send_message_safe(
-                bot, chat_id=update.effective_chat.id, text=user_i18n.msg(err_key)
-            )
+        elif bot is not None and chat_id is not None:
+            await send_message_safe(bot, chat_id=chat_id, text=user_i18n.msg(err_key))
 
 
 async def build_start_welcome_html(
@@ -419,10 +439,12 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     gh_client = _scope_gh_client(
         context.bot_data["gh_client"], user.telegram_user_id, i18n.language_code
     )
-    await send_typing_safe(update.message.chat)
     today = datetime.now(i18n.tz).date()
+    bot = getattr(context, "bot", None)
+    chat_id = _effective_chat_id(update)
     try:
-        summary = await get_daily_summary(gh_client, target_date=today, tz=i18n.tz)
+        async with keep_typing(bot, chat_id, chat=update.message.chat):
+            summary = await get_daily_summary(gh_client, target_date=today, tz=i18n.tz)
     except GoogleHealthAuthError as exc:
         await update.message.reply_text(f"🔐 {i18n.msg(f'auth_errors.{exc.error_key}')}")
         return
@@ -446,7 +468,6 @@ async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     llm_config = await _get_user_llm_config_or_prompt(update, context, user.telegram_user_id, i18n)
     if llm_config is None:
         return
-    await send_typing_safe(update.message.chat)
     deps = _get_deps(context, user, llm_config, i18n)
 
     async def _run_summary(is_retry: bool) -> None:
@@ -617,17 +638,20 @@ async def _process_barcode_photo(
 ) -> None:
     """Decode barcode locally, query Open Food Facts, and open a meal draft or contribution hint."""
     assert update.message
-    barcode = await decode_barcode_async(raw_bytes)
-    if not barcode:
-        await update.message.reply_text(i18n.msg("barcode.decode_failed"))
-        return
+    bot = getattr(context, "bot", None)
+    chat_id = _effective_chat_id(update)
+    async with keep_typing(bot, chat_id, chat=update.message.chat):
+        barcode = await decode_barcode_async(raw_bytes)
+        if not barcode:
+            await update.message.reply_text(i18n.msg("barcode.decode_failed"))
+            return
 
-    lookup = await fetch_openfoodfacts_product(
-        barcode,
-        user_agent=settings.openfoodfacts_user_agent,
-        language=i18n.language_code,
-        fallback_product_name=i18n.msg("barcode.unknown_product", barcode=barcode),
-    )
+        lookup = await fetch_openfoodfacts_product(
+            barcode,
+            user_agent=settings.openfoodfacts_user_agent,
+            language=i18n.language_code,
+            fallback_product_name=i18n.msg("barcode.unknown_product", barcode=barcode),
+        )
     if lookup.status == BarcodeLookupStatus.NOT_FOUND:
         await _reply_html_safe(
             update.message,
@@ -872,11 +896,12 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     user, i18n = auth
     db: Database = context.bot_data["db"]
-    await send_typing_safe(update.message.chat)
-
-    photo = update.message.photo[-1]
-    tg_file = await photo.get_file()
-    raw_bytes = bytes(await tg_file.download_as_bytearray())
+    bot = getattr(context, "bot", None)
+    chat_id = _effective_chat_id(update)
+    async with keep_typing(bot, chat_id, chat=update.message.chat):
+        photo = update.message.photo[-1]
+        tg_file = await photo.get_file()
+        raw_bytes = bytes(await tg_file.download_as_bytearray())
 
     is_barcode_cmd, caption_text = _extract_barcode_caption(update.message.caption)
     pending_text = _pop_active_barcode_pending(context, update.effective_user.id)
@@ -960,10 +985,11 @@ async def handle_image_document(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     db: Database = context.bot_data["db"]
-    await send_typing_safe(update.message.chat)
-
-    tg_file = await update.message.document.get_file()
-    raw_bytes = bytes(await tg_file.download_as_bytearray())
+    bot = getattr(context, "bot", None)
+    chat_id = _effective_chat_id(update)
+    async with keep_typing(bot, chat_id, chat=update.message.chat):
+        tg_file = await update.message.document.get_file()
+        raw_bytes = bytes(await tg_file.download_as_bytearray())
     combined_consumption = " ".join(part for part in (pending_text, caption_text) if part).strip()
     await _process_barcode_photo(
         update=update,
@@ -995,11 +1021,11 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
     if llm_config is None:
         return
     coach_cfg = CoachBehaviorConfig.from_user(user)
-
-    await send_typing_safe(update.message.chat)
-
-    tg_file = await voice.get_file()
-    audio_bytes = bytes(await tg_file.download_as_bytearray())
+    bot = getattr(context, "bot", None)
+    chat_id = _effective_chat_id(update)
+    async with keep_typing(bot, chat_id, chat=update.message.chat):
+        tg_file = await voice.get_file()
+        audio_bytes = bytes(await tg_file.download_as_bytearray())
     media_type = voice.mime_type or "audio/ogg"
     now_local = datetime.now(i18n.tz)
 
@@ -1177,7 +1203,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if llm_config is None:
         return
     coach_cfg = CoachBehaviorConfig.from_user(user)
-    await send_typing_safe(update.message.chat)
 
     active_draft = await db.get_active_meal_draft(user_id)
     if active_draft:
