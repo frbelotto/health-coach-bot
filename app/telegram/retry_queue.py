@@ -15,6 +15,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.ai.errors import AIErrorAction, AIErrorKind, classify_ai_error, format_delay_label
 from app.i18n.service import I18nService, UserI18nView
+from app.telegram.concurrency import UserLockManager
 from app.telegram.progress import (
     ProgressTracker,
     keep_typing,
@@ -138,6 +139,7 @@ class RetryQueueService:
         manual_ttl_hours: int = AI_RETRY_MANUAL_TTL_HOURS,
         max_concurrency: int = AI_RETRY_MAX_CONCURRENCY,
         rng: random.Random | None = None,
+        user_locks: UserLockManager | None = None,
     ) -> None:
         self.retry_delays = retry_delays
         self.jitter_ratio = jitter_ratio
@@ -146,11 +148,8 @@ class RetryQueueService:
         self.manual_ttl_hours = manual_ttl_hours
         self._rng = rng or random.Random()
         self._tasks: dict[str, RetryTask] = {}
-        self._user_locks: dict[int, asyncio.Lock] = {}
+        self.user_locks: UserLockManager = user_locks or UserLockManager()
         self._semaphore = asyncio.Semaphore(max_concurrency)
-
-    def _get_user_lock(self, user_id: int) -> asyncio.Lock:
-        return self._user_locks.setdefault(user_id, asyncio.Lock())
 
     def _compute_delay(self, base_seconds: int) -> float:
         if base_seconds <= 0:
@@ -240,9 +239,7 @@ class RetryQueueService:
             task = self._tasks.pop(tid)
             task.status = RetryTaskStatus.CANCELLED
             self._release(task)
-        lock = self._user_locks.get(telegram_user_id)
-        if lock is not None and not lock.locked():
-            self._user_locks.pop(telegram_user_id, None)
+        self.user_locks.discard(telegram_user_id)
         return len(target_ids)
 
     def purge_expired_manual_tasks(self, *, now: datetime | None = None) -> list[RetryTask]:
@@ -501,7 +498,7 @@ class RetryQueueService:
         ):
             return
 
-        async with self._get_user_lock(task.telegram_user_id), self._semaphore:
+        async with self.user_locks.acquire(task.telegram_user_id), self._semaphore:
             task = self._tasks.get(task_id)
             if (
                 not task

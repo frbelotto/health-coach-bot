@@ -17,6 +17,7 @@ from app.db import Database, UserRecord
 from app.i18n.invite_guide import InviteGuideService
 from app.i18n.service import normalize_language_code
 from app.oauth_server import revoke_google_token
+from app.telegram.concurrency import get_user_locks
 from app.telegram.media import (
     cleanup_media_files as _cleanup_media_files,
 )
@@ -542,10 +543,13 @@ async def cmd_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         "lang_tz_states",
         "custom_persona_states",
         "admin_announce_states",
+        "barcode_pending",
     ):
         state_map = getattr(context, "bot_data", {}).get(state_key)
         if isinstance(state_map, dict):
             state_map.pop(target_id, None)
+
+    get_user_locks(getattr(context, "bot_data", None)).discard(target_id)
 
     logger.info(
         "Admin %s revoked user %s (deleted=%s, cancelled_retries=%s, removed_media=%s)",
