@@ -35,19 +35,11 @@ from app.google_health.queries import compact_7d_nutrition_history, get_meal_con
 from app.i18n.service import I18nService
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.formatters import format_meal_preview, format_profile
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 
 def _make_settings(tmp_path: Path) -> Settings:
-    return Settings(
-        _env_file=None,
-        telegram_bot_token="123456:fake-token",
-        admin_telegram_user_id=100,
-        token_encryption_key=TEST_FERNET_KEY,
-        database_path=tmp_path / "health_coach.db",
-        media_cache_dir=tmp_path / "media_cache",
-        i18n_locales_dir=tmp_path / "locales",
-    )
+    return make_test_settings(tmp_path)
 
 
 def test_compact_7d_nutrition_history_formats_older_and_recent_days() -> None:

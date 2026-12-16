@@ -141,21 +141,11 @@ def build_telegram_application(
 async def run() -> None:
     """Validate startup configuration and run the Telegram bot alongside the OAuth server."""
     settings = get_settings()
-    if not settings.telegram_bot_token.get_secret_value():
-        raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured in .env.")
-    if settings.admin_telegram_user_id <= 0:
-        raise RuntimeError("ADMIN_TELEGRAM_USER_ID must be set to a positive Telegram user ID.")
-
-    encryption_key = settings.token_encryption_key.get_secret_value().strip()
-    if not encryption_key:
-        raise RuntimeError(
-            "TOKEN_ENCRYPTION_KEY is required in .env to encrypt database records at rest."
-        )
 
     i18n = I18nService(settings.i18n_locales_dir)
 
     try:
-        db = Database(settings.database_path, encryption_key)
+        db = Database(settings.database_path, settings.token_encryption_key.get_secret_value())
     except ValueError as exc:
         raise RuntimeError(str(exc)) from exc
     await db.init()

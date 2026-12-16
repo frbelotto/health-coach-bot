@@ -24,16 +24,13 @@ from app.telegram.callbacks import handle_callback_query
 from app.telegram.concurrency import TELEGRAM_CONCURRENT_UPDATES, USER_LOCKS_KEY, UserLockManager
 from app.telegram.handlers import cmd_today, handle_photo, handle_text
 from app.telegram.retry_queue import RetryQueueService
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 
 def _make_settings(tmp_path: Path) -> Settings:
-    return Settings(
-        telegram_bot_token="123456:test-token",
-        admin_telegram_user_id=100,
-        token_encryption_key=TEST_FERNET_KEY,
+    return make_test_settings(
+        tmp_path,
         database_path=tmp_path / "test.db",
-        media_cache_dir=tmp_path / "media_cache",
         i18n_locales_dir=tmp_path / "i18n" / "locales",
     )
 

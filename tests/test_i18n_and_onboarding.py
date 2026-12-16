@@ -34,21 +34,13 @@ from app.telegram.onboarding import (
     handle_onboarding_callback,
     handle_onboarding_message,
 )
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 
 def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
-    defaults: dict[str, object] = {
-        "_env_file": None,
-        "telegram_bot_token": "123456:fake-token",
-        "admin_telegram_user_id": 555,
-        "token_encryption_key": TEST_FERNET_KEY,
-        "database_path": tmp_path / "health_coach.db",
-        "media_cache_dir": tmp_path / "media_cache",
-        "i18n_locales_dir": tmp_path / "locales",
-    }
+    defaults: dict[str, object] = {"admin_telegram_user_id": 555}
     defaults.update(overrides)
-    return Settings(**defaults)  # type: ignore[arg-type]
+    return make_test_settings(tmp_path, **defaults)
 
 
 def _make_catalogs(

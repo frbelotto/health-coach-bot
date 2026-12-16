@@ -17,22 +17,17 @@ from app.i18n.service import I18nService
 from app.telegram.jobs import check_oauth_expiry_job, register_jobs, weekly_summary_dispatcher_job
 from app.telegram.media import cleanup_user_media_dir, user_media_dir
 from app.telegram.retry_queue import RetryQueueService
-from tests.conftest import TEST_FERNET_KEY
+from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
 
 def _make_settings(tmp_path: Path, *, expiry_alert: bool = False) -> Settings:
-    return Settings(
-        _env_file=None,
-        telegram_bot_token="123456:test",
-        admin_telegram_user_id=100,
+    return make_test_settings(
+        tmp_path,
         google_client_id="cid",
         google_client_secret="csec",
         google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
         oauth_testing_expiry_alert=expiry_alert,
-        token_encryption_key=TEST_FERNET_KEY,
         database_path=tmp_path / "test.db",
-        media_cache_dir=tmp_path / "media_cache",
-        i18n_locales_dir=tmp_path / "locales",
     )
 
 

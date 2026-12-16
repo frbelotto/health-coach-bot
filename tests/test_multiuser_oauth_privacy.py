@@ -15,21 +15,17 @@ from app.i18n.service import I18nService
 from app.oauth_server import create_oauth_app, exchange_code_for_tokens
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.handlers import cmd_auth, cmd_delete_data, cmd_disconnect
-from tests.conftest import TEST_FERNET_KEY
+from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
 
 def _make_settings(tmp_path: Path) -> Settings:
-    return Settings(
-        _env_file=None,
-        telegram_bot_token="123456:test-token",
+    return make_test_settings(
+        tmp_path,
         admin_telegram_user_id=111,
         google_client_id="client-id",
         google_client_secret="client-secret",
         google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
-        token_encryption_key=TEST_FERNET_KEY,
         database_path=tmp_path / "test.db",
-        media_cache_dir=tmp_path / "media_cache",
-        i18n_locales_dir=tmp_path / "locales",
     )
 
 

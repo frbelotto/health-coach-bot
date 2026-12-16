@@ -38,7 +38,7 @@ from app.i18n.service import I18nService
 from app.oauth_server import create_oauth_app
 from app.telegram.callbacks import _cleanup_media_files, handle_callback_query
 from app.telegram.formatters import format_daily_summary
-from tests.conftest import TEST_FERNET_KEY
+from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
 
 @pytest.mark.asyncio
@@ -46,11 +46,7 @@ async def test_oauth_callback_escapes_xss_and_sets_security_headers(tmp_path: Pa
     """Verify /oauth/callback escapes error query params and sets strict security headers."""
     db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
-    settings = Settings(
-        _env_file=None,
-        database_path=tmp_path / "test.db",
-        i18n_locales_dir=tmp_path / "locales",
-    )
+    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
     app = create_oauth_app(settings, db)
 
     transport = httpx2.ASGITransport(app=app)
@@ -181,12 +177,11 @@ async def test_partial_save_failure_rolls_back_created_entries_and_sanitizes_rep
         batch_delete=AsyncMock(),
     )
 
-    settings = Settings(
-        _env_file=None,
+    settings = make_test_settings(
+        tmp_path,
         admin_telegram_user_id=777,
         database_path=tmp_path / "test.db",
         media_cache_dir=tmp_path / "cache",
-        i18n_locales_dir=tmp_path / "locales",
     )
     i18n = I18nService(settings.i18n_locales_dir)
 
@@ -237,13 +232,11 @@ def test_telegram_app_registers_expected_commands_and_onboarding_gate(tmp_path: 
     from app.main import build_telegram_application
 
     db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
-    settings = Settings(
-        _env_file=None,
+    settings = make_test_settings(
+        tmp_path,
         telegram_bot_token="123456:fake-token-for-test",
         admin_telegram_user_id=555,
-        token_encryption_key=TEST_FERNET_KEY,
         database_path=tmp_path / "test.db",
-        i18n_locales_dir=tmp_path / "locales",
     )
     i18n = I18nService(settings.i18n_locales_dir)
     gh_client = GoogleHealthClient(settings, db, i18n=i18n)
@@ -276,12 +269,11 @@ def test_telegram_app_registers_expected_commands_and_onboarding_gate(tmp_path: 
 
 
 def _load_en_i18n(tmp_path: Path) -> tuple[Settings, I18nService]:
-    settings = Settings(
-        _env_file=None,
+    settings = make_test_settings(
+        tmp_path,
         admin_telegram_user_id=777,
         database_path=tmp_path / "test.db",
         media_cache_dir=tmp_path / "cache",
-        i18n_locales_dir=tmp_path / "locales",
     )
     i18n = I18nService(settings.i18n_locales_dir)
     return settings, i18n

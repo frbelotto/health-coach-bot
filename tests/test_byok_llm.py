@@ -22,12 +22,11 @@ from app.ai.providers import (
     mask_api_key,
     validate_provider_api_key,
 )
-from app.config import Settings
 from app.db import Database
 from app.i18n.service import I18nService
 from app.telegram.handlers import cmd_profile, handle_text
 from app.telegram.llm_setup import cmd_llm, handle_llm_callback, handle_llm_text_input
-from tests.conftest import TEST_FERNET_KEY
+from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
 
 @pytest.mark.parametrize(
@@ -85,13 +84,7 @@ async def test_llm_full_chat_flow_customize_reset_and_remove(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    settings = Settings(
-        _env_file=None,
-        admin_telegram_user_id=100,
-        token_encryption_key=TEST_FERNET_KEY,
-        database_path=tmp_path / "test.db",
-        i18n_locales_dir=tmp_path / "locales",
-    )
+    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)

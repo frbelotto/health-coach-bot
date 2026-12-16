@@ -24,23 +24,11 @@ from app.telegram.formatters import format_profile
 from app.telegram.handlers import cmd_profile, cmd_start, cmd_today, handle_text
 from app.telegram.llm_setup import handle_llm_callback, handle_llm_text_input
 from app.telegram.onboarding import get_user_onboarding_state, handle_onboarding_message
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 
 def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
-    defaults: dict[str, object] = {
-        "_env_file": None,
-        "telegram_bot_token": "123456:fake-token",
-        "admin_telegram_user_id": 100,
-        "token_encryption_key": TEST_FERNET_KEY,
-        "database_path": tmp_path / "health_coach.db",
-        "media_cache_dir": tmp_path / "media_cache",
-        "i18n_locales_dir": tmp_path / "locales",
-        "invite_ttl_days": 7,
-        "max_users": 100,
-    }
-    defaults.update(overrides)
-    return Settings(**defaults)  # type: ignore[arg-type]
+    return make_test_settings(tmp_path, **overrides)
 
 
 def _make_bot_mock() -> SimpleNamespace:
@@ -71,10 +59,13 @@ async def test_startup_fails_fast_without_encryption_key(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    settings = _make_settings(tmp_path, token_encryption_key="")
-    monkeypatch.setattr(main_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        main_module,
+        "get_settings",
+        lambda: make_test_settings(tmp_path, token_encryption_key=""),
+    )
 
-    with pytest.raises(RuntimeError, match="TOKEN_ENCRYPTION_KEY is required"):
+    with pytest.raises(ValidationError, match="TOKEN_ENCRYPTION_KEY is required"):
         await main_module.run()
 
 
@@ -861,16 +852,12 @@ async def test_oauth_state_cross_user_hijack_and_revoked_user_rejected(tmp_path:
 
     from app.oauth_server import create_oauth_app
 
-    settings = Settings(
-        _env_file=None,
-        telegram_bot_token="123456:test",
-        admin_telegram_user_id=100,
+    settings = make_test_settings(
+        tmp_path,
         google_client_id="cid",
         google_client_secret="csec",
         google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
-        token_encryption_key=TEST_FERNET_KEY,
         database_path=tmp_path / "test.db",
-        i18n_locales_dir=tmp_path / "locales",
     )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
@@ -905,7 +892,7 @@ async def test_account_not_linked_unsafe_redirect_uri_xss_blocked(tmp_path: Path
 
     db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
-    settings = Settings(_env_file=None, database_path=tmp_path / "test.db")
+    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
 
     def handler(_request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(
@@ -939,13 +926,7 @@ async def test_revoke_triggers_google_token_revocation(
     """Verify admin /revoke revokes the target member's Google OAuth token before DB purge."""
     from app.telegram.admin import cmd_revoke
 
-    settings = Settings(
-        _env_file=None,
-        admin_telegram_user_id=100,
-        token_encryption_key=TEST_FERNET_KEY,
-        database_path=tmp_path / "test.db",
-        media_cache_dir=tmp_path / "media_cache",
-    )
+    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -1018,14 +999,7 @@ async def test_revoke_and_delete_data_cancel_only_target_user_retries_and_media(
     from app.telegram.media import user_media_dir
     from app.telegram.retry_queue import RetryQueueService
 
-    settings = Settings(
-        _env_file=None,
-        admin_telegram_user_id=100,
-        token_encryption_key=TEST_FERNET_KEY,
-        database_path=tmp_path / "test.db",
-        media_cache_dir=tmp_path / "media_cache",
-        i18n_locales_dir=tmp_path / "locales",
-    )
+    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
