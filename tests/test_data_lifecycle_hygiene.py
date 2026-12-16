@@ -24,21 +24,13 @@ from app.telegram.handlers import handle_photo, handle_text
 from app.telegram.jobs import cleanup_stale_media_job
 from app.telegram.media import user_media_dir
 from app.telegram.retry_queue import RetryQueueService, RetryTaskStatus
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 
 def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
-    defaults: dict[str, object] = {
-        "_env_file": None,
-        "telegram_bot_token": "123456:test-token",
-        "admin_telegram_user_id": 100,
-        "token_encryption_key": TEST_FERNET_KEY,
-        "database_path": tmp_path / "test.db",
-        "media_cache_dir": tmp_path / "media_cache",
-        "i18n_locales_dir": tmp_path / "locales",
-    }
+    defaults: dict[str, object] = {"database_path": tmp_path / "test.db"}
     defaults.update(overrides)
-    return Settings(**defaults)  # type: ignore[arg-type]
+    return make_test_settings(tmp_path, **defaults)
 
 
 def _make_jpeg_bytes() -> bytes:
@@ -673,14 +665,14 @@ async def test_undo_callback_returns_undo_expired_on_missing_undone_or_idor_and_
 
 def test_settings_undo_retention_days_bounds_and_i18n_key() -> None:
     """Validate Settings.undo_retention_days defaults/bounds and callbacks.undo_expired in messages.json."""
-    default_cfg = Settings(_env_file=None)
+    default_cfg = make_test_settings()
     assert default_cfg.undo_retention_days == 7
-    assert Settings(_env_file=None, undo_retention_days=1).undo_retention_days == 1
-    assert Settings(_env_file=None, undo_retention_days=90).undo_retention_days == 90
+    assert make_test_settings(undo_retention_days=1).undo_retention_days == 1
+    assert make_test_settings(undo_retention_days=90).undo_retention_days == 90
 
     for bad_val in (0, 91):
         with pytest.raises(ValidationError):
-            Settings(_env_file=None, undo_retention_days=bad_val)
+            make_test_settings(undo_retention_days=bad_val)
 
     messages = json.loads((TEMPLATES_DIR / "messages.json").read_text(encoding="utf-8"))
     assert "callbacks.undo_expired" in messages

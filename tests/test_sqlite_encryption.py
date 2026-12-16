@@ -11,7 +11,6 @@ from unittest.mock import AsyncMock
 import aiosqlite
 import pytest
 from cryptography.fernet import Fernet
-from pydantic import SecretStr
 
 from app.ai.providers import AllowedProvider, UserLLMConfig
 from app.config import Settings
@@ -20,7 +19,7 @@ from app.i18n.service import I18nService
 from app.main import _handle_telegram_error
 from app.telegram.admin import cmd_invite, cmd_revoke, cmd_users
 from app.telegram.callbacks import handle_callback_query
-from tests.conftest import TEST_FERNET_KEY
+from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -29,17 +28,12 @@ def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     defaults: dict[str, object] = {
-        "telegram_bot_token": SecretStr("123456:TEST_TOKEN"),
-        "admin_telegram_user_id": 100,
-        "token_encryption_key": SecretStr(TEST_FERNET_KEY),
-        "google_client_id": "test-client-id",
-        "google_client_secret": SecretStr("test-client-secret"),
+        "telegram_bot_token": "123456:TEST_TOKEN",
         "database_path": data_dir / "health_coach.db",
         "media_cache_dir": data_dir / "media_cache",
-        "i18n_locales_dir": tmp_path / "locales",
     }
     defaults.update(overrides)
-    return Settings(**defaults)
+    return make_test_settings(tmp_path, **defaults)
 
 
 def _scan_db_files_for_markers(db_path: Path, markers: list[str]) -> dict[str, list[str]]:

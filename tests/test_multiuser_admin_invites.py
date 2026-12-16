@@ -24,23 +24,11 @@ from app.telegram.admin import (
 from app.telegram.handlers import cmd_start
 from app.telegram.onboarding import handle_onboarding_message
 from app.telegram.retry_queue import RetryQueueService
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 
 def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
-    defaults: dict[str, object] = {
-        "_env_file": None,
-        "telegram_bot_token": "123456:fake-token",
-        "admin_telegram_user_id": 100,
-        "token_encryption_key": TEST_FERNET_KEY,
-        "database_path": tmp_path / "health_coach.db",
-        "media_cache_dir": tmp_path / "media_cache",
-        "i18n_locales_dir": tmp_path / "locales",
-        "invite_ttl_days": 7,
-        "max_users": 100,
-    }
-    defaults.update(overrides)
-    return Settings(**defaults)  # type: ignore[arg-type]
+    return make_test_settings(tmp_path, **overrides)
 
 
 def _make_bot_mock() -> SimpleNamespace:

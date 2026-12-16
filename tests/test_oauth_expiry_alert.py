@@ -7,11 +7,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.config import Settings
 from app.db import Database
 from app.i18n.service import I18nService
 from app.telegram.jobs import check_oauth_expiry_job
-from tests.conftest import TEST_FERNET_KEY
+from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
 
 @pytest.mark.asyncio
@@ -46,13 +45,12 @@ async def test_oauth_expiry_alert_fires_on_day_6_once(tmp_path: Path) -> None:
         await conn.execute("UPDATE oauth_tokens SET refresh_issued_at = ?", (six_days_ago,))
         await conn.commit()
 
-    settings = Settings(
-        _env_file=None,
+    settings = make_test_settings(
+        tmp_path,
         admin_telegram_user_id=777,
         google_client_id="client-id",
         oauth_testing_expiry_alert=True,
         database_path=tmp_path / "test.db",
-        i18n_locales_dir=tmp_path / "locales",
     )
     i18n = I18nService(settings.i18n_locales_dir)
     bot_mock = SimpleNamespace(send_message=AsyncMock())

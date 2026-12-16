@@ -1,8 +1,35 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Annotated
 
-from pydantic import Field, SecretStr
+from cryptography.fernet import Fernet
+from pydantic import AfterValidator, Field, SecretStr, StringConstraints
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _strip_non_empty_secret(value: SecretStr) -> SecretStr:
+    cleaned = value.get_secret_value().strip()
+    if not cleaned:
+        raise ValueError("Must not be empty.")
+    return SecretStr(cleaned)
+
+
+def _validate_fernet_key(value: SecretStr) -> SecretStr:
+    cleaned = value.get_secret_value().strip()
+    if not cleaned:
+        raise ValueError("TOKEN_ENCRYPTION_KEY is required and must be a valid Fernet key.")
+    try:
+        Fernet(cleaned.encode("utf-8"))
+    except (ValueError, TypeError):
+        raise ValueError(
+            "TOKEN_ENCRYPTION_KEY is invalid; generate one with Fernet.generate_key()."
+        ) from None
+    return SecretStr(cleaned)
+
+
+NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+NonEmptySecretStr = Annotated[SecretStr, AfterValidator(_strip_non_empty_secret)]
+FernetKey = Annotated[SecretStr, AfterValidator(_validate_fernet_key)]
 
 
 class Settings(BaseSettings):
@@ -13,26 +40,29 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         hide_input_in_errors=True,
+        frozen=True,
     )
 
     # Telegram
-    telegram_bot_token: SecretStr = Field(
-        default=SecretStr(""),
+    telegram_bot_token: NonEmptySecretStr = Field(
         description="Bot token generated via @BotFather",
     )
     admin_telegram_user_id: int = Field(
-        default=0,
+        gt=0,
         description="Numeric Telegram ID of the bot administrator",
     )
 
     # Google Cloud OAuth 2.0 (Google Health API v4)
-    google_client_id: str = Field(default="")
-    google_client_secret: SecretStr = Field(default=SecretStr(""))
+    google_client_id: NonEmptyStr = Field(
+        description="Google Cloud OAuth 2.0 Web Client ID",
+    )
+    google_client_secret: NonEmptySecretStr = Field(
+        description="Google Cloud OAuth 2.0 Web Client Secret",
+    )
     google_redirect_uri: str = Field(default="http://127.0.0.1:8080/oauth/callback")
 
     # Security & Persistence
-    token_encryption_key: SecretStr = Field(
-        default=SecretStr(""),
+    token_encryption_key: FernetKey = Field(
         description="Mandatory Fernet key to encrypt OAuth tokens and BYOK API keys at rest in SQLite",
     )
     database_path: Path = Field(default=Path("data/health_coach.db"))
@@ -41,7 +71,7 @@ class Settings(BaseSettings):
 
     # Local OAuth Server
     oauth_host: str = Field(default="127.0.0.1")
-    oauth_port: int = Field(default=8080)
+    oauth_port: int = Field(default=8080, ge=1, le=65535)
 
     # Scheduling & Multi-user Invites
     oauth_testing_expiry_alert: bool = Field(

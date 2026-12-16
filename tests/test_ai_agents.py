@@ -35,7 +35,7 @@ from app.google_health.models import (
 )
 from app.i18n.service import I18nService
 from app.telegram.formatters import format_meal_preview
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 
 def test_build_model_uses_fallback_when_configured() -> None:
@@ -109,8 +109,8 @@ async def test_coach_agent_persists_short_memory(tmp_path: Path) -> None:
     db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(12345)
-    settings = Settings(
-        _env_file=None,
+    settings = make_test_settings(
+        tmp_path,
         database_path=tmp_path / "test.db",
         coach_history_limit=6,
     )
@@ -138,11 +138,9 @@ async def test_coach_agent_persists_short_memory(tmp_path: Path) -> None:
 
 
 def _test_settings(tmp_path: Path, **extra: object) -> Settings:
-    return Settings(
-        _env_file=None,
-        database_path=tmp_path / "test.db",
-        **extra,  # type: ignore[arg-type]
-    )
+    defaults: dict[str, object] = {"database_path": tmp_path / "test.db"}
+    defaults.update(extra)
+    return make_test_settings(tmp_path, **defaults)
 
 
 def test_format_meal_coach_context_builds_profile_and_today_snapshot() -> None:

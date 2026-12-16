@@ -17,11 +17,10 @@ from app.ai.coach import CoachDeps, create_coach_agent, generate_weekly_summary_
 from app.ai.factory import ModelRole, _should_fallback_on_exception, build_model
 from app.ai.providers import AllowedProvider, UserLLMConfig
 from app.ai.router import create_router_agent
-from app.config import Settings
 from app.db import Database
 from app.google_health.models import WeeklyHealthSummary
 from app.i18n.translator import create_catalog_translator_agent, create_onboarding_parser_agent
-from tests.conftest import TEST_FERNET_KEY
+from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
 
 def test_build_model_routes_each_role_without_mutating_os_environ(
@@ -117,12 +116,7 @@ async def test_generate_weekly_summary_uses_coach_role_with_preloaded_summary(
     await db.ensure_admin_user(100)
 
     cfg = UserLLMConfig.from_preset(AllowedProvider.GOOGLE, "AIzaUserSpecificKey12345")
-    settings = Settings(
-        _env_file=None,
-        admin_telegram_user_id=100,
-        token_encryption_key=TEST_FERNET_KEY,
-        database_path=tmp_path / "test.db",
-    )
+    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
     deps = CoachDeps(
         settings=settings,
         llm_config=cfg,

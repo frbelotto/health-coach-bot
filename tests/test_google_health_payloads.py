@@ -9,7 +9,6 @@ from zoneinfo import ZoneInfo
 import httpx2
 import pytest
 
-from app.config import Settings
 from app.db import Database
 from app.google_health.client import GoogleHealthClient
 from app.google_health.models import (
@@ -23,7 +22,7 @@ from app.google_health.queries import (
     get_today_meal_context,
 )
 from app.oauth_server import GOOGLE_HEALTH_SCOPES
-from tests.conftest import TEST_FERNET_KEY
+from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
 
 def test_build_nutrition_log_payload_formats_offsets_and_nutrients_in_grams() -> None:
@@ -180,7 +179,7 @@ async def test_client_create_delete_and_range_summary(tmp_path: Path) -> None:
 
     transport = httpx2.MockTransport(handler)
     async with httpx2.AsyncClient(transport=transport) as http_client:
-        settings = Settings(_env_file=None, database_path=tmp_path / "test.db")
+        settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
         gh = GoogleHealthClient(settings, db, http_client=http_client).for_user(777)
 
         created_name = await gh.create_nutrition_log({"nutritionLog": {}})
@@ -265,7 +264,7 @@ async def test_client_pagination_for_daily_rollup_and_reconcile(tmp_path: Path) 
     tz = ZoneInfo("America/Sao_Paulo")
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
         gh = GoogleHealthClient(
-            Settings(_env_file=None, database_path=tmp_path / "test.db"),
+            make_test_settings(tmp_path, database_path=tmp_path / "test.db"),
             db,
             http_client=http_client,
         ).for_user(777)
@@ -494,7 +493,7 @@ async def test_full_v4_daily_and_range_aggregation_and_body_snapshot(tmp_path: P
     tz = ZoneInfo("America/Sao_Paulo")
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
         gh = GoogleHealthClient(
-            Settings(_env_file=None, database_path=tmp_path / "test.db"),
+            make_test_settings(tmp_path, database_path=tmp_path / "test.db"),
             db,
             http_client=http_client,
         ).for_user(777)
@@ -628,7 +627,7 @@ async def test_graceful_403_degradation_and_lightweight_meal_context(tmp_path: P
     tz = ZoneInfo("America/Sao_Paulo")
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
         gh = GoogleHealthClient(
-            Settings(_env_file=None, database_path=tmp_path / "test.db"),
+            make_test_settings(tmp_path, database_path=tmp_path / "test.db"),
             db,
             http_client=http_client,
         ).for_user(777)
@@ -661,7 +660,7 @@ async def test_graceful_403_degradation_and_lightweight_meal_context(tmp_path: P
     unauth_db = Database(tmp_path / "unauth.db", encryption_key=TEST_FERNET_KEY)
     await unauth_db.init()
     unauth_gh = GoogleHealthClient(
-        Settings(_env_file=None, database_path=tmp_path / "unauth.db"), unauth_db
+        make_test_settings(tmp_path, database_path=tmp_path / "unauth.db"), unauth_db
     )
     try:
         assert (

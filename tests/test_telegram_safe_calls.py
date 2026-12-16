@@ -20,16 +20,14 @@ from app.telegram.callbacks import handle_callback_query
 from app.telegram.handlers import handle_text
 from app.telegram.onboarding import get_user_onboarding_state, handle_onboarding_callback
 from app.telegram.retry_queue import RetryQueueService
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 
 def _make_settings(tmp_path: Path) -> Settings:
-    return Settings(
-        telegram_bot_token="123456:test-token",
+    return make_test_settings(
+        tmp_path,
         admin_telegram_user_id=555,
-        token_encryption_key=TEST_FERNET_KEY,
         database_path=tmp_path / "test.db",
-        media_cache_dir=tmp_path / "media_cache",
         i18n_locales_dir=tmp_path / "i18n" / "locales",
     )
 
@@ -215,14 +213,12 @@ async def test_run_raises_runtime_error_when_updater_is_none(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    settings = Settings(
-        _env_file=None,
+    settings = make_test_settings(
+        tmp_path,
         telegram_bot_token="123:token",
         admin_telegram_user_id=777,
-        token_encryption_key=TEST_FERNET_KEY,
         database_path=tmp_path / "test.db",
         media_cache_dir=tmp_path / "media",
-        i18n_locales_dir=tmp_path / "locales",
     )
     fake_app = SimpleNamespace(
         updater=None,

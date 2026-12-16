@@ -34,7 +34,7 @@ from app.google_health.models import MealType
 from app.i18n.service import I18nService, _is_valid_telegram_html, _validate_catalog
 from app.telegram.handlers import cmd_barcode, handle_image_document, handle_photo
 from app.telegram.retry_queue import html_to_plain_text
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 
 def _make_ean13_png_bytes(code: str = "7891000100103") -> bytes:
@@ -56,16 +56,7 @@ def _make_blank_png_bytes() -> bytes:
 
 
 def _make_settings(tmp_path: Path) -> Settings:
-    return Settings(
-        _env_file=None,
-        telegram_bot_token="123456:fake-token",
-        admin_telegram_user_id=555,
-        token_encryption_key=TEST_FERNET_KEY,
-        gemini_api_key="test-key",
-        database_path=tmp_path / "health_coach.db",
-        media_cache_dir=tmp_path / "media_cache",
-        i18n_locales_dir=tmp_path / "locales",
-    )
+    return make_test_settings(tmp_path, admin_telegram_user_id=555)
 
 
 def _sample_product(*, is_beverage: bool = False) -> BarcodeProduct:
