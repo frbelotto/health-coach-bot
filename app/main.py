@@ -23,6 +23,11 @@ from app.i18n.service import I18nService
 from app.oauth_server import create_oauth_app
 from app.telegram.admin import cmd_announce, cmd_invite, cmd_revoke, cmd_users
 from app.telegram.callbacks import handle_callback_query
+from app.telegram.concurrency import (
+    TELEGRAM_CONCURRENT_UPDATES,
+    USER_LOCKS_KEY,
+    UserLockManager,
+)
 from app.telegram.handlers import (
     cmd_auth,
     cmd_barcode,
@@ -88,13 +93,20 @@ def build_telegram_application(
     i18n: I18nService,
 ) -> Application:
     """Build and configure the python-telegram-bot Application with onboarding gate, handlers, and jobs."""
-    app = Application.builder().token(settings.telegram_bot_token.get_secret_value()).build()
+    app = (
+        Application.builder()
+        .token(settings.telegram_bot_token.get_secret_value())
+        .concurrent_updates(TELEGRAM_CONCURRENT_UPDATES)
+        .build()
+    )
+    user_locks = UserLockManager()
     app.bot_data["settings"] = settings
     app.bot_data["db"] = db
     app.bot_data["gh_client"] = gh_client
     app.bot_data["i18n"] = i18n
     app.bot_data["invite_guide"] = InviteGuideService(settings.i18n_locales_dir)
-    app.bot_data["retry_queue"] = RetryQueueService()
+    app.bot_data[USER_LOCKS_KEY] = user_locks
+    app.bot_data["retry_queue"] = RetryQueueService(user_locks=user_locks)
 
     # Group -1: blocking initial onboarding and post-rebuild locale regeneration gate
     app.add_handler(MessageHandler(filters.ALL, handle_onboarding_message), group=-1)

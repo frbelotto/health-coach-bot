@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import html
 import logging
 import random
-import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -14,10 +12,23 @@ from enum import StrEnum
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.error import BadRequest
 
 from app.ai.errors import AIErrorAction, AIErrorKind, classify_ai_error, format_delay_label
 from app.i18n.service import I18nService, UserI18nView
+from app.telegram.concurrency import UserLockManager
+from app.telegram.progress import (
+    ProgressTracker,
+    keep_typing,
+)
+from app.telegram.progress import (
+    edit_message_safe as edit_message_safe,
+)
+from app.telegram.progress import (
+    html_to_plain_text as html_to_plain_text,
+)
+from app.telegram.progress import (
+    send_message_safe as send_message_safe,
+)
 
 I18nLike = I18nService | UserI18nView
 
@@ -32,89 +43,35 @@ AI_RETRY_MAX_CONCURRENCY: int = 3
 
 RetryOperation = Callable[[bool], Awaitable[str | None]]
 
-_A_TAG_RE = re.compile(
-    r"""<a\s+href=(["'])([^"']+)\1[^>]*>(.*?)</a>""",
-    re.IGNORECASE | re.DOTALL,
-)
-_ANY_TAG_RE = re.compile(r"<[^>]+>")
 
-
-def html_to_plain_text(html_text: str) -> str:
-    """Convert Telegram HTML into readable plain text while preserving link URLs."""
-    return html.unescape(_ANY_TAG_RE.sub("", _A_TAG_RE.sub(r"\3 (\2)", html_text)))
-
-
-async def send_message_safe(
+async def _replace_or_send_notice(
     bot: Any,
     *,
     chat_id: int,
+    status_message_id: int | None,
     text: str,
+    reply_to_message_id: int | None,
     parse_mode: str | None = None,
-    reply_to_message_id: int | None = None,
-    reply_markup: Any = None,
-) -> Any:
-    """Send a Telegram message with safe fallback for deleted reply targets and malformed HTML."""
-    kwargs: dict[str, Any] = {"chat_id": chat_id, "text": text}
-    if parse_mode:
-        kwargs["parse_mode"] = parse_mode
-    if reply_to_message_id is not None:
-        kwargs["reply_to_message_id"] = reply_to_message_id
-    if reply_markup is not None:
-        kwargs["reply_markup"] = reply_markup
-
-    for attempt in range(2):
-        try:
-            return await bot.send_message(**kwargs)
-        except BadRequest as exc:
-            err = str(exc).lower()
-            if "reply_to_message_id" in kwargs and (
-                "reply" in err or "message to be replied" in err
-            ):
-                kwargs.pop("reply_to_message_id", None)
-                continue
-            if kwargs.get("parse_mode") == "HTML" and attempt == 0:
-                logger.warning(
-                    "Telegram rejected HTML message (%s); falling back to plain text.", exc
-                )
-                kwargs["text"] = html_to_plain_text(text)
-                kwargs.pop("parse_mode", None)
-                continue
-            raise
-    return None
-
-
-async def edit_message_safe(
-    bot: Any,
-    *,
-    chat_id: int,
-    message_id: int,
-    text: str,
-    parse_mode: str | None = None,
-    reply_markup: Any = None,
-) -> bool:
-    """Edit a Telegram message safely, falling back to plain text and ignoring benign errors."""
-    kwargs: dict[str, Any] = {
-        "chat_id": chat_id,
-        "message_id": message_id,
-        "text": text,
-        "reply_markup": reply_markup,
-    }
-    if parse_mode:
-        kwargs["parse_mode"] = parse_mode
-    try:
-        await bot.edit_message_text(**kwargs)
-        return True
-    except BadRequest as exc:
-        if parse_mode == "HTML":
-            try:
-                kwargs["text"] = html_to_plain_text(text)
-                kwargs.pop("parse_mode", None)
-                await bot.edit_message_text(**kwargs)
-                return True
-            except BadRequest:
-                return False
-        logger.debug("Ignoring benign Telegram edit failure for message %s: %s", message_id, exc)
-        return False
+) -> None:
+    """Edit an existing progress bubble in-place, falling back to sending a new message."""
+    if status_message_id is not None:
+        edited = await edit_message_safe(
+            bot,
+            chat_id=chat_id,
+            message_id=status_message_id,
+            text=text,
+            parse_mode=parse_mode,
+            reply_markup=None,
+        )
+        if edited:
+            return
+    await send_message_safe(
+        bot,
+        chat_id=chat_id,
+        text=text,
+        parse_mode=parse_mode,
+        reply_to_message_id=reply_to_message_id,
+    )
 
 
 class RetryTaskStatus(StrEnum):
@@ -182,6 +139,7 @@ class RetryQueueService:
         manual_ttl_hours: int = AI_RETRY_MANUAL_TTL_HOURS,
         max_concurrency: int = AI_RETRY_MAX_CONCURRENCY,
         rng: random.Random | None = None,
+        user_locks: UserLockManager | None = None,
     ) -> None:
         self.retry_delays = retry_delays
         self.jitter_ratio = jitter_ratio
@@ -190,11 +148,8 @@ class RetryQueueService:
         self.manual_ttl_hours = manual_ttl_hours
         self._rng = rng or random.Random()
         self._tasks: dict[str, RetryTask] = {}
-        self._user_locks: dict[int, asyncio.Lock] = {}
+        self.user_locks: UserLockManager = user_locks or UserLockManager()
         self._semaphore = asyncio.Semaphore(max_concurrency)
-
-    def _get_user_lock(self, user_id: int) -> asyncio.Lock:
-        return self._user_locks.setdefault(user_id, asyncio.Lock())
 
     def _compute_delay(self, base_seconds: int) -> float:
         if base_seconds <= 0:
@@ -284,9 +239,7 @@ class RetryQueueService:
             task = self._tasks.pop(tid)
             task.status = RetryTaskStatus.CANCELLED
             self._release(task)
-        lock = self._user_locks.get(telegram_user_id)
-        if lock is not None and not lock.locked():
-            self._user_locks.pop(telegram_user_id, None)
+        self.user_locks.discard(telegram_user_id)
         return len(target_ids)
 
     def purge_expired_manual_tasks(self, *, now: datetime | None = None) -> list[RetryTask]:
@@ -403,11 +356,17 @@ class RetryQueueService:
         original_message_id: int | None = None,
         dedup_key: str | None = None,
         draft_id: int | None = None,
+        progress: ProgressTracker | None = None,
     ) -> bool:
         """Run an AI operation once and enqueue automatic/manual recovery on transient failures.
 
-        Returns True if the initial call succeeded, False if queued/notified, and re-raises
-        permanent errors untouched.
+        Intent:
+            Execute the initial AI operation and, on recoverable errors, adopt any
+            active progress bubble into a retry status card without duplicate messages.
+
+        Constraints:
+            - Permanent failures re-raise untouched so the caller cleans up progress.
+            - Returns True if the initial call succeeded, False if queued/notified.
         """
         try:
             await operation(False)
@@ -425,15 +384,18 @@ class RetryQueueService:
                 classification.log_summary,
             )
 
+            initial_status_id = await progress.handoff() if progress is not None else None
+
             if dedup_key and any(
                 t.telegram_user_id == telegram_user_id
                 and t.dedup_key == dedup_key
                 and t.status in _ACTIVE_STATUSES
                 for t in self._tasks.values()
             ):
-                await send_message_safe(
+                await _replace_or_send_notice(
                     bot,
                     chat_id=chat_id,
+                    status_message_id=initial_status_id,
                     text=i18n.msg("ai_retry.already_queued"),
                     reply_to_message_id=original_message_id,
                 )
@@ -443,9 +405,10 @@ class RetryQueueService:
                 if not await self._evict_oldest_manual(
                     bot=bot, i18n=i18n, telegram_user_id=telegram_user_id
                 ):
-                    await send_message_safe(
+                    await _replace_or_send_notice(
                         bot,
                         chat_id=chat_id,
+                        status_message_id=initial_status_id,
                         text=i18n.msg("ai_retry.queue_full"),
                         reply_to_message_id=original_message_id,
                     )
@@ -453,9 +416,10 @@ class RetryQueueService:
 
             if self.active_count_global() >= self.max_global_pending:
                 if not await self._evict_oldest_manual(bot=bot, i18n=i18n):
-                    await send_message_safe(
+                    await _replace_or_send_notice(
                         bot,
                         chat_id=chat_id,
+                        status_message_id=initial_status_id,
                         text=i18n.msg("ai_retry.queue_full"),
                         reply_to_message_id=original_message_id,
                     )
@@ -475,6 +439,7 @@ class RetryQueueService:
                 operation=operation,
                 dedup_key=dedup_key,
                 draft_id=draft_id,
+                status_message_id=initial_status_id,
                 status=initial_status,
             )
             reason_text = i18n.msg(f"ai_retry.reason.{classification.kind}")
@@ -533,7 +498,7 @@ class RetryQueueService:
         ):
             return
 
-        async with self._get_user_lock(task.telegram_user_id), self._semaphore:
+        async with self.user_locks.acquire(task.telegram_user_id), self._semaphore:
             task = self._tasks.get(task_id)
             if (
                 not task
@@ -563,8 +528,23 @@ class RetryQueueService:
             )
             started = time.monotonic()
 
+            if not manual_trigger:
+                await self._notify_status(
+                    task,
+                    bot=bot,
+                    i18n=i18n,
+                    text=i18n.msg(
+                        "ai_retry.retrying_attempt",
+                        attempt=task.attempt_count + 1,
+                        max_attempts=len(self.retry_delays),
+                    ),
+                    parse_mode=None,
+                    with_keyboard=False,
+                )
+
             try:
-                outcome = await task.operation(True)
+                async with keep_typing(bot, task.chat_id):
+                    outcome = await task.operation(True)
             except Exception as exc:
                 await self._handle_retry_exception(
                     task,
@@ -616,6 +596,8 @@ class RetryQueueService:
         i18n: I18nService,
         manual_trigger: bool,
     ) -> None:
+        if task.task_id not in self._tasks or task.status != RetryTaskStatus.PROCESSING:
+            return
         classification = classify_ai_error(exc)
         task.updated_at = datetime.now(UTC)
 
@@ -668,6 +650,19 @@ class RetryQueueService:
                     job_queue=job_queue,
                     delay_seconds=self._compute_delay(next_delay),
                     i18n=i18n,
+                )
+                await self._notify_status(
+                    task,
+                    bot=bot,
+                    i18n=i18n,
+                    text=i18n.msg(
+                        "ai_retry.retry_failed_rescheduled",
+                        attempt=task.attempt_count,
+                        max_attempts=len(self.retry_delays),
+                        reason=i18n.msg(f"ai_retry.reason.{classification.kind}"),
+                        next_delay=format_delay_label(next_delay),
+                    ),
+                    with_keyboard=True,
                 )
                 return
 

@@ -34,6 +34,7 @@ from app.telegram.announcements import (
     AdminAnnouncementDraft,
     broadcast_admin_announcement,
 )
+from app.telegram.concurrency import get_user_locks
 from app.telegram.formatters import (
     format_coach_style_menu,
     format_meal_preview,
@@ -254,6 +255,24 @@ async def _rollback_created_entries(
     return rollback_ok
 
 
+def _needs_user_lock(action: str, target: str) -> bool:
+    """Return True when a callback action mutates per-user state and requires serialization."""
+    if action in ("save", "cancel", "toggle", "undo"):
+        return True
+    if action == "deldata" and target == "confirm":
+        return True
+    if action == "prof":
+        return target in (
+            "strategy",
+            "persona_custom",
+            "toggle_history",
+            "toggle_heni",
+            "toggle_weekly",
+            "lang_tz",
+        ) or target.startswith(("persona:", "wday:", "whour:"))
+    return False
+
+
 async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle inline button callbacks for meal drafts (toggle, cancel, save) and undo."""
     query = update.callback_query
@@ -273,17 +292,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return
 
-    i18n: UserI18nView | I18nService = i18n_service.for_user(
-        active_user.language_code,
-        language_name=active_user.language_name,
-        iana_timezone=active_user.iana_timezone,
-    )
-    gh_client: GoogleHealthClient | ScopedGoogleHealthClient | None = (
-        raw_gh.for_user(user.id, i18n.language_code)
-        if raw_gh is not None and hasattr(raw_gh, "for_user")
-        else raw_gh
-    )
-
     if query.data.startswith("llm:"):
         from app.telegram.llm_setup import handle_llm_callback
 
@@ -293,6 +301,81 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     await answer_callback_safe(query)
     action, _, target = query.data.partition(":")
     logger.info("Callback action=%s target=%s (user=%s)", action, target, user.id)
+
+    if _needs_user_lock(action, target):
+        async with get_user_locks(context.bot_data).acquire(user.id):
+            refreshed = await db.get_user(user.id)
+            if refreshed is None:
+                return
+            active_user = refreshed
+            i18n: UserI18nView | I18nService = i18n_service.for_user(
+                active_user.language_code,
+                language_name=active_user.language_name,
+                iana_timezone=active_user.iana_timezone,
+            )
+            gh_client: GoogleHealthClient | ScopedGoogleHealthClient | None = (
+                raw_gh.for_user(user.id, i18n.language_code)
+                if raw_gh is not None and hasattr(raw_gh, "for_user")
+                else raw_gh
+            )
+            await _dispatch_callback_action(
+                update=update,
+                context=context,
+                query=query,
+                action=action,
+                target=target,
+                user=user,
+                active_user=active_user,
+                settings=settings,
+                db=db,
+                gh_client=gh_client,
+                raw_gh=raw_gh,
+                i18n=i18n,
+            )
+        return
+
+    i18n = i18n_service.for_user(
+        active_user.language_code,
+        language_name=active_user.language_name,
+        iana_timezone=active_user.iana_timezone,
+    )
+    gh_client = (
+        raw_gh.for_user(user.id, i18n.language_code)
+        if raw_gh is not None and hasattr(raw_gh, "for_user")
+        else raw_gh
+    )
+    await _dispatch_callback_action(
+        update=update,
+        context=context,
+        query=query,
+        action=action,
+        target=target,
+        user=user,
+        active_user=active_user,
+        settings=settings,
+        db=db,
+        gh_client=gh_client,
+        raw_gh=raw_gh,
+        i18n=i18n,
+    )
+
+
+async def _dispatch_callback_action(
+    *,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    query: Any,
+    action: str,
+    target: str,
+    user: Any,
+    active_user: UserRecord,
+    settings: Settings,
+    db: Database,
+    gh_client: GoogleHealthClient | ScopedGoogleHealthClient | None,
+    raw_gh: GoogleHealthClient | None,
+    i18n: UserI18nView | I18nService,
+) -> None:
+    """Execute a parsed inline callback action after authorization and optional user locking."""
 
     if action == "privacy" and target == "accept":
         await db.mark_privacy_accepted(user.id)
@@ -324,6 +407,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 "onboarding_states",
                 "llm_setup_states",
                 "lang_tz_states",
+                "barcode_pending",
             ):
                 state_map = context.bot_data.get(state_key)
                 if isinstance(state_map, dict):
@@ -508,13 +592,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 _execute_ai_flow,
                 _reply_text_for_flow,
                 _scope_gh_client,
-                send_typing_safe,
             )
-
-            if query.message and getattr(query.message, "chat", None) is not None:
-                await send_typing_safe(query.message.chat)
-            if query.message is not None:
-                await query.message.reply_text(i18n.msg("strategy.running"))
 
             deps = CoachDeps(
                 settings=settings,
@@ -542,6 +620,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 error_msg_key="strategy.error",
                 log_msg="Error running Strategy & Reality Check",
                 dedup_key="strategy_plan",
+                progress_text=i18n.msg("strategy.running"),
             )
             return
         if target == "toggle_weekly":

@@ -23,6 +23,7 @@ from app.ai.providers import AllowedProvider, UserLLMConfig
 
 logger = logging.getLogger(__name__)
 INVITE_TOKEN_PURGE_DAYS = 30
+SQLITE_BUSY_TIMEOUT_MS = 5000
 _SQLITE_DELETE_CHUNK_SIZE = 500
 _FERNET_PREFIX = "fernet:"
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -324,8 +325,9 @@ class Database:
     async def _connect(self) -> AsyncIterator[aiosqlite.Connection]:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         _restrict_path_permissions(self.db_path.parent, 0o700)
-        async with aiosqlite.connect(self.db_path) as conn:
+        async with aiosqlite.connect(self.db_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0) as conn:
             conn.row_factory = aiosqlite.Row
+            await conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS};")
             await conn.execute("PRAGMA journal_mode=WAL;")
             await conn.execute("PRAGMA foreign_keys=ON;")
             await conn.execute("PRAGMA secure_delete = ON;")

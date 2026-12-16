@@ -24,13 +24,14 @@ from app.telegram.admin import (
     sync_user_commands,
 )
 from app.telegram.callbacks import CUSTOM_PERSONA_STATES_KEY, answer_callback_safe
-from app.telegram.handlers import build_start_welcome_html, send_typing_safe
+from app.telegram.handlers import build_start_welcome_html
 from app.telegram.llm_setup import (
     build_provider_selection_keyboard,
     handle_llm_callback,
     handle_llm_text_input,
     has_active_llm_setup_state,
 )
+from app.telegram.progress import ProgressTracker, keep_typing
 
 logger = logging.getLogger(__name__)
 
@@ -193,8 +194,15 @@ async def _sync_user_commands_if_stale(
 async def resolve_user_i18n(
     context: ContextTypes.DEFAULT_TYPE,
     user: UserRecord,
+    *,
+    update: Update | None = None,
 ) -> UserI18nView:
-    """Resolve a user's localized UI view, regenerating ephemeral locales lazily if needed."""
+    """Resolve a user's localized UI view, regenerating ephemeral locales lazily if needed.
+
+    Intent:
+        Serve cached locales without overhead while showing a temporary silent
+        progress bubble whenever a cold non-English locale triggers LLM translation.
+    """
     i18n: I18nService = context.bot_data["i18n"]
     if not user.language_code:
         return i18n.for_user("en-US", iana_timezone=user.iana_timezone)
@@ -210,13 +218,40 @@ async def resolve_user_i18n(
 
     db: Database = context.bot_data["db"]
     llm_config = await db.get_user_llm_config(user.telegram_user_id)
-    view = await i18n.ensure_locale(
-        user.language_code,
-        language_name=user.language_name or user.language_code,
-        iana_timezone=user.iana_timezone or "UTC",
-        llm_config=llm_config,
-        raise_on_error=False,
-    )
+    effective_chat = getattr(update, "effective_chat", None) if update is not None else None
+    if llm_config is not None and effective_chat is not None:
+        msg = getattr(update, "message", None)
+        bot = getattr(context, "bot", None)
+        lang_label = user.language_name or user.language_code
+        tz_label = user.iana_timezone or "UTC"
+        async with ProgressTracker(
+            bot,
+            effective_chat.id,
+            initial_text=i18n.onboarding(
+                "translating",
+                language_name=html.escape(lang_label),
+                iana_timezone=html.escape(tz_label),
+            ),
+            slow_text=i18n.msg("progress.still_working"),
+            reply_to_message_id=getattr(msg, "message_id", None),
+            parse_mode="HTML",
+            chat=getattr(msg, "chat", None),
+        ):
+            view = await i18n.ensure_locale(
+                user.language_code,
+                language_name=lang_label,
+                iana_timezone=tz_label,
+                llm_config=llm_config,
+                raise_on_error=False,
+            )
+    else:
+        view = await i18n.ensure_locale(
+            user.language_code,
+            language_name=user.language_name or user.language_code,
+            iana_timezone=user.iana_timezone or "UTC",
+            llm_config=llm_config,
+            raise_on_error=False,
+        )
     if i18n.has_cached_locale(user.language_code):
         await _sync_user_commands_if_stale(context, user=user, view=view, i18n=i18n)
     return view
@@ -253,7 +288,7 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
     is_reconfiguring = state.mode == "reconfigure" and state.stage != "idle"
 
     if not needs_initial and not is_reconfiguring:
-        await resolve_user_i18n(context, user)
+        await resolve_user_i18n(context, user, update=update)
         return
 
     # Step 1: BYOK LLM Setup (English UI, 0 LLM calls)
@@ -271,7 +306,7 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
     async with state.lock:
         if is_reconfiguring and msg_text.lower() in ("/cancel", "cancel"):
             state.reset()
-            user_view = await resolve_user_i18n(context, user)
+            user_view = await resolve_user_i18n(context, user, update=update)
             await update.message.reply_text(user_view.msg("profile.lang_tz_cancelled"))
             raise ApplicationHandlerStop
 
@@ -286,15 +321,17 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
             await update.message.reply_html(i18n.onboarding("non_text_reminder"))
             raise ApplicationHandlerStop
 
-        await send_typing_safe(update.message.chat)
+        bot = getattr(context, "bot", None)
+        chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
         try:
-            parsed = await parse_onboarding_input(
-                llm_config,
-                msg_text,
-                existing_language_code=state.language_code,
-                existing_language_name=state.language_name,
-                existing_timezone=state.iana_timezone,
-            )
+            async with keep_typing(bot, chat_id, chat=update.message.chat):
+                parsed = await parse_onboarding_input(
+                    llm_config,
+                    msg_text,
+                    existing_language_code=state.language_code,
+                    existing_language_name=state.language_name,
+                    existing_timezone=state.iana_timezone,
+                )
         except Exception:
             logger.exception("Error parsing onboarding input")
             await update.message.reply_text(i18n.onboarding("parse_error"))
@@ -397,7 +434,7 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
         if query.data == "onb:cancel":
             was_reconfigure = state.mode == "reconfigure"
             state.reset()
-            user_view = await resolve_user_i18n(context, user)
+            user_view = await resolve_user_i18n(context, user, update=update)
             msg = (
                 user_view.msg("profile.lang_tz_cancelled")
                 if was_reconfigure
@@ -407,7 +444,7 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
             raise ApplicationHandlerStop
 
         if query.data == "onb:keep_default":
-            user_view = await resolve_user_i18n(context, user)
+            user_view = await resolve_user_i18n(context, user, update=update)
             welcome_html = await build_start_welcome_html(db, user_view, uid)
             await query.edit_message_text(welcome_html, parse_mode="HTML", reply_markup=None)
             raise ApplicationHandlerStop
@@ -420,13 +457,13 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
                 raise ApplicationHandlerStop from None
             if chosen != CoachPersona.CUSTOM:
                 await db.update_user_coach_settings(uid, persona=chosen.value)
-            user_view = await resolve_user_i18n(context, user)
+            user_view = await resolve_user_i18n(context, user, update=update)
             welcome_html = await build_start_welcome_html(db, user_view, uid)
             await query.edit_message_text(welcome_html, parse_mode="HTML", reply_markup=None)
             raise ApplicationHandlerStop
 
         if query.data == "onb:persona_custom":
-            user_view = await resolve_user_i18n(context, user)
+            user_view = await resolve_user_i18n(context, user, update=update)
             custom_states: dict[int, str] = context.bot_data.setdefault(
                 CUSTOM_PERSONA_STATES_KEY, {}
             )
@@ -474,14 +511,21 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
             )
 
             llm_config = await db.get_user_llm_config(uid)
+            bot = getattr(context, "bot", None)
+            query_chat = getattr(query.message, "chat", None) if query.message else None
+            effective_chat = getattr(update, "effective_chat", None)
+            chat_id = (
+                effective_chat.id if effective_chat is not None else getattr(query_chat, "id", None)
+            )
             try:
-                user_view = await i18n.ensure_locale(
-                    lang_code,
-                    language_name=lang_name,
-                    iana_timezone=iana_tz,
-                    llm_config=llm_config,
-                    raise_on_error=True,
-                )
+                async with keep_typing(bot, chat_id, chat=query_chat):
+                    user_view = await i18n.ensure_locale(
+                        lang_code,
+                        language_name=lang_name,
+                        iana_timezone=iana_tz,
+                        llm_config=llm_config,
+                        raise_on_error=True,
+                    )
             except Exception:
                 logger.exception("Onboarding catalog translation failed for user %s", uid)
                 await query.edit_message_text(

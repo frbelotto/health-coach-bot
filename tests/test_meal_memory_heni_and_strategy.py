@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
@@ -372,8 +373,22 @@ async def test_enriched_profile_and_strategy_reality_check_with_and_without_oaut
             AsyncMock(return_value="Strategy check complete!"),
         )
         cb_reply = AsyncMock()
+        sent_bubbles: list[dict[str, Any]] = []
+        deleted_bubbles: list[dict[str, Any]] = []
+
+        async def fake_send_message(**kwargs: Any) -> SimpleNamespace:
+            sent_bubbles.append(kwargs)
+            return SimpleNamespace(message_id=701)
+
+        async def fake_delete_message(**kwargs: Any) -> None:
+            deleted_bubbles.append(kwargs)
+
         cb_ctx = SimpleNamespace(
-            bot=SimpleNamespace(),
+            bot=SimpleNamespace(
+                send_message=fake_send_message,
+                delete_message=fake_delete_message,
+                send_chat_action=AsyncMock(),
+            ),
             bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n},
         )
         await handle_callback_query(
@@ -392,8 +407,10 @@ async def test_enriched_profile_and_strategy_reality_check_with_and_without_oaut
             ),
             cb_ctx,
         )
-        assert cb_reply.await_count == 2
-        assert cb_reply.await_args_list[0].args == (i18n.msg("strategy.running"),)
-        assert cb_reply.await_args_list[1].args == ("Strategy check complete!",)
+        assert len(sent_bubbles) == 1
+        assert sent_bubbles[0]["text"] == i18n.msg("strategy.running")
+        assert sent_bubbles[0]["disable_notification"] is True
+        assert deleted_bubbles == [{"chat_id": 100, "message_id": 701}]
+        cb_reply.assert_awaited_once_with("Strategy check complete!")
     finally:
         await gh_client.close()
