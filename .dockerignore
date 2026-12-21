@@ -30,3 +30,4 @@ __pycache__/
 # Non-runtime project directories
 tests/
 docs/
+scripts/

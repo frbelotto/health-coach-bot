@@ -1,0 +1,14 @@
+# Requires Docker Compose v2.24+ (for !override tags).
+# Usage:
+#   docker compose -p health-coach-staging -f docker-compose.yml -f docker-compose.staging.yml up -d --build
+name: health-coach-staging
+
+services:
+  health-coach:
+    container_name: health-coach-bot-staging
+    env_file: !override
+      - .env.staging
+    ports: !override
+      # Strict loopback bind on host. Expose ONLY /staging/oauth/callback via Tailscale Funnel:
+      # tailscale funnel --bg --set-path /staging/oauth/callback http://127.0.0.1:8081/oauth/callback
+      - "127.0.0.1:8081:8080"
