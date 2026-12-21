@@ -265,12 +265,176 @@ docker compose up -d --build
 
 ---
 
-## 9. Operational Troubleshooting
+## 9. Parallel Staging / Testing Environment (Same VPS)
+
+You can run an isolated **staging container** (`health-coach-bot-staging` on `127.0.0.1:8081`) alongside production (`health-coach-bot` on `127.0.0.1:8080`) on the same VPS with **zero changes to `app/` or `docker-compose.yml`**.
+
+### 9.1 Overview & Prerequisites
+
+- **Strict isolation:** Staging runs under Compose project `health-coach-staging`, uses its own named volume (`health-coach-staging_health-coach-data`), binds host loopback `127.0.0.1:8081`, and loads `.env.staging`.
+- **Docker Compose requirement:** `docker-compose.staging.yml` uses `!override` tags to replace `env_file` and `ports` without editing `docker-compose.yml`, which requires **Docker Compose v2.24+** (`docker compose version`).
+- **No shared live SQLite volume:** Staging is populated on demand via an online, sanitized SQLite snapshot (`scripts/sync_staging_db.sh`) or wiped cleanly with `--reset`.
+
+### 9.2 Create a Staging Bot (`@BotFather`) & Configure `.env.staging`
+
+1. Open [@BotFather](https://t.me/BotFather) on Telegram and create a second bot (e.g., `@MiniHealthCoachStagingBot`). Never reuse your production `TELEGRAM_BOT_TOKEN` (Telegram long polling fails with `409 Conflict`).
+2. Copy the staging env template and restrict permissions:
+   ```bash
+   cp .env.staging.example .env.staging
+   chmod 600 .env.staging
+   ```
+3. Fill in `.env.staging`:
+   - `TELEGRAM_BOT_TOKEN` — token from your new staging bot.
+   - `ADMIN_TELEGRAM_USER_ID` — same numeric Telegram ID as production.
+   - `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` — same OAuth 2.0 Web Client credentials as production (required so your snapshotted `refresh_token` works immediately).
+   - `GOOGLE_REDIRECT_URI` — `https://<your-machine>.<your-tailnet>.ts.net/staging/oauth/callback`.
+   - `TOKEN_ENCRYPTION_KEY` — same Fernet key as production when loading snapshots via `scripts/sync_staging_db.sh`. *(If you plan to run staging permanently clean via `--reset`, you may generate a separate Fernet key instead.)*
+   - `MAX_USERS=5` and `OAUTH_TESTING_EXPIRY_ALERT=false` (recommended defaults).
+
+### 9.3 Set Up a Separate Checkout with `git worktree`
+
+Keep your production checkout (e.g., `~/health-coach-bot`) pinned to `main`, and test feature branches in a sibling worktree:
+
+```bash
+cd ~/health-coach-bot
+git worktree add ../health-coach-bot-staging <branch-name>
+cp .env.staging ../health-coach-bot-staging/.env.staging
+chmod 600 ../health-coach-bot-staging/.env.staging
+```
+
+> **Note on older branches:** If you check out a branch created before `docker-compose.staging.yml` existed, copy or reference `docker-compose.staging.yml` and `scripts/` from `main` (or rebase the branch onto `main`).
+
+### 9.4 Expose `/staging/oauth/callback` via Tailscale Funnel & Google Cloud Console
+
+Leave production's Funnel mount untouched and add a second path mount pointing to the staging loopback port:
+
+```bash
+# Production (leave untouched):
+# tailscale funnel --bg --set-path /oauth/callback http://127.0.0.1:8080/oauth/callback
+
+# Staging:
+tailscale funnel --bg --set-path /staging/oauth/callback http://127.0.0.1:8081/oauth/callback
+tailscale funnel status
+```
+
+> **WARNING — Do not run `tailscale serve` on port `443`:** Running `tailscale serve` on port `443` while Funnel is active disables Funnel on that port and breaks production's `/oauth/callback`. Always use `tailscale funnel --bg --set-path ...`.
+
+In **Google Cloud Console** (https://console.developers.google.com/apis/credentials), open your existing **OAuth 2.0 Web Client** and add the staging callback as an additional **Authorized redirect URI**:
+
+```text
+https://<your-machine>.<your-tailnet>.ts.net/staging/oauth/callback
+```
+
+No new GCP project or OAuth consent screen is required.
+
+### 9.5 Populate or Reset the Staging Database (`scripts/sync_staging_db.sh`)
+
+`scripts/sync_staging_db.sh` uses Python's stdlib `sqlite3.Connection.backup()` inside Docker containers (zero extra host dependencies beyond Docker).
+
+**Default mode — sanitized online snapshot (zero production downtime):**
+
+```bash
+./scripts/sync_staging_db.sh
+```
+
+If `health-coach-bot-staging` is currently running, the script **refuses by default** to protect SQLite WAL files. Pass `--restart` (stop → swap → start) or `--stop` (stop → swap → leave stopped) to manage it in one command:
+
+```bash
+./scripts/sync_staging_db.sh --restart
+```
+
+| Category | Tables | Action |
+| --- | --- | --- |
+| **Kept (admin only)** | `users` (admin row only), `user_llm_config`, `oauth_tokens`, `user_profile` | Retained as-is except `weekly_summary_enabled = 0` (re-enable manually via `/profile` when testing weekly summaries). |
+| **Deleted via cascade** | All non-admin rows in `users` and dependent tables | Removed via `ON DELETE CASCADE` so third-party PII, keys, and tokens never enter staging. |
+| **Purged completely** | `pending_announcements`, `invite_tokens`, `oauth_states`, `meal_drafts`, `logged_entries`, `coach_messages` | Cleared unconditionally (avoids stale draft `preview_message_id` collisions and duplicate queues). |
+| **Page scrubbing** | SQLite file (`health_coach.db`) | `PRAGMA secure_delete = ON`, `VACUUM`, and `PRAGMA wal_checkpoint(TRUNCATE)` scrub deleted ciphertexts from free pages; volume permissions are enforced at `10001:10001`, dir `0700`, db `0600`. |
+
+**Clean-slate reset mode (for fresh onboarding, `/invite`, and lazy i18n tests):**
+
+```bash
+./scripts/sync_staging_db.sh --reset
+# Or, if staging is running:
+./scripts/sync_staging_db.sh --reset --stop
+```
+
+**Environment overrides:**
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PROD_CONTAINER` | `health-coach-bot` | Running production container used for online WAL backup. |
+| `STAGING_CONTAINER` | `health-coach-bot-staging` | Staging container checked/stopped/restarted during swap or reset. |
+| `PROD_VOLUME` | Auto-detected from `PROD_CONTAINER` | Fallback production volume for read-only backup when production is stopped. |
+| `STAGING_VOLUME` | Auto-detected or `health-coach-staging_health-coach-data` | Target staging volume (script aborts if equal to `PROD_VOLUME`). |
+| `STAGING_ENV_FILE` | `.env.staging` | File read safely (line-by-line, never sourced) for `ADMIN_TELEGRAM_USER_ID`. |
+| `ADMIN_TELEGRAM_USER_ID` | From `STAGING_ENV_FILE` | Numeric Telegram ID preserved in the sanitized snapshot. |
+| `HELPER_IMAGE` | `PROD`/`STAGING` image or `python:3.12-slim` | Image used for temporary sanitize/swap/reset containers. |
+
+### 9.6 Start, Verify & Day-to-Day Branch Testing
+
+Run staging commands from the staging worktree (note `-p health-coach-staging` and both `-f` files):
+
+```bash
+cd ../health-coach-bot-staging
+
+# Build and start staging
+docker compose -p health-coach-staging -f docker-compose.yml -f docker-compose.staging.yml up -d --build
+
+# Follow logs
+docker compose -p health-coach-staging -f docker-compose.yml -f docker-compose.staging.yml logs -f
+
+# Stop staging when idle
+docker compose -p health-coach-staging -f docker-compose.yml -f docker-compose.staging.yml stop
+```
+
+**Verify isolation and routing:**
+
+```bash
+# Local staging healthcheck on VPS (expected: {"status":"ok"})
+curl http://127.0.0.1:8081/healthz
+
+# Confirm production is still healthy and untouched
+curl http://127.0.0.1:8080/healthz
+```
+
+From an external device (phone on cellular with Tailscale OFF):
+- `https://<your-machine>.<your-tailnet>.ts.net/staging/healthz` → **404**
+- `https://<your-machine>.<your-tailnet>.ts.net/staging/oauth/callback` → **400** (*"Missing OAuth parameters"*)
+- `https://<your-machine>.<your-tailnet>.ts.net/oauth/callback` → **400** (*"Missing OAuth parameters"*, production still working)
+
+**Switch branches in the staging worktree:**
+
+```bash
+cd ../health-coach-bot-staging
+git fetch origin
+git checkout <another-branch>
+docker compose -p health-coach-staging -f docker-compose.yml -f docker-compose.staging.yml up -d --build
+```
+
+**Full teardown (leaves production untouched):**
+
+```bash
+cd ../health-coach-bot-staging
+docker compose -p health-coach-staging -f docker-compose.yml -f docker-compose.staging.yml down -v
+tailscale funnel --https=443 --set-path /staging/oauth/callback off
+cd ~/health-coach-bot
+git worktree remove ../health-coach-bot-staging
+```
+
+### 9.7 Operational Notes
+
+- **Real Google Health API v4 writes:** Staging connects to the real Google Health API (there is no dry-run mock layer). After saving test meals in staging, tap the post-save **Undo** button to remove them from your Google Health account.
+- **Save RAM on small VPS instances:** Keep the staging container stopped (`docker compose ... stop`) whenever you are not actively testing a branch.
+
+---
+
+## 10. Operational Troubleshooting
 
 | Symptom | Cause | Resolution |
 | --- | --- | --- |
 | Startup fails: `TOKEN_ENCRYPTION_KEY is required` | Missing or invalid Fernet key in `.env` | Generate a key with `Fernet.generate_key()` and set `TOKEN_ENCRYPTION_KEY` in `.env`. |
 | `InvalidToken` / decryption error on startup or read | `TOKEN_ENCRYPTION_KEY` changed after DB creation | Restore the original `TOKEN_ENCRYPTION_KEY` or reset with `docker compose down -v` (fresh DB). |
 | `/oauth/callback` unreachable from phone | Tailscale Funnel not running or wrong path | Run `tailscale funnel status` and ensure `--set-path /oauth/callback http://127.0.0.1:8080/oauth/callback` is active. |
-| Google `redirect_uri_mismatch` | `GOOGLE_REDIRECT_URI` differs from Google Cloud Console | Match `https://<node>.ts.net/oauth/callback` identically in both `.env` and Google Cloud Credentials. |
+| Production `/oauth/callback` stopped working after staging setup | `tailscale serve` was run on port `443`, disabling Funnel | Reset and re-register both routes with `tailscale funnel --bg --set-path /oauth/callback http://127.0.0.1:8080/oauth/callback` and `tailscale funnel --bg --set-path /staging/oauth/callback http://127.0.0.1:8081/oauth/callback`. |
+| Google `redirect_uri_mismatch` | `GOOGLE_REDIRECT_URI` differs from Google Cloud Console | Match `https://<node>.ts.net/oauth/callback` (production) or `/staging/oauth/callback` (staging) identically in the corresponding `.env*` file and Google Cloud Credentials. |
 | Users hit 7-day OAuth expiry | Google Cloud app is still in *Testing* mode | Publish app to **In Production** (<=100 users) or set `OAUTH_TESTING_EXPIRY_ALERT=true`. |
