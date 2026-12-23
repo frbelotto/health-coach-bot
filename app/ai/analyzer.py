@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import io
+import logging
 from datetime import datetime
 
 from PIL import Image, ImageOps
-from pydantic_ai import Agent, BinaryContent
+from pydantic_ai import Agent, BinaryContent, ModelRetry, RunContext
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 
+from app.ai.coach import strip_system_prompt_parts
 from app.ai.factory import ModelRole, build_model
 from app.ai.models import MealAnalysisResult
 from app.ai.personas import CoachBehaviorConfig
@@ -14,6 +16,9 @@ from app.ai.prompts import build_analyzer_system_prompt
 from app.ai.providers import UserLLMConfig
 from app.db import RecentCoachTip, UserProfileRecord
 from app.google_health.models import DailyHealthSummary
+
+logger = logging.getLogger(__name__)
+_ANALYZER_RETRIES = 2
 
 
 def optimize_image_bytes(raw_bytes: bytes, max_side: int = 1280, quality: int = 85) -> bytes:
@@ -106,12 +111,31 @@ def create_analyzer_agent(
 ) -> Agent[None, MealAnalysisResult]:
     """Create the Pydantic AI agent responsible for meal and hydration analysis."""
     active_language = language.strip() or "en-US"
-    return Agent(
+    agent: Agent[None, MealAnalysisResult] = Agent(
         model=build_model(llm_config, role=ModelRole.DEFAULT),
         output_type=MealAnalysisResult,
-        system_prompt=build_analyzer_system_prompt(active_language, coach_config=coach_config),
-        retries=2,
+        instructions=build_analyzer_system_prompt(active_language, coach_config=coach_config),
+        retries=_ANALYZER_RETRIES,
     )
+
+    @agent.output_validator
+    def _ensure_coach_tip(ctx: RunContext[None], result: MealAnalysisResult) -> MealAnalysisResult:
+        if result.items and not result.coach_tip.strip():
+            if ctx.retry < _ANALYZER_RETRIES:
+                raise ModelRetry(
+                    "`coach_tip` is required whenever `items` is non-empty. "
+                    f"Write 1-2 concise, practical sentences in {active_language} "
+                    "using the active Coach persona's voice."
+                )
+            logger.warning(
+                "Meal analyzer returned empty coach_tip after %d retries (items=%d, persona=%s)",
+                ctx.retry,
+                len(result.items),
+                coach_config.persona.value if coach_config else "default",
+            )
+        return result
+
+    return agent
 
 
 async def analyze_new_meal(
@@ -169,11 +193,12 @@ async def refine_meal(
     analyzer = agent or create_analyzer_agent(
         llm_config, language=language, coach_config=coach_config
     )
-    history = (
+    raw_history = (
         ModelMessagesTypeAdapter.validate_json(previous_history_json.encode("utf-8"))
         if previous_history_json
         else None
     )
+    history = (strip_system_prompt_parts(raw_history) or None) if raw_history else None
 
     parts: list[str | BinaryContent] = [
         (

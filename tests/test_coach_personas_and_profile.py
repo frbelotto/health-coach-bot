@@ -3,13 +3,29 @@
 from __future__ import annotations
 
 import json
+import logging
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
 
 import aiosqlite
 import pytest
+from pydantic_ai.messages import (
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    SystemPromptPart,
+    TextPart,
+    ToolCallPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 
+from app.ai.analyzer import analyze_new_meal, create_analyzer_agent, refine_meal
+from app.ai.coach import CoachDeps, create_coach_agent, run_coach_chat
+from app.ai.models import MealAnalysisResult, MealItem, MealType
 from app.ai.personas import MAX_CUSTOM_PERSONA_CHARS, CoachBehaviorConfig, CoachPersona
 from app.ai.prompts import build_analyzer_system_prompt, build_coach_system_prompt
 from app.config import Settings
@@ -429,3 +445,215 @@ async def test_cancel_onboarding_custom_sends_welcome_and_profile_clears_danglin
         ctx,
     )
     assert 100 not in ctx.bot_data[CUSTOM_PERSONA_STATES_KEY]
+
+
+def _meal_payload(
+    now_iso: str,
+    *,
+    items: list[dict[str, object]],
+    tip: str,
+    hydration: list[dict[str, object]] | None = None,
+) -> dict[str, object]:
+    return {
+        "summary_title": "Meal",
+        "meal_type": "LUNCH",
+        "consumed_at_iso": now_iso,
+        "recommended_granularity": "grouped",
+        "items": items,
+        "hydration": hydration or [],
+        "confidence_note": "",
+        "coach_tip": tip,
+        "life_impact_minutes": None,
+    }
+
+
+def _legacy_history(prompt_text: str) -> str:
+    return ModelMessagesTypeAdapter.dump_json(
+        [
+            ModelRequest(
+                parts=[
+                    SystemPromptPart(content=prompt_text),
+                    UserPromptPart(content="Hi"),
+                ]
+            ),
+            ModelResponse(parts=[TextPart(content="ok")]),
+        ]
+    ).decode("utf-8")
+
+
+def _assert_no_system_parts(messages: list[object]) -> None:
+    for msg in messages:
+        if isinstance(msg, ModelRequest):
+            assert not any(isinstance(p, SystemPromptPart) for p in msg.parts)
+
+
+def _active_instructions(
+    seen_instructions: list[str | None], seen_messages: list[object]
+) -> str | None:
+    return seen_instructions[-1] or next(
+        (
+            m.instructions
+            for m in reversed(seen_messages)
+            if isinstance(m, ModelRequest) and m.instructions
+        ),
+        None,
+    )
+
+
+def test_meal_analysis_schema_requires_coach_tip_while_keeping_python_default() -> None:
+    """Bug 1: JSON schema requires coach_tip without breaking Python defaults."""
+    assert "coach_tip" in MealAnalysisResult.model_json_schema().get("required", [])
+    built = MealAnalysisResult(summary_title="Water", consumed_at_iso="2026-12-22T12:00:00+00:00")
+    assert built.coach_tip == ""
+    prompt = build_analyzer_system_prompt(
+        "pt-BR", coach_config=CoachBehaviorConfig(persona=CoachPersona.STRATEGIST_80_20)
+    )
+    assert "Mandatory Meal Coach Tip" in prompt
+
+
+@pytest.mark.asyncio
+async def test_analyzer_validator_retries_empty_coach_tip_and_skips_water(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Bug 1: empty coach_tip with items retries, warns when exhausted, and skips water."""
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=ZoneInfo("UTC"))
+    food_items: list[dict[str, object]] = [
+        {"name": "Eggs", "portion_description": "2 units", "calories_kcal": 150.0}
+    ]
+
+    async def _run_analyzer(
+        tips: list[str],
+        *,
+        items: list[dict[str, object]],
+        hydration: list[dict[str, object]] | None = None,
+        persona: CoachPersona = CoachPersona.STRATEGIST_80_20,
+    ) -> tuple[MealAnalysisResult, int]:
+        calls = 0
+
+        def respond(_messages: list[object], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            tip = tips[min(calls - 1, len(tips) - 1)]
+            payload = _meal_payload(now.isoformat(), items=items, tip=tip, hydration=hydration)
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name=info.output_tools[0].name, args=payload)]
+            )
+
+        agent = create_analyzer_agent(
+            TEST_LLM_CONFIG, language="en-US", coach_config=CoachBehaviorConfig(persona=persona)
+        )
+        with agent.override(model=FunctionModel(respond)):
+            result, _ = await analyze_new_meal(
+                TEST_LLM_CONFIG,
+                now_local=now,
+                caption_or_text="meal",
+                language="en-US",
+                iana_timezone="UTC",
+                agent=agent,
+            )
+        return result, calls
+
+    res, calls = await _run_analyzer(["", "Pair with fiber."], items=food_items)
+    assert calls == 2 and "fiber" in res.coach_tip
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.ai.analyzer"):
+        fallback, calls = await _run_analyzer(
+            ["  ", "  ", "  "], items=food_items, persona=CoachPersona.TOXIC_FRIEND
+        )
+    assert calls == 3 and fallback.items[0].name == "Eggs" and fallback.coach_tip.strip() == ""
+    assert any("empty coach_tip" in rec.message for rec in caplog.records)
+
+    water_res, calls = await _run_analyzer(
+        [""], items=[], hydration=[{"beverage_name": "Water", "milliliters": 500.0}]
+    )
+    assert calls == 1 and water_res.coach_tip == ""
+
+
+@pytest.mark.asyncio
+async def test_dynamic_instructions_strip_legacy_system_prompts(tmp_path: Path) -> None:
+    """Bug 2: refine_meal and run_coach_chat use fresh instructions and drop legacy SystemPromptPart."""
+    seen_analyzer_msgs: list[object] = []
+    seen_analyzer_inst: list[str | None] = []
+
+    def inspect_analyzer(messages: list[object], info: AgentInfo) -> ModelResponse:
+        seen_analyzer_msgs.extend(messages)
+        seen_analyzer_inst.append(info.instructions)
+        payload = _meal_payload(
+            "2026-12-22T12:00:00+00:00",
+            items=[{"name": "Chicken", "portion_description": "100g", "calories_kcal": 180.0}],
+            tip="Solid protein choice.",
+        )
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name=info.output_tools[0].name, args=payload)]
+        )
+
+    draft = MealAnalysisResult(
+        summary_title="Chicken",
+        meal_type=MealType.LUNCH,
+        consumed_at_iso="2026-12-22T12:00:00+00:00",
+        items=[MealItem(name="Chicken", portion_description="150g", calories_kcal=250.0)],
+    )
+    new_cfg = CoachBehaviorConfig(persona=CoachPersona.TOXIC_FRIEND)
+    analyzer = create_analyzer_agent(TEST_LLM_CONFIG, language="en-US", coach_config=new_cfg)
+    with analyzer.override(model=FunctionModel(inspect_analyzer)):
+        await refine_meal(
+            TEST_LLM_CONFIG,
+            now_local=datetime(2026, 12, 22, 12, 15, tzinfo=ZoneInfo("UTC")),
+            previous_history_json=_legacy_history("Persona — Gentle Nutritionist (default): OLD"),
+            current_draft=draft,
+            refinement_text="only 100g",
+            language="en-US",
+            iana_timezone="UTC",
+            coach_config=new_cfg,
+            agent=analyzer,
+        )
+
+    _assert_no_system_parts(seen_analyzer_msgs)
+    analyzer_inst = _active_instructions(seen_analyzer_inst, seen_analyzer_msgs)
+    assert analyzer_inst is not None
+    assert "Toxic Friend" in analyzer_inst and "Gentle Nutritionist" not in analyzer_inst
+
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    await db.save_coach_messages_json(100, _legacy_history("OLD coach prompt without 7-day memory"))
+
+    seen_coach_msgs: list[object] = []
+    seen_coach_inst: list[str | None] = []
+
+    def inspect_coach(messages: list[object], info: AgentInfo) -> ModelResponse:
+        seen_coach_msgs.extend(messages)
+        seen_coach_inst.append(info.instructions)
+        return ModelResponse(parts=[TextPart(content="All set!")])
+
+    gh_client = SimpleNamespace(
+        for_user=lambda *_a: gh_client,
+        daily_rollup=AsyncMock(return_value=[]),
+        reconcile=AsyncMock(return_value=[]),
+    )
+    coach_cfg = CoachBehaviorConfig(
+        persona=CoachPersona.GENTLE_NUTRITIONIST, history_feedback_enabled=True
+    )
+    deps = CoachDeps(
+        settings=settings,
+        llm_config=TEST_LLM_CONFIG,
+        db=db,
+        gh_client=gh_client,  # type: ignore[arg-type]
+        telegram_user_id=100,
+        language="en-US",
+        tz=ZoneInfo("UTC"),
+        coach_config=coach_cfg,
+    )
+    coach_agent = create_coach_agent(TEST_LLM_CONFIG, language="en-US", coach_config=coach_cfg)
+    with coach_agent.override(model=FunctionModel(inspect_coach)):
+        await run_coach_chat(deps, text="How is my week?", agent=coach_agent)
+
+    _assert_no_system_parts(seen_coach_msgs)
+    coach_inst = _active_instructions(seen_coach_inst, seen_coach_msgs)
+    assert coach_inst is not None and "7-Day Meal & Tip Memory (ENABLED)" in coach_inst
+
+    stored_after = await db.get_coach_messages_json(100)
+    assert stored_after is not None
+    _assert_no_system_parts(ModelMessagesTypeAdapter.validate_json(stored_after.encode("utf-8")))

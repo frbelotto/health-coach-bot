@@ -11,6 +11,7 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
+    SystemPromptPart,
     UserContent,
     UserPromptPart,
 )
@@ -87,7 +88,7 @@ def create_coach_agent(
         model=build_model(llm_config, role=ModelRole.COACH),
         deps_type=CoachDeps,
         output_type=str,
-        system_prompt=build_coach_system_prompt(
+        instructions=build_coach_system_prompt(
             active_language, coach_config=coach_config, touchpoint="coach"
         ),
         retries=2,
@@ -177,8 +178,33 @@ def _is_snapshot_or_profile_part(text: str) -> bool:
     )
 
 
+def strip_system_prompt_parts(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """Remove persisted SystemPromptPart entries so dynamic agent instructions always apply.
+
+    Intent:
+        Preserve backward compatibility with SQLite histories created when agents
+        used static ``system_prompt=`` while ensuring persona/toggle edits take
+        effect immediately without duplicate or stale system prompts.
+    """
+    cleaned: list[ModelMessage] = []
+    for msg in messages:
+        if not isinstance(msg, ModelRequest):
+            cleaned.append(msg)
+            continue
+        new_parts = [part for part in msg.parts if not isinstance(part, SystemPromptPart)]
+        if not new_parts:
+            continue
+        if len(new_parts) != len(msg.parts):
+            cleaned.append(replace(msg, parts=new_parts))
+        else:
+            cleaned.append(msg)
+    while cleaned and not isinstance(cleaned[0], ModelRequest):
+        cleaned = cleaned[1:]
+    return cleaned
+
+
 def sanitize_history_for_storage(messages: list[ModelMessage]) -> list[ModelMessage]:
-    """Strip BinaryContent and large pre-injected snapshots before persisting coach history in SQLite."""
+    """Strip SystemPromptPart, BinaryContent, and large pre-injected snapshots before persisting coach history in SQLite."""
     sanitized: list[ModelMessage] = []
     for msg in messages:
         if not isinstance(msg, ModelRequest):
@@ -188,6 +214,9 @@ def sanitize_history_for_storage(messages: list[ModelMessage]) -> list[ModelMess
         new_parts: list[ModelRequestPart] = []
         parts_changed = False
         for part in msg.parts:
+            if isinstance(part, SystemPromptPart):
+                parts_changed = True
+                continue
             if isinstance(part, UserPromptPart):
                 if isinstance(part.content, str):
                     if _is_snapshot_or_profile_part(part.content):
@@ -215,11 +244,15 @@ def sanitize_history_for_storage(messages: list[ModelMessage]) -> list[ModelMess
             else:
                 new_parts.append(part)
 
+        if not new_parts:
+            continue
         if parts_changed:
             sanitized.append(replace(msg, parts=new_parts))
         else:
             sanitized.append(msg)
 
+    while sanitized and not isinstance(sanitized[0], ModelRequest):
+        sanitized = sanitized[1:]
     return sanitized
 
 
@@ -237,9 +270,10 @@ async def run_coach_chat(
     )
 
     raw_history = await deps.db.get_coach_messages_json(deps.telegram_user_id)
-    history = (
+    parsed_history = (
         ModelMessagesTypeAdapter.validate_json(raw_history.encode("utf-8")) if raw_history else None
     )
+    history = (strip_system_prompt_parts(parsed_history) or None) if parsed_history else None
 
     now_local = datetime.now(deps.tz)
     profile = await deps.db.get_user_profile(deps.telegram_user_id)
@@ -358,9 +392,10 @@ async def run_strategy_reality_check(
     )
 
     raw_history = await deps.db.get_coach_messages_json(deps.telegram_user_id)
-    history = (
+    parsed_history = (
         ModelMessagesTypeAdapter.validate_json(raw_history.encode("utf-8")) if raw_history else None
     )
+    history = (strip_system_prompt_parts(parsed_history) or None) if parsed_history else None
 
     now_local = datetime.now(deps.tz)
     end_d = now_local.date()
@@ -446,7 +481,7 @@ async def generate_weekly_summary_text(
     summary_agent: Agent[None, str] = Agent(
         model=build_model(deps.llm_config, role=ModelRole.COACH),
         output_type=str,
-        system_prompt=build_coach_system_prompt(
+        instructions=build_coach_system_prompt(
             deps.language, coach_config=deps.coach_config, touchpoint="summary"
         ),
         retries=2,

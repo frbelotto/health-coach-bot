@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.google_health.models import MealType
 
@@ -47,8 +48,18 @@ class HydrationItem(BaseModel):
     milliliters: float = Field(gt=0, description="Estimated volume in milliliters.")
 
 
+def _require_coach_tip_in_schema(schema: dict[str, Any]) -> None:
+    """Ensure LLM providers see `coach_tip` as required while keeping Python default=''."""
+    required = list(schema.get("required", []))
+    if "coach_tip" not in required:
+        required.append("coach_tip")
+    schema["required"] = required
+
+
 class MealAnalysisResult(BaseModel):
     """Structured result from analyzing a meal or hydration photo, audio, or text."""
+
+    model_config = ConfigDict(json_schema_extra=_require_coach_tip_in_schema)
 
     summary_title: str = Field(
         description="Short meal title (e.g., 'Grilled chicken plate' or 'Water 500 ml')."

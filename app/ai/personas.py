@@ -141,6 +141,13 @@ def build_persona_prompt_block(
         )
 
     if touchpoint == "analyzer":
+        sections.append(
+            "Mandatory Meal Coach Tip (`coach_tip`): Whenever `items` is non-empty, you MUST "
+            "always populate `coach_tip` with 1–2 concise, practical sentences written in the "
+            "active persona's voice (even for direct, clinical, playful-roast, or custom styles, "
+            "and even when the meal is already well-balanced). Only leave `coach_tip` empty "
+            "for pure water/hydration-only entries where `items` is empty."
+        )
         if active.life_impact_enabled:
             sections.append(
                 "HENI Life Impact (ENABLED): When `items` is non-empty, populate `life_impact_minutes` "
