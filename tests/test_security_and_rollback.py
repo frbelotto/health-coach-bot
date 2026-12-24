@@ -95,8 +95,8 @@ async def test_expire_clears_message_history_and_cleanup_enforces_cache_boundary
         await conn.execute("UPDATE meal_drafts SET expires_at = ? WHERE id = ?", (past, draft.id))
         await conn.commit()
 
-    stale_paths = await db.expire_and_collect_stale_media()
-    assert stale_paths == [str(inside_file)]
+    stats = await db.run_periodic_cleanup()
+    assert stats.stale_media_paths == [str(inside_file)]
     assert await db.get_meal_draft(draft.id) is None
 
     _cleanup_media_files([str(inside_file), str(outside_file)], cache_dir)

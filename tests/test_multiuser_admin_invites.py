@@ -180,7 +180,7 @@ async def test_invite_redemption_works_during_group_minus_one_gate(tmp_path: Pat
     with pytest.raises(ApplicationHandlerStop):
         await handle_onboarding_message(update, ctx)
 
-    assert await db.is_active_user(303)
+    assert await db.get_user(303) is not None
     reply_html.assert_awaited_once()
     assert "Invite accepted!" in reply_html.await_args.args[0]
 

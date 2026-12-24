@@ -7,10 +7,10 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
 
+from app.db.models import MAX_CUSTOM_PERSONA_CHARS
+
 if TYPE_CHECKING:
     from app.db import UserRecord
-
-MAX_CUSTOM_PERSONA_CHARS = 300
 
 
 class CoachPersona(StrEnum):

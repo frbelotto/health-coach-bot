@@ -52,8 +52,8 @@ async def test_fernet_encryption_roundtrip_and_draft_cleanup(tmp_path: Path) -> 
         await conn.execute("UPDATE meal_drafts SET expires_at = ? WHERE id = ?", (past, draft.id))
         await conn.commit()
 
-    stale = await db.expire_and_collect_stale_media()
-    assert stale == [str(media_file)]
+    stats = await db.run_periodic_cleanup()
+    assert stats.stale_media_paths == [str(media_file)]
     assert await db.get_active_meal_draft(999) is None
 
 
