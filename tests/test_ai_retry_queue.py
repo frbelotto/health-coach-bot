@@ -471,7 +471,9 @@ async def test_quota_manual_retry_callback_and_exhaustion(
         SimpleNamespace(callback_query=cancel_q, effective_user=SimpleNamespace(id=555)),
         env_bundle.ctx,
     )
-    cancel_q.edit_message_text.assert_awaited_once_with(env_bundle.i18n.msg("ai_retry.cancelled"))
+    cancel_q.edit_message_text.assert_awaited_once_with(
+        text=env_bundle.i18n.msg("ai_retry.cancelled")
+    )
     assert env_bundle.retry_queue.get_task(task_id) is None
 
 

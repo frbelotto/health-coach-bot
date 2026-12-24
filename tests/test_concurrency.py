@@ -384,7 +384,7 @@ async def test_retry_and_callback_deadlock_safety_and_double_tap_consistency(
             timeout=1.0,
         )
         cancel_q.answer.assert_awaited_once()
-        cancel_q.edit_message_text.assert_awaited_once_with(i18n.msg("ai_retry.cancelled"))
+        cancel_q.edit_message_text.assert_awaited_once_with(text=i18n.msg("ai_retry.cancelled"))
 
     # retry_now must not self-deadlock when invoking execute_task
     attempt = 0

@@ -857,7 +857,7 @@ async def test_end_to_end_features_and_log_hygiene_with_encrypted_db(
         ),
     )
     assert await db.get_logged_entry(entry.id) is None
-    undo_edit.assert_awaited_once_with(i18n.msg("callbacks.undo_success"))
+    undo_edit.assert_awaited_once_with(text=i18n.msg("callbacks.undo_success"))
 
     # /delete_data for admin preserves role while wiping personal data
     await db.upsert_user_profile(100, goal="Admin personal goal")

@@ -345,7 +345,7 @@ async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserv
     assert gh_client.batch_delete.await_count == 2
     for eid in entry_ids:
         assert await db.get_logged_entry(eid) is None
-    undo_edit.assert_awaited_once_with(i18n.msg("callbacks.undo_success"))
+    undo_edit.assert_awaited_once_with(text=i18n.msg("callbacks.undo_success"))
 
 
 @pytest.mark.asyncio
@@ -579,7 +579,7 @@ async def test_undo_callback_returns_undo_expired_on_missing_undone_or_idor_and_
         SimpleNamespace(effective_user=SimpleNamespace(id=100), callback_query=q_missing),
         ctx,
     )
-    q_missing.edit_message_text.assert_awaited_once_with(i18n.msg("callbacks.undo_expired"))
+    q_missing.edit_message_text.assert_awaited_once_with(text=i18n.msg("callbacks.undo_expired"))
     gh_client.batch_delete.assert_not_awaited()
 
     # 2. Cross-user IDOR -> undo_expired, victim row untouched
@@ -600,7 +600,7 @@ async def test_undo_callback_returns_undo_expired_on_missing_undone_or_idor_and_
         SimpleNamespace(effective_user=SimpleNamespace(id=202), callback_query=q_idor),
         ctx,
     )
-    q_idor.edit_message_text.assert_awaited_once_with(i18n.msg("callbacks.undo_expired"))
+    q_idor.edit_message_text.assert_awaited_once_with(text=i18n.msg("callbacks.undo_expired"))
     assert await db.get_logged_entry(victim.id) is not None
     gh_client.batch_delete.assert_not_awaited()
 
@@ -644,7 +644,7 @@ async def test_undo_callback_returns_undo_expired_on_missing_undone_or_idor_and_
         SimpleNamespace(effective_user=SimpleNamespace(id=100), callback_query=q_retry),
         ctx,
     )
-    q_retry.edit_message_text.assert_awaited_once_with(i18n.msg("callbacks.undo_success"))
+    q_retry.edit_message_text.assert_awaited_once_with(text=i18n.msg("callbacks.undo_success"))
     assert await db.get_logged_entry(e_hyd.id) is None
 
     # Second click after full undo -> undo_expired, no extra batch_delete call
@@ -659,7 +659,7 @@ async def test_undo_callback_returns_undo_expired_on_missing_undone_or_idor_and_
         SimpleNamespace(effective_user=SimpleNamespace(id=100), callback_query=q_again),
         ctx,
     )
-    q_again.edit_message_text.assert_awaited_once_with(i18n.msg("callbacks.undo_expired"))
+    q_again.edit_message_text.assert_awaited_once_with(text=i18n.msg("callbacks.undo_expired"))
     assert gh_client.batch_delete.await_count == calls_before
 
 

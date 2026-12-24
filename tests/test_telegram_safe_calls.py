@@ -73,7 +73,7 @@ async def test_handle_callback_query_continues_when_query_answer_expired(tmp_pat
     await handle_callback_query(update, context)
 
     assert await db.get_meal_draft(draft.id) is None
-    query.edit_message_text.assert_awaited_once_with(i18n.msg("callbacks.cancelled"))
+    query.edit_message_text.assert_awaited_once_with(text=i18n.msg("callbacks.cancelled"))
 
 
 @pytest.mark.asyncio
@@ -202,10 +202,7 @@ async def test_onboarding_callback_continues_when_query_answer_expired(tmp_path:
 
     assert state.stage == "awaiting_input"
     assert state.language_code is None
-    query.edit_message_text.assert_awaited_once_with(
-        i18n.onboarding("try_again_prompt"),
-        reply_markup=None,
-    )
+    query.edit_message_text.assert_awaited_once_with(text=i18n.onboarding("try_again_prompt"))
 
 
 @pytest.mark.asyncio
