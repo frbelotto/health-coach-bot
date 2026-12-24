@@ -126,10 +126,12 @@ async def build_authorization_url(
     settings: Settings,
     db: Database,
     telegram_user_id: int,
+    *,
+    ttl_minutes: int = 15,
 ) -> str:
     """Build OAuth 2.0 authorization URL with per-user anti-CSRF state persisted in SQLite."""
     state = secrets.token_urlsafe(24)
-    await db.save_oauth_state(state, telegram_user_id, ttl_minutes=15)
+    await db.save_oauth_state(state, telegram_user_id, ttl_minutes=ttl_minutes)
 
     params = {
         "client_id": settings.google_client_id,

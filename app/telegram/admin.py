@@ -24,6 +24,7 @@ from app.telegram.media import (
 from app.telegram.media import (
     cleanup_user_media_dir as _cleanup_user_media_dir,
 )
+from app.telegram.progress import split_telegram_text
 
 if TYPE_CHECKING:
     from app.i18n.service import I18nService, UserI18nView
@@ -481,7 +482,8 @@ async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         lines.append(f"• {role_badge} — {identity}\n  🌐 {lang_tz}")
 
     lines.append("\n<i>To remove a member:</i> <code>/revoke &lt;telegram_user_id&gt;</code>")
-    await update.message.reply_html("\n".join(lines))
+    for chunk in split_telegram_text("\n".join(lines)):
+        await update.message.reply_html(chunk)
 
 
 async def cmd_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -515,41 +517,46 @@ async def cmd_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await update.message.reply_html(f"ℹ️ User <code>{target_id}</code> is not registered.")
         return
 
-    retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
-    cancelled_tasks = retry_queue.cancel_all_for_user(target_id) if retry_queue else 0
+    user_locks = get_user_locks(getattr(context, "bot_data", None))
+    async with user_locks.acquire(target_id):
+        retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
+        cancelled_tasks = retry_queue.cancel_all_for_user(target_id) if retry_queue else 0
 
-    target_tokens = await db.get_oauth_tokens(target_id)
-    if target_tokens is not None:
-        await revoke_google_token(target_tokens.refresh_token or target_tokens.access_token)
+        target_tokens = await db.get_oauth_tokens(target_id)
+        if target_tokens is not None:
+            await revoke_google_token(target_tokens.refresh_token or target_tokens.access_token)
 
-    deleted, media_paths = await db.delete_user_completely(target_id)
-    if media_paths:
-        _cleanup_media_files(media_paths, settings.media_cache_dir)
-    _cleanup_user_media_dir(settings.media_cache_dir, target_id)
+        deleted, media_paths = await db.delete_user_completely(target_id)
+        if media_paths:
+            _cleanup_media_files(media_paths, settings.media_cache_dir)
+        _cleanup_user_media_dir(settings.media_cache_dir, target_id)
 
-    bot = getattr(context, "bot", None)
-    if bot is not None and hasattr(bot, "delete_my_commands"):
-        try:
-            await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=target_id))
-        except Exception as exc:
-            logger.warning(
-                "Failed to clear BotCommandScopeChat for revoked user %s: %s", target_id, exc
-            )
+        bot = getattr(context, "bot", None)
+        if bot is not None and hasattr(bot, "delete_my_commands"):
+            try:
+                await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=target_id))
+            except Exception as exc:
+                logger.warning(
+                    "Failed to clear BotCommandScopeChat for revoked user %s: %s", target_id, exc
+                )
 
-    for state_key in (
-        "weekly_time_states",
-        "onboarding_states",
-        "llm_setup_states",
-        "lang_tz_states",
-        "custom_persona_states",
-        "admin_announce_states",
-        "barcode_pending",
-    ):
-        state_map = getattr(context, "bot_data", {}).get(state_key)
-        if isinstance(state_map, dict):
-            state_map.pop(target_id, None)
+        bot_data = getattr(context, "bot_data", None)
+        if isinstance(bot_data, dict):
+            for state_key in (
+                "weekly_time_states",
+                "onboarding_states",
+                "llm_setup_states",
+                "lang_tz_states",
+                "custom_persona_states",
+                "admin_announce_states",
+                "barcode_pending",
+                "synced_command_hashes",
+            ):
+                state_map = bot_data.get(state_key)
+                if isinstance(state_map, dict):
+                    state_map.pop(target_id, None)
 
-    get_user_locks(getattr(context, "bot_data", None)).discard(target_id)
+    user_locks.discard(target_id)
 
     logger.info(
         "Admin %s revoked user %s (deleted=%s, cancelled_retries=%s, removed_media=%s)",
@@ -580,9 +587,25 @@ async def build_announce_preview_and_keyboard(
     """
     from app.telegram.announcements import (
         ADMIN_ANNOUNCE_DRAFTS_KEY,
+        ADMIN_ANNOUNCE_MAX_LENGTH,
         AdminAnnouncementDraft,
         classify_announce_recipients,
     )
+
+    if len(raw_text) > ADMIN_ANNOUNCE_MAX_LENGTH:
+        i18n = context.bot_data.get("i18n")
+        if i18n is not None and hasattr(i18n, "msg"):
+            msg = i18n.msg(
+                "announce.too_long",
+                length=len(raw_text),
+                max_len=ADMIN_ANNOUNCE_MAX_LENGTH,
+            )
+        else:
+            msg = (
+                f"⚠️ Announcement is too long ({len(raw_text)} chars). "
+                f"Keep it under {ADMIN_ANNOUNCE_MAX_LENGTH} characters."
+            )
+        return msg, None
 
     split = await classify_announce_recipients(db, admin_user_id=admin_user_id, now_utc=now_utc)
     eligible = split.send_now + split.queue_for_business_hours
@@ -688,6 +711,10 @@ async def cmd_announce(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     announce_states: dict[int, bool] = context.bot_data.setdefault(ADMIN_ANNOUNCE_STATES_KEY, {})
     if not trailing:
+        for state_key in ("custom_persona_states", "weekly_time_states", "llm_setup_states"):
+            state_map = context.bot_data.get(state_key)
+            if isinstance(state_map, dict):
+                state_map.pop(user.telegram_user_id, None)
         announce_states[user.telegram_user_id] = True
         await update.message.reply_html(
             "📢 <b>New Admin Announcement</b>\n\n"

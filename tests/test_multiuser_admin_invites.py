@@ -566,3 +566,48 @@ async def test_invite_sends_admin_error_notice_when_guide_send_fails_with_telegr
     assert "Admin notice (do not forward)" in err_notice
     assert "TelegramError" in err_notice
     assert "can't parse entities" not in err_notice
+
+
+@pytest.mark.asyncio
+async def test_cmd_users_chunks_long_output_and_revoke_clears_synced_hashes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """cmd_users splits output exceeding 4096 chars; cmd_revoke drops synced_command_hashes."""
+    from app.telegram.admin import cmd_revoke, cmd_users
+
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100, username="admin_u", display_name="Admin")
+    for idx in range(60):
+        uid = 5000 + idx
+        tok, _ = await db.create_invite_token(created_by=100, label=f"u{idx}")
+        await db.redeem_invite_token(tok, telegram_user_id=uid, display_name="X" * 70)
+
+    reply_html = AsyncMock()
+    bot_data = {
+        "settings": settings,
+        "db": db,
+        "synced_command_hashes": {5000: "hash-a", 100: "hash-admin"},
+    }
+    await cmd_users(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            message=SimpleNamespace(reply_html=reply_html, reply_text=AsyncMock()),
+        ),
+        SimpleNamespace(bot=_make_bot_mock(), bot_data=bot_data),
+    )
+    assert reply_html.await_count >= 2
+    assert all(len(call.args[0]) <= 4096 for call in reply_html.await_args_list)
+
+    monkeypatch.setattr("app.telegram.admin.revoke_google_token", AsyncMock(return_value=True))
+    await cmd_revoke(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            message=SimpleNamespace(reply_html=AsyncMock(), reply_text=AsyncMock()),
+        ),
+        SimpleNamespace(args=["5000"], bot=_make_bot_mock(), bot_data=bot_data),
+    )
+    assert 5000 not in bot_data["synced_command_hashes"]
+    assert 100 in bot_data["synced_command_hashes"]

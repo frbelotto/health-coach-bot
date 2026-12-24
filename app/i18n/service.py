@@ -60,7 +60,12 @@ def normalize_language_code(raw: str) -> str:
     parts = cleaned.split("-")
     normalized = [parts[0].lower()]
     for sub in parts[1:]:
-        normalized.append(sub.upper() if len(sub) == 2 and sub.isalpha() else sub)
+        if len(sub) == 2 and sub.isalpha():
+            normalized.append(sub.upper())
+        elif len(sub) == 4 and sub.isalpha():
+            normalized.append(sub.title())
+        else:
+            normalized.append(sub)
     return "-".join(normalized)
 
 
@@ -90,9 +95,12 @@ _TELEGRAM_HTML_TAGS = frozenset(
 )
 _TAG_TOKEN_RE = re.compile(r"<(/?)([a-zA-Z]+)(\s+[^<>]*)?>")
 _A_HREF_ATTR_RE = re.compile(
-    r"""^\s+href\s*=\s*(?:"[^"<>]+"|'[^'<>]+')\s*$""",
+    r"""^\s+href\s*=\s*(?:"(?P<dq>[^"<>]+)"|'(?P<sq>[^'<>]+)')\s*$""",
     re.IGNORECASE,
 )
+_SAFE_HREF_RE = re.compile(r"^(?:https?://\S+|\{[A-Za-z_][A-Za-z0-9_]*\})$", re.IGNORECASE)
+_BAD_HTML_ENTITY_RE = re.compile(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)")
+_MAX_DEGRADED_LOCALE_RATIO = 0.10
 
 _UNTRANSLATED_STOPWORDS = frozenset(
     {
@@ -151,7 +159,9 @@ def _count_anchor_tags(text: str) -> int:
 
 
 def _is_valid_telegram_html(text: str) -> bool:
-    """Validate that all `<...>` tokens form balanced, supported Telegram HTML tags."""
+    """Validate balanced Telegram HTML tags, safe href schemes, and HTML entities."""
+    if _BAD_HTML_ENTITY_RE.search(text):
+        return False
     stack: list[str] = []
     pos = 0
     while True:
@@ -171,7 +181,11 @@ def _is_valid_telegram_html(text: str) -> bool:
             stack.pop()
         else:
             if tag == "a":
-                if not attrs or not _A_HREF_ATTR_RE.match(attrs):
+                href_match = _A_HREF_ATTR_RE.match(attrs) if attrs else None
+                if href_match is None:
+                    return False
+                href_val = (href_match.group("dq") or href_match.group("sq") or "").strip()
+                if not _SAFE_HREF_RE.match(href_val):
                     return False
             elif attrs:
                 return False
@@ -199,6 +213,8 @@ def _diagnose_translation_issue(candidate: Any, base_text: str) -> str | None:
         expected_anchors = _count_anchor_tags(base_text)
         if expected_anchors > 0 and _count_anchor_tags(candidate) != expected_anchors:
             return f"anchor tag count mismatch (expected {expected_anchors})"
+    elif "<" in candidate or ">" in candidate:
+        return "unexpected angle brackets in plain-text entry"
     return None
 
 
@@ -450,6 +466,7 @@ class I18nService:
             "messages": _hash_catalog(self._base_messages),
         }
         self._cache: dict[str, LocaleCatalog] = {}
+        self._missing_disk_locales: set[str] = set()
         self._lang_locks: dict[str, asyncio.Lock] = {}
         self._english_view = self.for_user("en-US", language_name="English", iana_timezone="UTC")
 
@@ -530,10 +547,30 @@ class I18nService:
             return True
         if norm in self._cache:
             return True
+        if norm in self._missing_disk_locales:
+            return False
         loaded = self._try_load_persisted_locales(norm)
         if loaded is not None:
             self._cache[norm] = loaded
+            self._missing_disk_locales.discard(norm)
             return True
+        self._missing_disk_locales.add(norm)
+        return False
+
+    async def _has_cached_locale_async(self, norm: str) -> bool:
+        """Async variant of ``has_cached_locale`` that offloads disk I/O to a worker thread."""
+        if is_english_code(norm):
+            return True
+        if norm in self._cache:
+            return True
+        if norm in self._missing_disk_locales:
+            return False
+        loaded = await asyncio.to_thread(self._try_load_persisted_locales, norm)
+        if loaded is not None:
+            self._cache[norm] = loaded
+            self._missing_disk_locales.discard(norm)
+            return True
+        self._missing_disk_locales.add(norm)
         return False
 
     def for_user(
@@ -563,12 +600,16 @@ class I18nService:
             catalog = self._base_catalog
         elif norm in self._cache:
             catalog = self._cache[norm]
+        elif norm in self._missing_disk_locales:
+            catalog = self._base_catalog
         else:
             loaded = self._try_load_persisted_locales(norm)
             if loaded is not None:
                 self._cache[norm] = loaded
+                self._missing_disk_locales.discard(norm)
                 catalog = loaded
             else:
+                self._missing_disk_locales.add(norm)
                 catalog = self._base_catalog
 
         return UserI18nView(
@@ -597,12 +638,12 @@ class I18nService:
         if is_english_code(norm):
             return self.for_user(norm, language_name=language_name, iana_timezone=iana_timezone)
 
-        if self.has_cached_locale(norm):
+        if await self._has_cached_locale_async(norm):
             return self.for_user(norm, language_name=language_name, iana_timezone=iana_timezone)
 
         lock = self._lang_locks.setdefault(norm, asyncio.Lock())
         async with lock:
-            if self.has_cached_locale(norm):
+            if await self._has_cached_locale_async(norm):
                 return self.for_user(norm, language_name=language_name, iana_timezone=iana_timezone)
 
             if llm_config is None and translator is None:
@@ -670,13 +711,53 @@ class I18nService:
                             exc,
                         )
 
+                post_buttons, post_button_hints = _collect_repair_entries(
+                    raw_buttons, self._base_buttons, "buttons"
+                )
+                post_commands, post_command_hints = _collect_repair_entries(
+                    raw_commands, self._base_commands, "commands"
+                )
+                post_messages, post_message_hints = _collect_repair_entries(
+                    raw_messages, self._base_messages, "messages"
+                )
+                total_entries = (
+                    len(self._base_buttons) + len(self._base_commands) + len(self._base_messages)
+                )
+                degraded_count = (
+                    len(post_button_hints) + len(post_command_hints) + len(post_message_hints)
+                )
+                degraded_ratio = (degraded_count / total_entries) if total_entries else 0.0
+
                 catalog = LocaleCatalog(
                     buttons=_validate_catalog(raw_buttons, self._base_buttons, "buttons"),
                     commands=_validate_catalog(raw_commands, self._base_commands, "commands"),
                     messages=_validate_catalog(raw_messages, self._base_messages, "messages"),
                 )
-                self._write_locale_files(norm, catalog)
+                if degraded_ratio > _MAX_DEGRADED_LOCALE_RATIO:
+                    logger.warning(
+                        "Refusing to persist degraded locale %s (%s/%s entries invalid or untranslated, %.1f%%).",
+                        norm,
+                        degraded_count,
+                        total_entries,
+                        degraded_ratio * 100.0,
+                    )
+                    if raise_on_error:
+                        raise RuntimeError(
+                            f"Locale {norm} translation quality too low "
+                            f"({degraded_count}/{total_entries} entries invalid or untranslated)."
+                        )
+                    return UserI18nView(
+                        language_code=norm,
+                        language_name=language_name.strip() or norm,
+                        iana_timezone=iana_timezone.strip() or "UTC",
+                        catalog=catalog,
+                        base_catalog=self._base_catalog,
+                        onboarding_templates=self._onboarding_templates,
+                    )
+
+                await asyncio.to_thread(self._write_locale_files, norm, catalog)
                 self._cache[norm] = catalog
+                self._missing_disk_locales.discard(norm)
             except Exception as exc:
                 if raise_on_error:
                     raise

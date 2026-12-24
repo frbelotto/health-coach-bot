@@ -9,6 +9,8 @@ from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatType
+from telegram.error import TelegramError
 from telegram.ext import ApplicationHandlerStop, ContextTypes
 
 from app.ai.personas import PRESET_PERSONAS, CoachPersona
@@ -27,15 +29,40 @@ from app.telegram.callbacks import CUSTOM_PERSONA_STATES_KEY, answer_callback_sa
 from app.telegram.handlers import build_start_welcome_html
 from app.telegram.llm_setup import (
     build_provider_selection_keyboard,
+    clear_llm_setup_state,
     handle_llm_callback,
     handle_llm_text_input,
     has_active_llm_setup_state,
 )
-from app.telegram.progress import ProgressTracker, keep_typing
+from app.telegram.progress import ProgressTracker, edit_query_message_safe, keep_typing
 
 logger = logging.getLogger(__name__)
 
 _ONBOARDING_STATES_KEY = "onboarding_states"
+_STEP2_CALLBACK_ACTIONS = frozenset({"onb:confirm", "onb:retry", "onb:cancel"})
+
+
+def _get_chat_type(update: Update) -> str | None:
+    """Return the update's chat type string when available, or None for minimal mocks."""
+    chat = getattr(update, "effective_chat", None)
+    chat_type = getattr(chat, "type", None) if chat is not None else None
+    if chat_type is None:
+        msg = getattr(update, "message", None)
+        if msg is None:
+            query = getattr(update, "callback_query", None)
+            msg = getattr(query, "message", None) if query is not None else None
+        msg_chat = getattr(msg, "chat", None) if msg is not None else None
+        chat_type = getattr(msg_chat, "type", None) if msg_chat is not None else None
+    return chat_type if isinstance(chat_type, str) else None
+
+
+def _is_slash_command(text: str, command: str) -> bool:
+    """Return True when ``text`` starts with ``/<command>`` (optionally ``@botname``)."""
+    if not text:
+        return False
+    first_token = text.strip().split(maxsplit=1)[0].lower()
+    base_cmd = first_token.split("@", 1)[0]
+    return base_cmd == f"/{command.lower()}"
 
 
 @dataclass(slots=True)
@@ -258,9 +285,23 @@ async def resolve_user_i18n(
 
 
 async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Group -1 gate enforcing 3-step per-user onboarding and lazy locale regeneration."""
+    """Group -1 gate enforcing private chat, 3-step onboarding, and lazy locale regeneration."""
     db: Database = context.bot_data["db"]
     i18n: I18nService = context.bot_data["i18n"]
+
+    msg_text = (update.message.text or "").strip() if update.message else ""
+    chat_type = _get_chat_type(update)
+    if chat_type is not None and chat_type != ChatType.PRIVATE:
+        if update.message and msg_text.startswith("/"):
+            try:
+                await update.message.reply_text(i18n.msg("errors.private_chat_only"))
+            except TelegramError as exc:
+                logger.warning(
+                    "Could not send private-chat-only notice in chat type %s: %s",
+                    chat_type,
+                    exc.__class__.__name__,
+                )
+        raise ApplicationHandlerStop
 
     raw_token = extract_invite_token(update.message.text if update.message else None)
     if raw_token is not None and await handle_invite_redemption(update, context, raw_token):
@@ -274,14 +315,18 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
         raise ApplicationHandlerStop
 
     uid = user.telegram_user_id
-    msg_text = (update.message.text or "").strip()
+
+    if _is_slash_command(msg_text, "llm"):
+        return
+
+    if _is_slash_command(msg_text, "cancel") and has_active_llm_setup_state(context, uid):
+        clear_llm_setup_state(context, uid)
+        await update.message.reply_text("❌ AI provider setup cancelled. Run /llm anytime.")
+        raise ApplicationHandlerStop
 
     if has_active_llm_setup_state(context, uid):
         if await handle_llm_text_input(update, context):
             raise ApplicationHandlerStop
-
-    if msg_text.startswith("/llm"):
-        return
 
     state = get_user_onboarding_state(context, uid)
     needs_initial = not user.language_code or not user.iana_timezone
@@ -304,7 +349,19 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
 
     # Step 2: Language & Timezone Setup (using user's own BYOK key)
     async with state.lock:
-        if is_reconfiguring and msg_text.lower() in ("/cancel", "cancel"):
+        fresh_user = await db.get_user(uid)
+        if fresh_user is None:
+            raise ApplicationHandlerStop
+        user = fresh_user
+        needs_initial = not user.language_code or not user.iana_timezone
+        is_reconfiguring = state.mode == "reconfigure" and state.stage != "idle"
+        if not needs_initial and not is_reconfiguring:
+            await resolve_user_i18n(context, user, update=update)
+            return
+
+        if is_reconfiguring and (
+            _is_slash_command(msg_text, "cancel") or msg_text.lower() == "cancel"
+        ):
             state.reset()
             user_view = await resolve_user_i18n(context, user, update=update)
             await update.message.reply_text(user_view.msg("profile.lang_tz_cancelled"))
@@ -405,16 +462,22 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
 
 
 async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Group -1 callback gate handling /llm setup and Step 2 onboarding confirmation."""
+    """Group -1 callback gate enforcing private chat, /llm setup, and onboarding confirmation."""
     db: Database = context.bot_data["db"]
     i18n: I18nService = context.bot_data["i18n"]
     settings: Settings = context.bot_data["settings"]
+
+    query = update.callback_query
+    chat_type = _get_chat_type(update)
+    if chat_type is not None and chat_type != ChatType.PRIVATE:
+        if query is not None:
+            await answer_callback_safe(query, i18n.msg("errors.private_chat_only"), show_alert=True)
+        raise ApplicationHandlerStop
 
     user = await get_authorized_user(update, db)
     if user is None:
         raise ApplicationHandlerStop
 
-    query = update.callback_query
     if not query or not query.data:
         raise ApplicationHandlerStop
 
@@ -424,7 +487,17 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
         await handle_llm_callback(update, context)
         raise ApplicationHandlerStop
 
+    if not user.language_code or not user.iana_timezone:
+        if query.data not in _STEP2_CALLBACK_ACTIONS:
+            await answer_callback_safe(
+                query,
+                "Please finish setup first (/llm, then your language & timezone).",
+                show_alert=True,
+            )
+            raise ApplicationHandlerStop
+
     if not query.data.startswith("onb:"):
+        await resolve_user_i18n(context, user, update=update)
         return
 
     await answer_callback_safe(query)
@@ -440,13 +513,13 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
                 if was_reconfigure
                 else i18n.onboarding("try_again_prompt")
             )
-            await query.edit_message_text(msg, reply_markup=None)
+            await edit_query_message_safe(query, msg, reply_markup=None)
             raise ApplicationHandlerStop
 
         if query.data == "onb:keep_default":
             user_view = await resolve_user_i18n(context, user, update=update)
             welcome_html = await build_start_welcome_html(db, user_view, uid)
-            await query.edit_message_text(welcome_html, parse_mode="HTML", reply_markup=None)
+            await edit_query_message_safe(query, welcome_html, parse_mode="HTML", reply_markup=None)
             raise ApplicationHandlerStop
 
         if query.data.startswith("onb:persona:"):
@@ -459,7 +532,7 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
                 await db.update_user_coach_settings(uid, persona=chosen.value)
             user_view = await resolve_user_i18n(context, user, update=update)
             welcome_html = await build_start_welcome_html(db, user_view, uid)
-            await query.edit_message_text(welcome_html, parse_mode="HTML", reply_markup=None)
+            await edit_query_message_safe(query, welcome_html, parse_mode="HTML", reply_markup=None)
             raise ApplicationHandlerStop
 
         if query.data == "onb:persona_custom":
@@ -468,7 +541,8 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
                 CUSTOM_PERSONA_STATES_KEY, {}
             )
             custom_states[uid] = "onboarding"
-            await query.edit_message_text(
+            await edit_query_message_safe(
+                query,
                 user_view.msg("coach_style.custom_prompt_ask"),
                 parse_mode="HTML",
                 reply_markup=None,
@@ -480,7 +554,9 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
             state.language_name = None
             state.iana_timezone = None
             state.stage = "awaiting_input"
-            await query.edit_message_text(i18n.onboarding("try_again_prompt"), reply_markup=None)
+            await edit_query_message_safe(
+                query, i18n.onboarding("try_again_prompt"), reply_markup=None
+            )
             raise ApplicationHandlerStop
 
         if query.data == "onb:confirm":
@@ -500,7 +576,8 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
             iana_tz = state.iana_timezone
             was_reconfigure = state.mode == "reconfigure"
 
-            await query.edit_message_text(
+            await edit_query_message_safe(
+                query,
                 i18n.onboarding(
                     "translating",
                     language_name=html.escape(lang_name),
@@ -528,7 +605,8 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
                     )
             except Exception:
                 logger.exception("Onboarding catalog translation failed for user %s", uid)
-                await query.edit_message_text(
+                await edit_query_message_safe(
+                    query,
                     i18n.onboarding(
                         "translation_error",
                         language_name=html.escape(lang_name),

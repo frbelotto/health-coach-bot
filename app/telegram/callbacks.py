@@ -493,7 +493,8 @@ async def _dispatch_callback_action(
     if action == "privacy" and target == "accept":
         await db.mark_privacy_accepted(user.id)
         google_url = await build_authorization_url(settings, db, user.id)
-        await query.edit_message_text(
+        await edit_query_message_safe(
+            query,
             text=i18n.msg("auth.instructions", google_url=html.escape(google_url)),
             parse_mode="HTML",
             disable_web_page_preview=True,
@@ -502,7 +503,7 @@ async def _dispatch_callback_action(
 
     if action == "deldata":
         if target == "cancel":
-            await query.edit_message_text(text=i18n.msg("delete_data.cancelled"))
+            await edit_query_message_safe(query, text=i18n.msg("delete_data.cancelled"))
             return
         if target == "confirm":
             tokens = await db.get_oauth_tokens(user.id)
@@ -541,7 +542,7 @@ async def _dispatch_callback_action(
                 if media_paths:
                     _cleanup_media_files(media_paths, settings.media_cache_dir)
                 _cleanup_user_media_dir(settings.media_cache_dir, user.id)
-                await query.edit_message_text(text=i18n.msg("delete_data.done_admin"))
+                await edit_query_message_safe(query, text=i18n.msg("delete_data.done_admin"))
                 return
 
             _, media_paths = await db.delete_user_completely(user.id)
@@ -560,7 +561,7 @@ async def _dispatch_callback_action(
                         exc,
                     )
 
-            await query.edit_message_text(text=i18n.msg("delete_data.done_member"))
+            await edit_query_message_safe(query, text=i18n.msg("delete_data.done_member"))
             return
         return
 
@@ -637,7 +638,8 @@ async def _dispatch_callback_action(
             custom_states.pop(user.id, None)
         if target == "coach":
             time_states.pop(user.id, None)
-            await query.edit_message_text(
+            await edit_query_message_safe(
+                query,
                 text=format_coach_style_menu(active_user, i18n=i18n),
                 parse_mode="HTML",
                 reply_markup=build_coach_style_keyboard(active_user, i18n=i18n),
@@ -655,7 +657,8 @@ async def _dispatch_callback_action(
             time_states.pop(user.id, None)
             updated_user = await db.update_user_coach_settings(user.id, persona=chosen.value)
             await db.clear_coach_messages(user.id)
-            await query.edit_message_text(
+            await edit_query_message_safe(
+                query,
                 text=format_coach_style_menu(updated_user, i18n=i18n, switched=True),
                 parse_mode="HTML",
                 reply_markup=build_coach_style_keyboard(updated_user, i18n=i18n),
@@ -686,7 +689,8 @@ async def _dispatch_callback_action(
                 user.id,
                 history_feedback_enabled=not active_user.coach_history_feedback_enabled,
             )
-            await query.edit_message_text(
+            await edit_query_message_safe(
+                query,
                 text=format_coach_style_menu(updated_user, i18n=i18n),
                 parse_mode="HTML",
                 reply_markup=build_coach_style_keyboard(updated_user, i18n=i18n),
@@ -698,7 +702,8 @@ async def _dispatch_callback_action(
                 user.id,
                 life_impact_enabled=not active_user.coach_life_impact_enabled,
             )
-            await query.edit_message_text(
+            await edit_query_message_safe(
+                query,
                 text=format_coach_style_menu(updated_user, i18n=i18n),
                 parse_mode="HTML",
                 reply_markup=build_coach_style_keyboard(updated_user, i18n=i18n),
@@ -785,7 +790,8 @@ async def _dispatch_callback_action(
             )
             if not has_schedule:
                 time_states.pop(user.id, None)
-                await query.edit_message_text(
+                await edit_query_message_safe(
+                    query,
                     text=i18n.msg(
                         "profile.weekly_pick_day",
                         current=html.escape(i18n.msg("profile.weekly_not_set")),
@@ -800,7 +806,7 @@ async def _dispatch_callback_action(
                 enabled=not active_user.weekly_summary_enabled,
             )
             text, kb = await render_profile_message(db, settings, updated_user, i18n)
-            await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=kb)
+            await edit_query_message_safe(query, text=text, parse_mode="HTML", reply_markup=kb)
             return
 
         if target == "schedule":
@@ -811,7 +817,8 @@ async def _dispatch_callback_action(
                 if schedule is not None
                 else html.escape(i18n.msg("profile.weekly_not_set"))
             )
-            await query.edit_message_text(
+            await edit_query_message_safe(
+                query,
                 text=i18n.msg(
                     "profile.weekly_pick_day",
                     current=current_display,
@@ -860,18 +867,19 @@ async def _dispatch_callback_action(
                 return
             time_states.pop(user.id, None)
             text, kb = await render_profile_message(db, settings, updated_user, i18n)
-            await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=kb)
+            await edit_query_message_safe(query, text=text, parse_mode="HTML", reply_markup=kb)
             return
 
         if target == "lang_tz":
             time_states.pop(user.id, None)
             if await db.get_user_llm_config(user.id) is None:
-                await query.edit_message_text(text=i18n.msg("llm.not_configured"))
+                await edit_query_message_safe(query, text=i18n.msg("llm.not_configured"))
                 return
             from app.telegram.onboarding import start_locale_reconfiguration
 
             start_locale_reconfiguration(context, user.id)
-            await query.edit_message_text(
+            await edit_query_message_safe(
+                query,
                 text=i18n.msg("profile.lang_tz_prompt"),
                 parse_mode="HTML",
             )
@@ -887,13 +895,15 @@ async def _dispatch_callback_action(
 
             existing_llm = await db.get_user_llm_config(user.id)
             if existing_llm is None:
-                await query.edit_message_text(
+                await edit_query_message_safe(
+                    query,
                     text="🤖 <b>Configure Your AI Provider (BYOK)</b>\n\nSelect an official cloud provider below:",
                     parse_mode="HTML",
                     reply_markup=build_provider_selection_keyboard(show_back=False),
                 )
             else:
-                await query.edit_message_text(
+                await edit_query_message_safe(
+                    query,
                     text=format_llm_panel_html(existing_llm),
                     parse_mode="HTML",
                     reply_markup=build_llm_panel_keyboard(),
@@ -903,18 +913,18 @@ async def _dispatch_callback_action(
         if target == "back":
             time_states.pop(user.id, None)
             text, kb = await render_profile_message(db, settings, active_user, i18n)
-            await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=kb)
+            await edit_query_message_safe(query, text=text, parse_mode="HTML", reply_markup=kb)
             return
 
     if action == "toggle":
         try:
             draft_id = int(target)
         except ValueError:
-            await query.edit_message_text(i18n.msg("callbacks.invalid_draft"))
+            await edit_query_message_safe(query, i18n.msg("callbacks.invalid_draft"))
             return
         draft = await db.get_meal_draft(draft_id)
         if not draft or draft.telegram_user_id != user.id or draft.status != "active":
-            await query.edit_message_text(i18n.msg("callbacks.draft_expired"))
+            await edit_query_message_safe(query, i18n.msg("callbacks.draft_expired"))
             return
 
         new_mode = "grouped" if draft.granularity_mode == "separated" else "separated"
@@ -928,7 +938,7 @@ async def _dispatch_callback_action(
             show_life_impact=active_user.coach_life_impact_enabled,
         )
         keyboard = build_draft_keyboard(draft_id, new_mode, len(analysis.items) > 1, i18n)
-        await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=keyboard)
+        await edit_query_message_safe(query, text=text, parse_mode="HTML", reply_markup=keyboard)
         return
 
     if action == "cancel":

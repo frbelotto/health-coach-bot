@@ -10,7 +10,7 @@ from datetime import UTC, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from telegram.error import Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 
 from app.db import Database, UserRecord
 from app.i18n.service import normalize_language_code
@@ -26,6 +26,7 @@ BUSINESS_HOURS_END = 18
 ANNOUNCEMENT_COOLDOWN_HOURS = 24
 ANNOUNCEMENT_DISPATCH_INTERVAL_SECONDS = 900
 ANNOUNCEMENT_THROTTLE_SECONDS = 0.05
+ADMIN_ANNOUNCE_MAX_LENGTH = 3500
 ADMIN_ANNOUNCE_STATES_KEY = "admin_announce_states"
 ADMIN_ANNOUNCE_DRAFTS_KEY = "admin_announce_drafts"
 ADMIN_ANNOUNCE_DRAFT_TTL_MINUTES = 30
@@ -137,6 +138,17 @@ def next_business_window_utc(
     return local_open.astimezone(UTC)
 
 
+def _has_valid_timezone(iana_timezone: str | None) -> bool:
+    """Return True when ``iana_timezone`` resolves to a valid ZoneInfo."""
+    if not iana_timezone:
+        return False
+    try:
+        ZoneInfo(iana_timezone)
+        return True
+    except ZoneInfoNotFoundError:
+        return False
+
+
 async def classify_announce_recipients(
     db: Database,
     *,
@@ -164,6 +176,13 @@ async def classify_announce_recipients(
             user.last_announced_at is not None and user.last_announced_at > cutoff
         ):
             skipped_cooldown.append(user)
+        elif not _has_valid_timezone(user.iana_timezone):
+            logger.warning(
+                "Skipping announcement recipient user=%s with invalid timezone %r.",
+                user.telegram_user_id,
+                user.iana_timezone,
+            )
+            continue
         elif is_within_business_hours(user.iana_timezone, now_utc=ref_utc):
             send_now.append(user)
         else:
@@ -182,7 +201,7 @@ async def _send_with_retry_after(
     chat_id: int,
     text: str,
 ) -> Any:
-    """Send a Telegram message, respecting ``RetryAfter`` flood-control backoff once."""
+    """Send a Telegram message, respecting ``RetryAfter`` backoff once when ``<= 30s``."""
     try:
         return await send_message_safe(bot, chat_id=chat_id, text=text)
     except RetryAfter as exc:
@@ -190,8 +209,9 @@ async def _send_with_retry_after(
         seconds = (
             raw_delay.total_seconds() if isinstance(raw_delay, timedelta) else float(raw_delay)
         )
-        delay = min(max(seconds, 0.1), 30.0)
-        await asyncio.sleep(delay)
+        if seconds > 30.0:
+            raise
+        await asyncio.sleep(max(seconds, 0.1))
         return await send_message_safe(bot, chat_id=chat_id, text=text)
 
 
@@ -301,10 +321,12 @@ async def broadcast_admin_announcement(
             return locale_texts.get(norm, raw_text)
 
         sem = asyncio.Semaphore(3)
+        rate_lock = asyncio.Lock()
 
         async def _send_one(recipient: UserRecord) -> str:
             async with sem:
-                await asyncio.sleep(ANNOUNCEMENT_THROTTLE_SECONDS)
+                async with rate_lock:
+                    await asyncio.sleep(ANNOUNCEMENT_THROTTLE_SECONDS)
                 try:
                     await _send_with_retry_after(
                         bot,
@@ -319,6 +341,17 @@ async def broadcast_admin_announcement(
                         recipient.telegram_user_id,
                     )
                     return "blocked"
+                except RetryAfter:
+                    logger.warning(
+                        "Admin broadcast hit extended RetryAfter for user=%s; queueing for retry.",
+                        recipient.telegram_user_id,
+                    )
+                    await db.enqueue_pending_announcement(
+                        telegram_user_id=recipient.telegram_user_id,
+                        message_text=_text_for(recipient),
+                        deliver_after=ref_utc + timedelta(minutes=5),
+                    )
+                    return "queued"
                 except TelegramError as exc:
                     logger.warning(
                         "Admin broadcast failed for user=%s: %s",
@@ -327,9 +360,18 @@ async def broadcast_admin_announcement(
                     )
                     return "failed"
 
-        outcomes = list(await asyncio.gather(*(_send_one(u) for u in split.send_now)))
+        raw_outcomes = await asyncio.gather(
+            *(_send_one(u) for u in split.send_now), return_exceptions=True
+        )
+        outcomes: list[str] = []
+        for outcome in raw_outcomes:
+            if isinstance(outcome, BaseException):
+                logger.error("Unexpected error in admin broadcast send task", exc_info=outcome)
+                outcomes.append("failed")
+            else:
+                outcomes.append(outcome)
 
-        queued_count = 0
+        queued_count = sum(1 for o in outcomes if o == "queued")
         for recipient in split.queue_for_business_hours:
             deliver_at = next_business_window_utc(recipient.iana_timezone, now_utc=ref_utc)
             await db.enqueue_pending_announcement(
@@ -381,17 +423,27 @@ async def dispatch_due_pending_announcements(
             return 0, 0, 0
 
         sem = asyncio.Semaphore(3)
-        ready_rows = [
-            (rec, user)
-            for rec, user in due_rows
-            if is_within_business_hours(user.iana_timezone, now_utc=ref_utc)
-        ]
+        rate_lock = asyncio.Lock()
+        ready_rows = []
+        for rec, user in due_rows:
+            if not _has_valid_timezone(user.iana_timezone):
+                logger.warning(
+                    "Deleting queued announcement id=%s for user=%s with invalid timezone %r.",
+                    rec.id,
+                    user.telegram_user_id,
+                    user.iana_timezone,
+                )
+                await db.delete_pending_announcement(rec.id)
+                continue
+            if is_within_business_hours(user.iana_timezone, now_utc=ref_utc):
+                ready_rows.append((rec, user))
         if not ready_rows:
             return 0, 0, 0
 
         async def _deliver_one(rec_id: int, user_id: int, text: str) -> str:
             async with sem:
-                await asyncio.sleep(ANNOUNCEMENT_THROTTLE_SECONDS)
+                async with rate_lock:
+                    await asyncio.sleep(ANNOUNCEMENT_THROTTLE_SECONDS)
                 try:
                     await _send_with_retry_after(bot, chat_id=user_id, text=text)
                     await db.delete_pending_announcement(rec_id)
@@ -404,6 +456,22 @@ async def dispatch_due_pending_announcements(
                     )
                     await db.delete_pending_announcement(rec_id)
                     return "blocked"
+                except BadRequest as exc:
+                    logger.warning(
+                        "Deleting queued announcement id=%s for user=%s due to permanent BadRequest: %s",
+                        rec_id,
+                        user_id,
+                        exc.__class__.__name__,
+                    )
+                    await db.delete_pending_announcement(rec_id)
+                    return "failed"
+                except RetryAfter as exc:
+                    logger.warning(
+                        "Extended RetryAfter delivering queued announcement to user=%s (%s); keeping queued.",
+                        user_id,
+                        exc.__class__.__name__,
+                    )
+                    return "failed"
                 except (NetworkError, TimedOut, TelegramError) as exc:
                     logger.warning(
                         "Transient error delivering queued announcement to user=%s: %s",
@@ -412,14 +480,20 @@ async def dispatch_due_pending_announcements(
                     )
                     return "failed"
 
-        outcomes = list(
-            await asyncio.gather(
-                *(
-                    _deliver_one(rec.id, user.telegram_user_id, rec.message_text)
-                    for rec, user in ready_rows
-                )
-            )
+        raw_outcomes = await asyncio.gather(
+            *(
+                _deliver_one(rec.id, user.telegram_user_id, rec.message_text)
+                for rec, user in ready_rows
+            ),
+            return_exceptions=True,
         )
+        outcomes: list[str] = []
+        for outcome in raw_outcomes:
+            if isinstance(outcome, BaseException):
+                logger.error("Unexpected error in queued announcement dispatch", exc_info=outcome)
+                outcomes.append("failed")
+            else:
+                outcomes.append(outcome)
         return (
             sum(1 for o in outcomes if o == "sent"),
             sum(1 for o in outcomes if o == "blocked"),

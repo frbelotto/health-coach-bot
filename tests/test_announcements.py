@@ -393,3 +393,71 @@ async def test_announce_status_off_hours_count_and_shared_broadcast_lock(
     monkeypatch.setattr("app.telegram.announcements.asyncio.sleep", AsyncMock())
     await dispatch_due_pending_announcements(bot, db, bot_data=ctx.bot_data, now_utc=ref_utc)
     assert _BROADCAST_LOCK_KEY in ctx.bot_data
+
+
+@pytest.mark.asyncio
+async def test_announce_length_cap_bad_request_invalid_tz_and_extended_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Enforce <=3500 cap, delete BadRequest/invalid-tz rows, and keep extended RetryAfter rows."""
+    from telegram.error import BadRequest, RetryAfter
+
+    from app.telegram.admin import build_announce_preview_and_keyboard
+    from app.telegram.announcements import ADMIN_ANNOUNCE_MAX_LENGTH
+
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    await db.update_user_locale(
+        100, language_code="en-US", language_name="English", iana_timezone="UTC"
+    )
+    i18n = I18nService(settings.i18n_locales_dir)
+    ctx = SimpleNamespace(bot=None, bot_data={"settings": settings, "db": db, "i18n": i18n})
+
+    too_long = "A" * (ADMIN_ANNOUNCE_MAX_LENGTH + 1)
+    preview, kb = await build_announce_preview_and_keyboard(
+        context=ctx, db=db, admin_user_id=100, raw_text=too_long
+    )
+    assert kb is None
+    assert str(ADMIN_ANNOUNCE_MAX_LENGTH) in preview
+
+    # Seed three queued rows: BadRequest, invalid ZoneInfo (corrupted row), and extended RetryAfter (>30s)
+    for uid in (301, 302, 303):
+        tok, _ = await db.create_invite_token(created_by=100, label=f"u{uid}")
+        await db.redeem_invite_token(tok, telegram_user_id=uid)
+        await db.update_user_locale(
+            uid, language_code="en-US", language_name="English", iana_timezone="UTC"
+        )
+    async with db._connect() as conn:  # noqa: SLF001
+        await conn.execute(
+            "UPDATE users SET iana_timezone = ? WHERE telegram_user_id = ?",
+            ("Mars/Phobos", 302),
+        )
+        await conn.commit()
+    ref_utc = datetime(2026, 12, 14, 12, 0, tzinfo=UTC)
+    for uid in (301, 302, 303):
+        await db.enqueue_pending_announcement(
+            telegram_user_id=uid,
+            message_text="hi",
+            deliver_after=ref_utc - timedelta(minutes=1),
+        )
+
+    async def fake_send_safe(_bot, *, chat_id: int, text: str):
+        if chat_id == 301:
+            raise BadRequest("chat not found")
+        if chat_id == 303:
+            raise RetryAfter(120)
+        return SimpleNamespace(message_id=1)
+
+    monkeypatch.setattr("app.telegram.announcements.send_message_safe", fake_send_safe)
+    monkeypatch.setattr("app.telegram.announcements.asyncio.sleep", AsyncMock())
+    bot = SimpleNamespace(send_message=AsyncMock())
+
+    sent, blocked, failed = await dispatch_due_pending_announcements(
+        bot, db, bot_data=ctx.bot_data, now_utc=ref_utc
+    )
+    assert (sent, blocked, failed) == (0, 0, 2)
+    remaining_uids = await db.list_pending_announcement_user_ids()
+    assert remaining_uids == {303}

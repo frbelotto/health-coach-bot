@@ -168,7 +168,7 @@ async def test_3_step_onboarding_flow_and_unauthorized_gate(
             ),
             ctx,
         )
-    assert "[pt-BR]" in welcome_edit.await_args.args[0]
+    assert "[pt-BR]" in welcome_edit.await_args.kwargs["text"]
 
 
 @pytest.mark.asyncio
@@ -518,3 +518,103 @@ async def test_today_deterministic_and_oauth_callback_localized(
         resp = await client.get("/oauth/callback", params={"error": "access_denied"})
     assert resp.status_code == 400
     assert resp.headers.get("cache-control") == "no-store"
+
+
+@pytest.mark.asyncio
+async def test_private_chat_gate_and_unonboarded_callback_block(tmp_path: Path) -> None:
+    """Group messages/callbacks and un-onboarded non-onboarding callbacks are blocked."""
+    from telegram.constants import ChatType
+
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(555)
+    i18n = I18nService(settings.i18n_locales_dir)
+    ctx = SimpleNamespace(bot=None, bot_data={"settings": settings, "db": db, "i18n": i18n})
+
+    # Group slash command gets private-chat warning and stops propagation
+    cmd_reply = AsyncMock()
+    with pytest.raises(ApplicationHandlerStop):
+        await handle_onboarding_message(
+            SimpleNamespace(
+                effective_user=SimpleNamespace(id=555),
+                effective_chat=SimpleNamespace(type=ChatType.GROUP, id=-10),
+                message=SimpleNamespace(text="/start", reply_text=cmd_reply),
+            ),
+            ctx,
+        )
+    cmd_reply.assert_awaited_once()
+    assert "private" in cmd_reply.await_args.args[0].lower()
+
+    # Non-command group chatter is silently dropped
+    chatter_reply = AsyncMock()
+    with pytest.raises(ApplicationHandlerStop):
+        await handle_onboarding_message(
+            SimpleNamespace(
+                effective_user=SimpleNamespace(id=555),
+                effective_chat=SimpleNamespace(type=ChatType.SUPERGROUP, id=-20),
+                message=SimpleNamespace(text="hello everyone", reply_text=chatter_reply),
+            ),
+            ctx,
+        )
+    chatter_reply.assert_not_awaited()
+
+    # Group callback answers with alert and stops propagation
+    grp_answer = AsyncMock()
+    with pytest.raises(ApplicationHandlerStop):
+        await handle_onboarding_callback(
+            SimpleNamespace(
+                effective_user=SimpleNamespace(id=555),
+                effective_chat=SimpleNamespace(type=ChatType.GROUP, id=-10),
+                callback_query=SimpleNamespace(data="prof:coach", answer=grp_answer),
+            ),
+            ctx,
+        )
+    assert grp_answer.await_args.kwargs["show_alert"] is True
+
+    # Un-onboarded user cannot bypass gate via prof:* callback
+    bypass_answer = AsyncMock()
+    with pytest.raises(ApplicationHandlerStop):
+        await handle_onboarding_callback(
+            SimpleNamespace(
+                effective_user=SimpleNamespace(id=555),
+                effective_chat=SimpleNamespace(type=ChatType.PRIVATE, id=555),
+                callback_query=SimpleNamespace(data="prof:coach", answer=bypass_answer),
+            ),
+            ctx,
+        )
+    assert bypass_answer.await_args.kwargs["show_alert"] is True
+
+
+@pytest.mark.asyncio
+async def test_i18n_script_normalization_html_security_and_degraded_guard(tmp_path: Path) -> None:
+    """Validate 4-letter script casing, strict HTML/href/entity rules, and >10% manifest guard."""
+    from app.i18n.service import _diagnose_translation_issue, normalize_language_code
+
+    assert normalize_language_code("zh-hans-cn") == "zh-Hans-CN"
+    assert normalize_language_code("sr_latn_rs") == "sr-Latn-RS"
+
+    assert _diagnose_translation_issue("Hello <b>bad</b>", "Hello world") is not None
+    assert _diagnose_translation_issue('<a href="javascript:alert(1)">x</a>', '<a href="{u}">x</a>')
+    assert _diagnose_translation_issue("<b>A & B</b>", "<b>A &amp; B</b>") is not None
+    assert _diagnose_translation_issue("<b>A &amp; B</b>", "<b>A &amp; B</b>") is None
+
+    i18n = I18nService(tmp_path / "locales")
+    degraded_translator = AsyncMock(
+        return_value=(
+            dict(i18n._base_buttons),
+            dict(i18n._base_commands),
+            dict(i18n._base_messages),
+        )  # noqa: SLF001
+    )
+    with pytest.raises(RuntimeError, match="quality too low"):
+        await i18n.ensure_locale(
+            "pt-BR",
+            language_name="Português (Brasil)",
+            iana_timezone="America/Sao_Paulo",
+            llm_config=TEST_LLM_CONFIG,
+            translator=degraded_translator,
+            raise_on_error=True,
+        )
+    assert not (tmp_path / "locales" / "pt-BR" / "manifest.json").exists()
+    assert not i18n.has_cached_locale("pt-BR")

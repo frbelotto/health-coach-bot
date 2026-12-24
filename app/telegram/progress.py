@@ -288,7 +288,7 @@ async def edit_query_message_safe(
     if disable_web_page_preview is not None:
         kwargs["disable_web_page_preview"] = disable_web_page_preview
     try:
-        await query.edit_message_text(safe_text, **kwargs)
+        await query.edit_message_text(text=safe_text, **kwargs)
         return True
     except BadRequest as exc:
         if _is_not_modified_error(exc):
@@ -297,7 +297,7 @@ async def edit_query_message_safe(
             kwargs.pop("parse_mode", None)
             try:
                 plain_text = truncate_telegram_text(html_to_plain_text(safe_text))[0]
-                await query.edit_message_text(plain_text, **kwargs)
+                await query.edit_message_text(text=plain_text, **kwargs)
                 return True
             except BadRequest as retry_exc:
                 return _is_not_modified_error(retry_exc)

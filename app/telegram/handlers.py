@@ -597,7 +597,12 @@ async def cmd_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     db: Database = context.bot_data["db"]
     user_id = user.telegram_user_id
 
-    for state_key in (CUSTOM_PERSONA_STATES_KEY, ADMIN_ANNOUNCE_STATES_KEY, WEEKLY_TIME_STATES_KEY):
+    for state_key in (
+        CUSTOM_PERSONA_STATES_KEY,
+        ADMIN_ANNOUNCE_STATES_KEY,
+        WEEKLY_TIME_STATES_KEY,
+        "llm_setup_states",
+    ):
         state_map = context.bot_data.get(state_key)
         if isinstance(state_map, dict):
             state_map.pop(user_id, None)
@@ -1368,16 +1373,17 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     user_id = update.effective_user.id
+
+    from app.telegram.llm_setup import handle_llm_text_input
+
+    if await handle_llm_text_input(update, context):
+        return
+
     async with get_user_locks(context.bot_data).acquire(user_id):
         refreshed = await _refresh_user_and_i18n(context, user_id)
         if refreshed is None:
             return
         user, i18n = refreshed
-
-        from app.telegram.llm_setup import handle_llm_text_input
-
-        if await handle_llm_text_input(update, context):
-            return
 
         db: Database = context.bot_data["db"]
 

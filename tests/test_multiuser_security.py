@@ -1048,3 +1048,71 @@ async def test_revoke_and_delete_data_cancel_only_target_user_retries_and_media(
     assert rq.active_count_for_user(100) == 1
     assert not u202_dir.exists()
     assert (u100_dir / "keep.jpg").exists()
+
+
+@pytest.mark.asyncio
+async def test_llm_setup_rejects_slash_commands_and_warns_on_delete_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Slash commands are rejected without deleting/probing; failed secret delete warns user."""
+    from telegram.error import TelegramError
+
+    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    i18n = I18nService(settings.i18n_locales_dir)
+    ctx = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
+
+    await handle_llm_callback(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            callback_query=SimpleNamespace(
+                data="llm:pick:openai",
+                answer=AsyncMock(),
+                edit_message_text=AsyncMock(),
+            ),
+        ),
+        ctx,
+    )
+
+    probe_mock = AsyncMock(
+        return_value=SimpleNamespace(status=KeyValidationStatus.INVALID_KEY, detail="401")
+    )
+    monkeypatch.setattr("app.telegram.llm_setup.validate_provider_api_key", probe_mock)
+
+    slash_del = AsyncMock()
+    slash_reply = AsyncMock()
+    await handle_llm_text_input(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            message=SimpleNamespace(
+                text="/today",
+                delete=slash_del,
+                reply_text=slash_reply,
+                reply_html=AsyncMock(),
+            ),
+        ),
+        ctx,
+    )
+    slash_del.assert_not_awaited()
+    probe_mock.assert_not_awaited()
+    assert "/cancel" in slash_reply.await_args.args[0]
+
+    fail_del = AsyncMock(side_effect=TelegramError("Message can't be deleted"))
+    warn_reply = AsyncMock()
+    await handle_llm_text_input(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            message=SimpleNamespace(
+                text="sk-secret-key-1234567890",
+                delete=fail_del,
+                reply_text=AsyncMock(),
+                reply_html=warn_reply,
+            ),
+        ),
+        ctx,
+    )
+    fail_del.assert_awaited_once()
+    assert "delete it manually" in warn_reply.await_args.args[0].lower()

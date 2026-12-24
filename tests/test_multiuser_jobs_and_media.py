@@ -138,7 +138,7 @@ async def test_multiuser_weekly_dispatcher_schedules_isolation_and_idempotency(
     due_utc = datetime(2026, 12, 7, 12, 5, tzinfo=UTC)
     await weekly_summary_dispatcher_job(ctx, now_utc=due_utc)
 
-    # User 100 failed -> gets error message, last_weekly_summary_key NOT marked (PR #16)
+    # User 100 failed terminally -> gets 1 error notice AND last_weekly_summary_key marked (no 1-min spam loop)
     # User 202 succeeded -> gets summary, last_weekly_summary_key marked 2026-W50
     # Users 303 & 404 skipped
     assert (202, "📊 Weekly Coach Summary\n\nSummary for 202") in sent_messages
@@ -147,13 +147,13 @@ async def test_multiuser_weekly_dispatcher_schedules_isolation_and_idempotency(
 
     u100 = await db.get_user(100)
     u202 = await db.get_user(202)
-    assert u100 is not None and u100.last_weekly_summary_key is None
+    assert u100 is not None and u100.last_weekly_summary_key == "2026-W50"
     assert u202 is not None and u202.last_weekly_summary_key == "2026-W50"
 
-    # Second run in the same week does NOT resend to 202
+    # Second run in the same week does NOT resend to 100 or 202
     sent_messages.clear()
     await weekly_summary_dispatcher_job(ctx, now_utc=due_utc + timedelta(minutes=1))
-    assert all(cid != 202 for cid, _ in sent_messages)
+    assert all(cid not in (100, 202) for cid, _ in sent_messages)
 
 
 @pytest.mark.asyncio
@@ -234,3 +234,146 @@ async def test_user_media_dir_and_retry_invalid_key_message(tmp_path: Path) -> N
     # Queued retry hits 401 INVALID_API_KEY -> notifies with llm.invalid_key_runtime
     await rq.execute_task(task_id, bot=bot, job_queue=job_queue, i18n=i18n)
     assert "rejected by the provider" in bot.edit_message_text.await_args.kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_weekly_summary_terminal_outcomes_and_active_retry_dedup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """GoogleHealthAuthError, Forbidden, and retry on_terminal mark the week; active retry waits."""
+    from telegram.error import Forbidden
+
+    from app.google_health.client import GoogleHealthAuthError
+
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    for uid, is_admin_u in ((100, True), (201, False), (202, False)):
+        if is_admin_u:
+            await db.ensure_admin_user(uid)
+        else:
+            tok, _ = await db.create_invite_token(created_by=100, label=f"u{uid}")
+            await db.redeem_invite_token(tok, telegram_user_id=uid)
+        await db.update_user_locale(
+            uid, language_code="en-US", language_name="English", iana_timezone="UTC"
+        )
+        await db.update_user_weekly_summary(uid, enabled=True, day_of_week=0, hour=9, minute=0)
+        await db.save_user_llm_config(uid, _llm_cfg())
+        await db.save_oauth_tokens(
+            uid, access_token=f"a{uid}", refresh_token=f"r{uid}", expires_in_seconds=3600, scope="s"
+        )
+
+    async def fake_range(scoped_gh, **_kw):
+        if scoped_gh.telegram_user_id == 100:
+            raise GoogleHealthAuthError("session_expired")
+        return SimpleNamespace()
+
+    async def fake_generate(deps, **_kw):
+        if deps.telegram_user_id == 202:
+            raise ModelUnavailableError("m", "503")
+        return f"Summary {deps.telegram_user_id}"
+
+    async def fake_send(**kwargs):
+        if kwargs["chat_id"] == 201:
+            raise Forbidden("bot was blocked by the user")
+        return SimpleNamespace(message_id=10)
+
+    monkeypatch.setattr("app.telegram.jobs.get_health_range_summary", fake_range)
+    monkeypatch.setattr("app.telegram.jobs.generate_weekly_summary_text", fake_generate)
+
+    bot = SimpleNamespace(
+        send_message=AsyncMock(side_effect=fake_send),
+        edit_message_text=AsyncMock(),
+    )
+    job_queue = SimpleNamespace(
+        run_once=lambda *a, **kw: SimpleNamespace(schedule_removal=lambda: None)
+    )
+    i18n = I18nService(settings.i18n_locales_dir)
+    gh_client = GoogleHealthClient(settings, db, i18n=i18n)
+    rq = RetryQueueService(retry_delays=(60,))
+    ctx = SimpleNamespace(
+        bot=bot,
+        job_queue=job_queue,
+        bot_data={
+            "settings": settings,
+            "db": db,
+            "gh_client": gh_client,
+            "i18n": i18n,
+            "retry_queue": rq,
+        },
+    )
+
+    due_utc = datetime(2026, 12, 7, 9, 5, tzinfo=UTC)
+    await weekly_summary_dispatcher_job(ctx, now_utc=due_utc)
+
+    # 100 (auth error) and 201 (Forbidden) marked complete immediately
+    assert (await db.get_user(100)).last_weekly_summary_key == "2026-W50"
+    assert (await db.get_user(201)).last_weekly_summary_key == "2026-W50"
+    # 202 (transient 503) stays unmarked while retry is active
+    assert (await db.get_user(202)).last_weekly_summary_key is None
+    assert rq.active_count_for_user(202) == 1
+
+    # Cancelling the retry fires on_terminal -> marks week complete (no re-enqueue loop)
+    task_id = next(iter(rq._tasks))  # noqa: SLF001
+    assert await rq.cancel_task(task_id, 202)
+    assert (await db.get_user(202)).last_weekly_summary_key == "2026-W50"
+
+
+@pytest.mark.asyncio
+async def test_cleanup_stale_media_job_protects_inflight_and_isolates_errors(
+    tmp_path: Path,
+) -> None:
+    """cleanup_stale_media_job protects in-flight drafts, isolates errors, and purges TTL state."""
+    from app.telegram.callbacks import (
+        IN_FLIGHT_DRAFT_IDS_KEY,
+        WEEKLY_TIME_STATES_KEY,
+    )
+    from app.telegram.jobs import cleanup_stale_media_job
+    from app.telegram.retry_queue import RetryTask, RetryTaskStatus
+
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    draft = await db.create_meal_draft(
+        telegram_user_id=100,
+        chat_id=100,
+        draft_json="{}",
+        granularity_mode="separated",
+        message_history_json=None,
+        media_paths=[],
+        ttl_minutes=-1,
+    )
+
+    rq = RetryQueueService(retry_delays=(10,), manual_ttl_hours=1)
+    on_terminal = AsyncMock()
+    old_time = datetime.now(UTC) - timedelta(hours=2)
+    rq._tasks["t-exp"] = RetryTask(  # noqa: SLF001
+        task_id="t-exp",
+        telegram_user_id=100,
+        chat_id=100,
+        original_message_id=None,
+        operation=None,
+        task_label="weekly_summary",
+        status=RetryTaskStatus.AWAITING_MANUAL,
+        updated_at=old_time,
+        status_message_id=99,
+        on_terminal=on_terminal,
+    )
+
+    bot = SimpleNamespace(edit_message_text=AsyncMock(side_effect=RuntimeError("boom")))
+    i18n = I18nService(settings.i18n_locales_dir)
+    bot_data = {
+        "settings": settings,
+        "db": db,
+        "i18n": i18n,
+        "retry_queue": rq,
+        IN_FLIGHT_DRAFT_IDS_KEY: {draft.id},
+        WEEKLY_TIME_STATES_KEY: {100: (datetime.now(UTC) - timedelta(minutes=15), 2)},
+    }
+    await cleanup_stale_media_job(SimpleNamespace(bot=bot, bot_data=bot_data))
+
+    on_terminal.assert_awaited_once_with("expired")
+    assert await db.get_meal_draft(draft.id) is not None
+    assert 100 not in bot_data[WEEKLY_TIME_STATES_KEY]

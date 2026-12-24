@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 INVITE_GUIDE_TEMPLATE_PATH = TEMPLATES_DIR / "invite_guide.html"
 TELEGRAM_MAX_MESSAGE_LEN = 4096
+_INVITE_GUIDE_TIMEOUT_SECONDS = 60.0
 
 _CODE_FENCE_RE = re.compile(r"^```(?:html)?\s*\n(.*?)\n```$", re.DOTALL | re.IGNORECASE)
 _URL_TOKEN_RE = re.compile(r"https?://[^\s<>()\[\]`\"']+")
@@ -198,7 +199,6 @@ async def translate_invite_guide(
         Localize the forwardable onboarding message lazily on first use for a
         target locale while minimizing BYOK token usage and latency.
     """
-    translator = agent or create_invite_guide_translator_agent(llm_config, role=role)
     prompt_parts = [
         f"Translate the following Telegram HTML onboarding message into "
         f"{language_name} ({language_code})."
@@ -212,7 +212,14 @@ async def translate_invite_guide(
             f"message within {TELEGRAM_MAX_MESSAGE_LEN} characters."
         )
     prompt_parts.append(template)
-    result = await translator.run("\n\n".join(prompt_parts))
+    prompt = "\n\n".join(prompt_parts)
+    if agent is not None:
+        result = await asyncio.wait_for(agent.run(prompt), timeout=_INVITE_GUIDE_TIMEOUT_SECONDS)
+    else:
+        async with create_invite_guide_translator_agent(llm_config, role=role) as translator:
+            result = await asyncio.wait_for(
+                translator.run(prompt), timeout=_INVITE_GUIDE_TIMEOUT_SECONDS
+            )
     return _strip_code_fence(result.output)
 
 
@@ -392,7 +399,7 @@ class InviteGuideService:
 
         if norm in self._cache:
             return self._cache[norm], None
-        if (loaded := self._load_persisted(norm)) is not None:
+        if (loaded := await asyncio.to_thread(self._load_persisted, norm)) is not None:
             self._cache[norm] = loaded
             return loaded, None
 
@@ -400,7 +407,7 @@ class InviteGuideService:
         async with lock:
             if norm in self._cache:
                 return self._cache[norm], None
-            if (loaded := self._load_persisted(norm)) is not None:
+            if (loaded := await asyncio.to_thread(self._load_persisted, norm)) is not None:
                 self._cache[norm] = loaded
                 return loaded, None
 
@@ -425,7 +432,8 @@ class InviteGuideService:
 
             cache_path = self._cache_path_for(norm)
             try:
-                _atomic_write_json(
+                await asyncio.to_thread(
+                    _atomic_write_json,
                     cache_path,
                     {
                         "source_hash": self._source_hash,

@@ -276,8 +276,10 @@ class RetryQueueService:
         purged: list[RetryTask] = []
         for tid in expired_ids:
             task = self._tasks.pop(tid)
+            on_terminal = task.on_terminal
             task.status = RetryTaskStatus.EXPIRED
             self._release(task)
+            task.on_terminal = on_terminal
             purged.append(task)
         return purged
 
