@@ -40,15 +40,17 @@ def build_session_interval(
     tz: ZoneInfo,
     duration_minutes: int = 20,
 ) -> dict[str, str]:
-    """Build SessionTimeInterval with startTime, endTime, and UTC offsets."""
+    """Build SessionTimeInterval with DST-safe UTC arithmetic and offsets."""
     local_start = (
         consumed_at.astimezone(tz) if consumed_at.tzinfo else consumed_at.replace(tzinfo=tz)
     )
-    local_end = local_start + timedelta(minutes=max(duration_minutes, 1))
+    start_utc = local_start.astimezone(UTC)
+    end_utc = start_utc + timedelta(minutes=max(duration_minutes, 1))
+    local_end = end_utc.astimezone(tz)
     return {
-        "startTime": local_start.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+        "startTime": start_utc.isoformat().replace("+00:00", "Z"),
         "startUtcOffset": format_utc_offset(local_start),
-        "endTime": local_end.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+        "endTime": end_utc.isoformat().replace("+00:00", "Z"),
         "endUtcOffset": format_utc_offset(local_end),
     }
 

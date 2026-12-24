@@ -93,12 +93,11 @@ def _parse_civil_datetime_dict(civil: dict[str, Any] | None, tz: ZoneInfo) -> da
 def _parse_sample_local_dt(sample_time: dict[str, Any] | None, tz: ZoneInfo) -> datetime | None:
     if not sample_time or not isinstance(sample_time, dict):
         return None
+    civil = _parse_civil_datetime_dict(sample_time.get("civilTime"), tz)
+    if civil is not None:
+        return civil
     physical = _parse_iso_dt(sample_time.get("physicalTime"))
-    return (
-        physical.astimezone(tz)
-        if physical
-        else _parse_civil_datetime_dict(sample_time.get("civilTime"), tz)
-    )
+    return physical.astimezone(tz) if physical else None
 
 
 def _extract_nutrients(nutrients: list[dict[str, Any]] | None, qty_key: str) -> dict[str, float]:
@@ -149,16 +148,21 @@ def _parse_sleep_point(point: dict[str, Any], tz: ZoneInfo) -> SleepSummary | No
     interval = sleep.get("interval") or {}
     end_dt = _parse_iso_dt(interval.get("endTime"))
     start_dt = _parse_iso_dt(interval.get("startTime"))
-    if not end_dt:
+    local_end = _parse_civil_datetime_dict(interval.get("civilEndTime"), tz) or (
+        end_dt.astimezone(tz) if end_dt else None
+    )
+    if not local_end:
         return None
+    local_start = _parse_civil_datetime_dict(interval.get("civilStartTime"), tz) or (
+        start_dt.astimezone(tz) if start_dt else None
+    )
 
-    local_end = end_dt.astimezone(tz)
     summary = sleep.get("summary") or {}
     minutes_asleep = int(summary.get("minutesAsleep") or 0)
     minutes_in_bed = int(summary.get("minutesInSleepPeriod") or 0)
     minutes_awake = int(summary.get("minutesAwake") or 0)
 
-    if minutes_asleep == 0 and start_dt:
+    if minutes_asleep == 0 and start_dt and end_dt:
         minutes_in_bed = max(int((end_dt - start_dt).total_seconds() // 60), 0)
         minutes_asleep = minutes_in_bed
 
@@ -177,7 +181,7 @@ def _parse_sleep_point(point: dict[str, Any], tz: ZoneInfo) -> SleepSummary | No
         light_minutes=stages.get("LIGHT", 0),
         awake_minutes=minutes_awake or stages.get("AWAKE", 0),
         main_sleep=bool((sleep.get("metadata") or {}).get("mainSleep", True)),
-        bedtime_local=start_dt.astimezone(tz).strftime("%H:%M") if start_dt else None,
+        bedtime_local=local_start.strftime("%H:%M") if local_start else None,
         wake_time_local=local_end.strftime("%H:%M"),
         efficiency_pct=efficiency_pct,
     )
@@ -190,7 +194,10 @@ def _parse_exercise_point(point: dict[str, Any], tz: ZoneInfo) -> ExerciseSummar
         _parse_iso_dt(interval.get("startTime")),
         _parse_iso_dt(interval.get("endTime")),
     )
-    if not start_dt or not end_dt:
+    local_start = _parse_civil_datetime_dict(interval.get("civilStartTime"), tz) or (
+        start_dt.astimezone(tz) if start_dt else None
+    )
+    if not local_start or not start_dt or not end_dt:
         return None
 
     metrics = exercise.get("metricsSummary") or {}
@@ -206,7 +213,7 @@ def _parse_exercise_point(point: dict[str, Any], tz: ZoneInfo) -> ExerciseSummar
     dist_mm = _opt_float(metrics.get("distanceMillimeters"))
     raw_display, raw_notes = exercise.get("displayName"), exercise.get("notes")
     return ExerciseSummary(
-        date_label=start_dt.astimezone(tz).date().isoformat(),
+        date_label=local_start.date().isoformat(),
         exercise_type=str(exercise.get("exerciseType") or "EXERCISE").replace("_", " ").title(),
         display_name=str(raw_display).strip() or None if raw_display else None,
         duration_minutes=max(int((end_dt - start_dt).total_seconds() // 60), 1),
@@ -226,12 +233,10 @@ def _parse_meal_log_point(
 ) -> tuple[date, MealLogSummary] | None:
     nl = point.get("nutritionLog") or {}
     interval = nl.get("interval") or {}
-    start_dt = _parse_iso_dt(interval.get("startTime"))
-    local_start = (
-        start_dt.astimezone(tz)
-        if start_dt
-        else _parse_civil_datetime_dict(interval.get("civilStartTime"), tz)
-    )
+    local_start = _parse_civil_datetime_dict(interval.get("civilStartTime"), tz)
+    if local_start is None:
+        start_dt = _parse_iso_dt(interval.get("startTime"))
+        local_start = start_dt.astimezone(tz) if start_dt else None
     if not local_start:
         return None
     nut = _extract_nutrients(nl.get("nutrients"), "grams")
@@ -258,6 +263,8 @@ async def _safe_daily_rollup(
     data_type: str,
     start_local: datetime,
     end_local: datetime,
+    *,
+    error_tracker: dict[str, GoogleHealthAPIError] | None = None,
 ) -> list[dict[str, Any]]:
     try:
         return await client.daily_rollup(data_type, start_local=start_local, end_local=end_local)
@@ -266,6 +273,8 @@ async def _safe_daily_rollup(
             logger.info("Google Health scope not granted for %s; skipping gracefully.", data_type)
         else:
             logger.warning("Failed to query dailyRollUp (%s): %s", data_type, exc)
+            if error_tracker is not None:
+                error_tracker[f"rollup:{data_type}"] = exc
         return []
 
 
@@ -275,6 +284,7 @@ async def _safe_reconcile(
     filter_expr: str | None = None,
     *,
     page_size: int = 25,
+    error_tracker: dict[str, GoogleHealthAPIError] | None = None,
 ) -> list[dict[str, Any]]:
     try:
         return await client.reconcile(data_type, filter_expr=filter_expr, page_size=page_size)
@@ -283,7 +293,27 @@ async def _safe_reconcile(
             logger.info("Google Health scope not granted for %s; skipping gracefully.", data_type)
         else:
             logger.warning("Failed to query reconcile (%s): %s", data_type, exc)
+            if error_tracker is not None:
+                error_tracker[f"reconcile:{data_type}"] = exc
         return []
+
+
+async def _gather_cancelling_on_auth_error(
+    tasks: dict[str, Awaitable[list[dict[str, Any]]]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Run health queries concurrently and cancel siblings immediately on auth errors."""
+    running = {name: asyncio.create_task(coro) for name, coro in tasks.items()}  # type: ignore[arg-type]
+    results: dict[str, list[dict[str, Any]]] = {}
+    try:
+        for name, task in running.items():
+            results[name] = await task
+    except GoogleHealthAuthError:
+        for sibling in running.values():
+            if not sibling.done():
+                sibling.cancel()
+        await asyncio.gather(*running.values(), return_exceptions=True)
+        raise
+    return results
 
 
 def _apply_body_and_recovery(
@@ -428,39 +458,61 @@ async def get_health_range_summary(
     start_str, end_str = start_date.isoformat(), end_excl.isoformat()
     lookback_str = min(start_date, end_date - timedelta(days=29)).isoformat()
 
+    error_tracker: dict[str, GoogleHealthAPIError] = {}
     tasks: dict[str, Awaitable[list[dict[str, Any]]]] = {
-        "nutrition": _safe_daily_rollup(client, "nutrition-log", start_local, end_local),
-        "hydration": _safe_daily_rollup(client, "hydration-log", start_local, end_local),
-        "steps": _safe_daily_rollup(client, "steps", start_local, end_local),
-        "active_energy": _safe_daily_rollup(client, "active-energy-burned", start_local, end_local),
-        "total_calories": _safe_daily_rollup(client, "total-calories", start_local, end_local),
-        "azm": _safe_daily_rollup(client, "active-zone-minutes", start_local, end_local),
-        "sedentary": _safe_daily_rollup(client, "sedentary-period", start_local, end_local),
+        "nutrition": _safe_daily_rollup(
+            client, "nutrition-log", start_local, end_local, error_tracker=error_tracker
+        ),
+        "hydration": _safe_daily_rollup(
+            client, "hydration-log", start_local, end_local, error_tracker=error_tracker
+        ),
+        "steps": _safe_daily_rollup(
+            client, "steps", start_local, end_local, error_tracker=error_tracker
+        ),
+        "active_energy": _safe_daily_rollup(
+            client, "active-energy-burned", start_local, end_local, error_tracker=error_tracker
+        ),
+        "total_calories": _safe_daily_rollup(
+            client, "total-calories", start_local, end_local, error_tracker=error_tracker
+        ),
+        "azm": _safe_daily_rollup(
+            client, "active-zone-minutes", start_local, end_local, error_tracker=error_tracker
+        ),
+        "sedentary": _safe_daily_rollup(
+            client, "sedentary-period", start_local, end_local, error_tracker=error_tracker
+        ),
         "sleep": _safe_reconcile(
-            client, "sleep", _range_filter("sleep.interval.civil_end_time", start_str, end_str)
+            client,
+            "sleep",
+            _range_filter("sleep.interval.civil_end_time", start_str, end_str),
+            error_tracker=error_tracker,
         ),
         "exercise": _safe_reconcile(
             client,
             "exercise",
             _range_filter("exercise.interval.civil_start_time", start_str, end_str),
+            error_tracker=error_tracker,
         ),
         "rhr": _safe_reconcile(
             client,
             "daily-resting-heart-rate",
             _range_filter("daily_resting_heart_rate.date", start_str, end_str),
             page_size=100,
+            error_tracker=error_tracker,
         ),
         "hrv": _safe_reconcile(
             client,
             "daily-heart-rate-variability",
             _range_filter("daily_heart_rate_variability.date", start_str, end_str),
             page_size=100,
+            error_tracker=error_tracker,
         ),
         "vo2": _safe_reconcile(
             client,
             "daily-vo2-max",
             _range_filter("daily_vo2_max.date", lookback_str, end_str),
             page_size=100,
+            error_tracker=error_tracker,
         ),
     }
     if include_meal_details:
@@ -469,6 +521,7 @@ async def get_health_range_summary(
             "nutrition-log",
             _range_filter("nutrition_log.interval.civil_start_time", start_str, end_str),
             page_size=100,
+            error_tracker=error_tracker,
         )
     if include_body_lookback:
         tasks["weight"] = _safe_reconcile(
@@ -476,16 +529,22 @@ async def get_health_range_summary(
             "weight",
             _range_filter("weight.sample_time.civil_time", lookback_str, end_str),
             page_size=100,
+            error_tracker=error_tracker,
         )
         tasks["body_fat"] = _safe_reconcile(
             client,
             "body-fat",
             _range_filter("body_fat.sample_time.civil_time", lookback_str, end_str),
             page_size=100,
+            error_tracker=error_tracker,
         )
-        tasks["height"] = _safe_reconcile(client, "height", filter_expr=None, page_size=25)
+        tasks["height"] = _safe_reconcile(
+            client, "height", filter_expr=None, page_size=1000, error_tracker=error_tracker
+        )
 
-    res = dict(zip(tasks.keys(), await asyncio.gather(*tasks.values()), strict=True))
+    res = await _gather_cancelling_on_auth_error(tasks)
+    if len(error_tracker) == len(tasks):
+        raise next(iter(error_tracker.values()))
     days_map = {
         start_date + timedelta(days=i): DailyHealthSummary(day=start_date + timedelta(days=i))
         for i in range((end_date - start_date).days + 1)
@@ -667,9 +726,9 @@ def compact_7d_nutrition_history(
             fat = sum(m.fat_grams for m in meals)
             foods: list[str] = []
             for m in meals:
-                name = m.food_name.strip()
-                if name and name not in foods:
-                    foods.append(name[:35])
+                short = m.food_name.strip()[:35]
+                if short and short not in foods:
+                    foods.append(short)
                 if len(foods) >= 6:
                     break
             foods_str = ", ".join(foods)

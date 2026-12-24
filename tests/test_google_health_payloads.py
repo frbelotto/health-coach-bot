@@ -271,7 +271,7 @@ async def test_client_pagination_for_daily_rollup_and_reconcile(tmp_path: Path) 
         rollups = await gh.daily_rollup(
             "total-calories",
             start_local=datetime(2026, 11, 1, 0, 0, tzinfo=tz),
-            end_local=datetime(2026, 11, 20, 0, 0, tzinfo=tz),
+            end_local=datetime(2026, 11, 10, 0, 0, tzinfo=tz),
             page_size=14,
         )
         assert (
@@ -671,3 +671,205 @@ async def test_graceful_403_degradation_and_lightweight_meal_context(tmp_path: P
         )
     finally:
         await unauth_gh.close()
+
+
+@pytest.mark.asyncio
+async def test_401_forces_refresh_and_persistent_401_raises_auth_error(tmp_path: Path) -> None:
+    """HTTP 401 forces refresh even when local expires_at is future; persistent 401 raises AuthError."""
+    from app.google_health.client import GoogleHealthAuthError
+
+    db = Database(tmp_path / "test401.db", encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(777)
+    await db.save_oauth_tokens(
+        777,
+        access_token="stale-rejected-token",
+        refresh_token="refresh-123",
+        expires_in_seconds=3600,
+        scope="all",
+    )
+
+    refresh_calls = 0
+
+    def handler_recovers(request: httpx2.Request) -> httpx2.Response:
+        nonlocal refresh_calls
+        if request.url.path == "/token":
+            refresh_calls += 1
+            return httpx2.Response(
+                200, json={"access_token": "fresh-token", "expires_in": 3600, "scope": "all"}
+            )
+        if request.headers.get("Authorization") == "Bearer stale-rejected-token":
+            return httpx2.Response(401, json={"error": "unauthenticated"})
+        return httpx2.Response(200, json={"rollupDataPoints": [{"steps": {"countSum": 10}}]})
+
+    tz = ZoneInfo("UTC")
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler_recovers)) as http_client:
+        gh = GoogleHealthClient(
+            make_test_settings(tmp_path, database_path=tmp_path / "test401.db"),
+            db,
+            http_client=http_client,
+        ).for_user(777)
+        pts = await gh.daily_rollup(
+            "steps",
+            start_local=datetime(2026, 12, 1, 0, 0, tzinfo=tz),
+            end_local=datetime(2026, 12, 2, 0, 0, tzinfo=tz),
+        )
+        assert refresh_calls == 1
+        assert len(pts) == 1
+
+    # Persistent 401 after refresh must raise GoogleHealthAuthError, never GoogleHealthAPIError
+    def handler_always_401(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/token":
+            return httpx2.Response(
+                200, json={"access_token": "still-bad", "expires_in": 3600, "scope": "all"}
+            )
+        return httpx2.Response(401, json={"error": "unauthenticated"})
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(handler_always_401)
+    ) as http_client:
+        gh = GoogleHealthClient(
+            make_test_settings(tmp_path, database_path=tmp_path / "test401.db"),
+            db,
+            http_client=http_client,
+        ).for_user(777)
+        with pytest.raises(GoogleHealthAuthError):
+            await gh.daily_rollup(
+                "steps",
+                start_local=datetime(2026, 12, 1, 0, 0, tzinfo=tz),
+                end_local=datetime(2026, 12, 2, 0, 0, tzinfo=tz),
+            )
+
+
+@pytest.mark.asyncio
+async def test_refresh_does_not_resurrect_deleted_oauth_tokens(tmp_path: Path) -> None:
+    """If tokens were deleted before acquiring refresh lock, refresh raises not_connected."""
+    from app.google_health.client import GoogleHealthAuthError
+
+    db = Database(tmp_path / "deltok.db", encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(777)
+    await db.save_oauth_tokens(
+        777, access_token="old", refresh_token="ref", expires_in_seconds=60, scope="all"
+    )
+    stale_record = await db.get_oauth_tokens(777)
+    assert stale_record is not None
+    await db.delete_oauth_tokens(777)
+
+    gh = GoogleHealthClient(
+        make_test_settings(tmp_path, database_path=tmp_path / "deltok.db"),
+        db,
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(lambda _r: httpx2.Response(200, json={}))
+        ),
+    )
+    try:
+        with pytest.raises(GoogleHealthAuthError) as exc_info:
+            await gh._refresh_access_token(stale_record)
+        assert exc_info.value.error_key == "not_connected"
+        assert await db.get_oauth_tokens(777) is None
+    finally:
+        await gh.close()
+
+
+@pytest.mark.asyncio
+async def test_daily_rollup_chunks_total_calories_to_14_day_windows_and_no_post_retry(
+    tmp_path: Path,
+) -> None:
+    """30-day total-calories rollups split into <=14-day chunks; POST writes never retry on 502."""
+    from app.google_health.client import GoogleHealthAPIError
+
+    db = Database(tmp_path / "chunk.db", encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(777)
+    await db.save_oauth_tokens(
+        777, access_token="tok", refresh_token="ref", expires_in_seconds=3600, scope="all"
+    )
+
+    chunk_spans: list[tuple[str, str]] = []
+    post_attempts = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal post_attempts
+        if request.url.path.endswith("/total-calories/dataPoints:dailyRollUp"):
+            body = json.loads(request.content.decode("utf-8"))
+            s = body["range"]["start"]["date"]
+            e = body["range"]["end"]["date"]
+            chunk_spans.append(
+                (
+                    f"{s['year']}-{s['month']:02d}-{s['day']:02d}",
+                    f"{e['year']}-{e['month']:02d}-{e['day']:02d}",
+                )
+            )
+            return httpx2.Response(
+                200, json={"rollupDataPoints": [{"totalCalories": {"kcalSum": 2000}}]}
+            )
+        if request.url.path.endswith("/nutrition-log/dataPoints"):
+            post_attempts += 1
+            return httpx2.Response(502, text="Bad Gateway")
+        return httpx2.Response(404)
+
+    tz = ZoneInfo("UTC")
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        gh = GoogleHealthClient(
+            make_test_settings(tmp_path, database_path=tmp_path / "chunk.db"),
+            db,
+            http_client=http_client,
+        ).for_user(777)
+        pts = await gh.daily_rollup(
+            "total-calories",
+            start_local=datetime(2026, 11, 1, 0, 0, tzinfo=tz),
+            end_local=datetime(2026, 12, 1, 0, 0, tzinfo=tz),
+        )
+        assert len(chunk_spans) == 3
+        assert len(pts) == 3
+
+        with pytest.raises(GoogleHealthAPIError):
+            await gh.create_nutrition_log({"nutritionLog": {}})
+        assert post_attempts == 1
+
+
+def test_build_session_interval_dst_safe_and_compact_7d_food_dedup() -> None:
+    """build_session_interval uses UTC duration across DST transitions and compact_7d deduplicates >35-char names."""
+    from app.google_health.models import build_session_interval
+    from app.google_health.queries import compact_7d_nutrition_history
+
+    ny = ZoneInfo("America/New_York")
+    # Fall-back: 2026-11-01 01:50 EDT (-04:00) + 20m -> 06:10Z (01:10 EST -05:00)
+    fallback_start = datetime(2026, 11, 1, 1, 50, tzinfo=ny, fold=0)
+    iv = build_session_interval(fallback_start, ny, duration_minutes=20)
+    start_dt = datetime.fromisoformat(iv["startTime"].replace("Z", "+00:00"))
+    end_dt = datetime.fromisoformat(iv["endTime"].replace("Z", "+00:00"))
+    assert int((end_dt - start_dt).total_seconds()) == 20 * 60
+    assert iv["startUtcOffset"] == "-14400s"
+    assert iv["endUtcOffset"] == "-18000s"
+
+    long_name = "Homemade Grilled Chicken Breast With Quinoa And Avocado Salad"
+    points = [
+        {
+            "nutritionLog": {
+                "foodDisplayName": long_name,
+                "energy": {"kcal": 400},
+                "interval": {
+                    "civilStartTime": {
+                        "date": {"year": 2026, "month": 12, "day": 1},
+                        "time": {"hours": 12, "minutes": 0},
+                    }
+                },
+            }
+        },
+        {
+            "nutritionLog": {
+                "foodDisplayName": long_name,
+                "energy": {"kcal": 400},
+                "interval": {
+                    "civilStartTime": {
+                        "date": {"year": 2026, "month": 12, "day": 1},
+                        "time": {"hours": 19, "minutes": 0},
+                    }
+                },
+            }
+        },
+    ]
+    compacted = compact_7d_nutrition_history(points, target_date=date(2026, 12, 4), tz=ny)
+    assert compacted.count(long_name[:35]) == 1
