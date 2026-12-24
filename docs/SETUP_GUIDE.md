@@ -421,7 +421,36 @@ cd ~/health-coach-bot
 git worktree remove ../health-coach-bot-staging
 ```
 
-### 9.7 Operational Notes
+### 9.7 Branch Lifecycle & Worktree Maintenance
+
+- **No permanent `staging` branch:** Keep the **worktree directory** (`../health-coach-bot-staging`) long-lived, not a dedicated `staging` Git branch. Once the staging setup is merged into `main`, every future branch created from `main` automatically inherits `docker-compose.staging.yml`, `scripts/sync_staging_db.sh`, and this guide—temporary feature/setup branches can be deleted normally after merging.
+- **What persists across `git checkout`:** Switching branches inside `../health-coach-bot-staging` never removes or overwrites your staging configuration or infrastructure:
+  - `.env.staging` (ignored by Git via `.env.*`)
+  - The `health-coach-staging_health-coach-data` Docker volume
+  - The Tailscale Funnel `/staging/oauth/callback` route
+  - The Google Cloud OAuth **Authorized redirect URI**
+- **Git worktree constraint (`main` in one place only):** Git does not allow checking out the same branch (`main`) in two worktrees simultaneously. Keep `~/health-coach-bot` on `main` and check out feature branches (`feat/...`, `fix/...`) in `../health-coach-bot-staging`. To run `main` itself in staging, use detached `HEAD`:
+  ```bash
+  cd ../health-coach-bot-staging
+  git fetch origin
+  git checkout --detach origin/main
+  ```
+- **Post-merge routine & cleanup:** After merging a tested branch into `main`:
+  ```bash
+  # 1. Update production
+  cd ~/health-coach-bot
+  git pull
+  docker compose up -d --build
+
+  # 2. Park staging, prune deleted remote refs, and clean up the merged local branch
+  cd ../health-coach-bot-staging
+  docker compose -p health-coach-staging -f docker-compose.yml -f docker-compose.staging.yml stop
+  git fetch origin --prune
+  git checkout --detach origin/main   # or switch straight to the next feature branch
+  git branch -d <merged-branch>
+  ```
+
+### 9.8 Operational Notes
 
 - **Real Google Health API v4 writes:** Staging connects to the real Google Health API (there is no dry-run mock layer). After saving test meals in staging, tap the post-save **Undo** button to remove them from your Google Health account.
 - **Save RAM on small VPS instances:** Keep the staging container stopped (`docker compose ... stop`) whenever you are not actively testing a branch.
