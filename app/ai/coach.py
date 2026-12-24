@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from pydantic_ai import Agent, BinaryContent, RunContext
+from pydantic import ValidationError
+from pydantic_ai import Agent, BinaryContent, ModelRetry, RunContext
 from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
+    RetryPromptPart,
     SystemPromptPart,
+    ToolReturnPart,
     UserContent,
     UserPromptPart,
 )
@@ -32,10 +36,14 @@ from app.google_health.queries import get_daily_summary, get_health_range_summar
 
 OMITTED_MEDIA_PLACEHOLDER = "[Audio/media attachment omitted from history]"
 OMITTED_SNAPSHOT_PLACEHOLDER = "[Previous Google Health snapshot omitted from history]"
+OMITTED_TOOL_RETURN_PLACEHOLDER = "[Previous tool payload omitted from history]"
 HEALTH_SNAPSHOT_PREFIX = "[Today's Google Health snapshot"
 PROFILE_CONTEXT_PREFIX = "[User profile context:"
 RECENT_TIPS_PREFIX = "[Recent saved meal coach tips:"
 STRATEGY_CONTEXT_PREFIX = "[30-Day Strategy Telemetry:"
+_COACH_TIMEOUT_SECONDS = 120.0
+_SUMMARY_TIMEOUT_SECONDS = 90.0
+_MAX_STORED_TOOL_RETURN_CHARS = 1000
 logger = logging.getLogger(__name__)
 
 
@@ -98,7 +106,16 @@ def create_coach_agent(
     async def fetch_daily_health_data(ctx: RunContext[CoachDeps], date_iso: str = "") -> str:
         """Query real Google Health data for a specific day (YYYY-MM-DD). Uses today if empty."""
         tz = ctx.deps.tz
-        target = date.fromisoformat(date_iso) if date_iso.strip() else datetime.now(tz).date()
+        cleaned_date = date_iso.strip()
+        if cleaned_date:
+            try:
+                target = date.fromisoformat(cleaned_date)
+            except ValueError as exc:
+                raise ModelRetry(
+                    "Provide date_iso in YYYY-MM-DD format or empty string for today."
+                ) from exc
+        else:
+            target = datetime.now(tz).date()
         try:
             summary = await get_daily_summary(ctx.deps.gh_client, target_date=target, tz=tz)
         except GoogleHealthAuthError as exc:
@@ -159,14 +176,36 @@ def create_coach_agent(
     return agent
 
 
+def _is_valid_history_start(msg: ModelMessage) -> bool:
+    """Return True when a message can safely start a provider conversation history.
+
+    Intent:
+        Ensure sliced or sanitized histories never begin with orphaned
+        ``ToolReturnPart`` or ``RetryPromptPart`` entries, which cause permanent
+        HTTP 400 errors across OpenAI, Anthropic, and Google providers.
+    """
+    if not isinstance(msg, ModelRequest):
+        return False
+    has_user_prompt = any(isinstance(part, UserPromptPart) for part in msg.parts)
+    has_tool_or_retry = any(
+        isinstance(part, (ToolReturnPart, RetryPromptPart)) for part in msg.parts
+    )
+    return has_user_prompt and not has_tool_or_retry
+
+
+def _trim_history_start(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """Drop leading messages until history starts on a valid standalone user turn."""
+    idx = 0
+    while idx < len(messages) and not _is_valid_history_start(messages[idx]):
+        idx += 1
+    return messages[idx:]
+
+
 def _trim_history(messages: list[ModelMessage], limit: int) -> list[ModelMessage]:
-    """Keep only the last N messages while ensuring history starts on a valid ModelRequest."""
+    """Keep only the last N messages while ensuring history starts on a valid user request."""
     if len(messages) <= limit:
-        return messages
-    sliced = messages[-limit:]
-    while sliced and not isinstance(sliced[0], ModelRequest):
-        sliced = sliced[1:]
-    return sliced
+        return _trim_history_start(messages)
+    return _trim_history_start(messages[-limit:])
 
 
 def _is_snapshot_or_profile_part(text: str) -> bool:
@@ -198,13 +237,23 @@ def strip_system_prompt_parts(messages: list[ModelMessage]) -> list[ModelMessage
             cleaned.append(replace(msg, parts=new_parts))
         else:
             cleaned.append(msg)
-    while cleaned and not isinstance(cleaned[0], ModelRequest):
-        cleaned = cleaned[1:]
-    return cleaned
+    return _trim_history_start(cleaned)
+
+
+def _load_sanitized_history(raw_history: str | None) -> list[ModelMessage] | None:
+    """Deserialize persisted coach history JSON safely, recovering from corrupt payloads."""
+    if not raw_history:
+        return None
+    try:
+        parsed_history = ModelMessagesTypeAdapter.validate_json(raw_history.encode("utf-8"))
+    except ValidationError, ValueError:
+        logger.warning("Ignoring corrupt coach_messages JSON history from SQLite")
+        return None
+    return strip_system_prompt_parts(parsed_history) or None
 
 
 def sanitize_history_for_storage(messages: list[ModelMessage]) -> list[ModelMessage]:
-    """Strip SystemPromptPart, BinaryContent, and large pre-injected snapshots before persisting coach history in SQLite."""
+    """Strip SystemPromptPart, BinaryContent, large snapshots, and oversized tool payloads."""
     sanitized: list[ModelMessage] = []
     for msg in messages:
         if not isinstance(msg, ModelRequest):
@@ -216,6 +265,13 @@ def sanitize_history_for_storage(messages: list[ModelMessage]) -> list[ModelMess
         for part in msg.parts:
             if isinstance(part, SystemPromptPart):
                 parts_changed = True
+                continue
+            if isinstance(part, ToolReturnPart):
+                if len(str(part.content)) > _MAX_STORED_TOOL_RETURN_CHARS:
+                    new_parts.append(replace(part, content=OMITTED_TOOL_RETURN_PLACEHOLDER))
+                    parts_changed = True
+                else:
+                    new_parts.append(part)
                 continue
             if isinstance(part, UserPromptPart):
                 if isinstance(part.content, str):
@@ -251,9 +307,7 @@ def sanitize_history_for_storage(messages: list[ModelMessage]) -> list[ModelMess
         else:
             sanitized.append(msg)
 
-    while sanitized and not isinstance(sanitized[0], ModelRequest):
-        sanitized = sanitized[1:]
-    return sanitized
+    return _trim_history_start(sanitized)
 
 
 async def run_coach_chat(
@@ -270,10 +324,7 @@ async def run_coach_chat(
     )
 
     raw_history = await deps.db.get_coach_messages_json(deps.telegram_user_id)
-    parsed_history = (
-        ModelMessagesTypeAdapter.validate_json(raw_history.encode("utf-8")) if raw_history else None
-    )
-    history = (strip_system_prompt_parts(parsed_history) or None) if parsed_history else None
+    history = _load_sanitized_history(raw_history)
 
     now_local = datetime.now(deps.tz)
     profile = await deps.db.get_user_profile(deps.telegram_user_id)
@@ -311,7 +362,17 @@ async def run_coach_chat(
     if audio_bytes:
         parts.append(BinaryContent(data=audio_bytes, media_type=audio_media_type))
 
-    result = await coach.run(parts, deps=deps, message_history=history)
+    if agent is not None:
+        result = await asyncio.wait_for(
+            coach.run(parts, deps=deps, message_history=history),
+            timeout=_COACH_TIMEOUT_SECONDS,
+        )
+    else:
+        async with coach:
+            result = await asyncio.wait_for(
+                coach.run(parts, deps=deps, message_history=history),
+                timeout=_COACH_TIMEOUT_SECONDS,
+            )
     trimmed = _trim_history(result.all_messages(), deps.settings.coach_history_limit)
     sanitized = sanitize_history_for_storage(trimmed)
     serialized = ModelMessagesTypeAdapter.dump_json(sanitized).decode("utf-8")
@@ -392,10 +453,7 @@ async def run_strategy_reality_check(
     )
 
     raw_history = await deps.db.get_coach_messages_json(deps.telegram_user_id)
-    parsed_history = (
-        ModelMessagesTypeAdapter.validate_json(raw_history.encode("utf-8")) if raw_history else None
-    )
-    history = (strip_system_prompt_parts(parsed_history) or None) if parsed_history else None
+    history = _load_sanitized_history(raw_history)
 
     now_local = datetime.now(deps.tz)
     end_d = now_local.date()
@@ -430,7 +488,17 @@ async def run_strategy_reality_check(
         ),
     ]
 
-    result = await coach.run(parts, deps=deps, message_history=history)
+    if agent is not None:
+        result = await asyncio.wait_for(
+            coach.run(parts, deps=deps, message_history=history),
+            timeout=_COACH_TIMEOUT_SECONDS,
+        )
+    else:
+        async with coach:
+            result = await asyncio.wait_for(
+                coach.run(parts, deps=deps, message_history=history),
+                timeout=_COACH_TIMEOUT_SECONDS,
+            )
     trimmed = _trim_history(result.all_messages(), deps.settings.coach_history_limit)
     sanitized = sanitize_history_for_storage(trimmed)
     serialized = ModelMessagesTypeAdapter.dump_json(sanitized).decode("utf-8")
@@ -475,7 +543,9 @@ async def generate_weekly_summary_text(
     )
 
     if agent is not None:
-        result = await agent.run(prompt, deps=deps)
+        result = await asyncio.wait_for(
+            agent.run(prompt, deps=deps), timeout=_SUMMARY_TIMEOUT_SECONDS
+        )
         return result.output
 
     summary_agent: Agent[None, str] = Agent(
@@ -486,5 +556,6 @@ async def generate_weekly_summary_text(
         ),
         retries=2,
     )
-    result = await summary_agent.run(prompt)
+    async with summary_agent:
+        result = await asyncio.wait_for(summary_agent.run(prompt), timeout=_SUMMARY_TIMEOUT_SECONDS)
     return result.output

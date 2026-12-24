@@ -121,7 +121,7 @@ def sanitize_model_name(raw_model: str, provider: AllowedProvider) -> str:
             )
         cleaned = rest.strip()
 
-    if not _MODEL_NAME_RE.match(cleaned):
+    if cleaned.startswith("/") or cleaned.endswith("/") or not _MODEL_NAME_RE.match(cleaned):
         raise ValueError(f"Invalid model identifier '{cleaned}'.")
     return cleaned
 
@@ -208,6 +208,8 @@ async def validate_provider_api_key(
     probe: Callable[[UserLLMConfig], Awaitable[Any]] | None = None,
 ) -> KeyValidationResult:
     """Perform a lightweight online check against the configured provider without mutating os.environ."""
+    from pydantic_ai.exceptions import OutputTokenLimitExceeded
+
     from app.ai.factory import build_single_model
 
     async def _default_probe(cfg: UserLLMConfig) -> Any:
@@ -217,11 +219,14 @@ async def validate_provider_api_key(
             cfg.api_key.get_secret_value(),
         )
         agent: Agent[None, str] = Agent(model=model, output_type=str, retries=0)
-        return await agent.run("Reply with OK.", model_settings={"max_tokens": 8})
+        async with agent:
+            return await agent.run("Reply with OK.", model_settings={"max_tokens": 64})
 
     runner = probe or _default_probe
     try:
         await asyncio.wait_for(runner(config), timeout=15.0)
+        return KeyValidationResult(status=KeyValidationStatus.VALID)
+    except OutputTokenLimitExceeded:
         return KeyValidationResult(status=KeyValidationStatus.VALID)
     except TimeoutError:
         return KeyValidationResult(

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 from datetime import datetime
 
 from PIL import Image, ImageOps
+from pydantic import ValidationError
 from pydantic_ai import Agent, BinaryContent, ModelRetry, RunContext
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 
@@ -19,6 +21,7 @@ from app.google_health.models import DailyHealthSummary
 
 logger = logging.getLogger(__name__)
 _ANALYZER_RETRIES = 2
+_ANALYZER_TIMEOUT_SECONDS = 90.0
 
 
 def optimize_image_bytes(raw_bytes: bytes, max_side: int = 1280, quality: int = 85) -> bytes:
@@ -169,7 +172,11 @@ async def analyze_new_meal(
     if audio_bytes:
         parts.append(BinaryContent(data=audio_bytes, media_type=audio_media_type))
 
-    result = await analyzer.run(parts)
+    if agent is not None:
+        result = await asyncio.wait_for(agent.run(parts), timeout=_ANALYZER_TIMEOUT_SECONDS)
+    else:
+        async with analyzer:
+            result = await asyncio.wait_for(analyzer.run(parts), timeout=_ANALYZER_TIMEOUT_SECONDS)
     history_json = result.all_messages_json().decode("utf-8")
     return result.output, history_json
 
@@ -193,11 +200,14 @@ async def refine_meal(
     analyzer = agent or create_analyzer_agent(
         llm_config, language=language, coach_config=coach_config
     )
-    raw_history = (
-        ModelMessagesTypeAdapter.validate_json(previous_history_json.encode("utf-8"))
-        if previous_history_json
-        else None
-    )
+    raw_history = None
+    if previous_history_json:
+        try:
+            raw_history = ModelMessagesTypeAdapter.validate_json(
+                previous_history_json.encode("utf-8")
+            )
+        except ValidationError, ValueError:
+            logger.warning("Ignoring corrupt meal draft history JSON during refinement")
     history = (strip_system_prompt_parts(raw_history) or None) if raw_history else None
 
     parts: list[str | BinaryContent] = [
@@ -214,6 +224,16 @@ async def refine_meal(
     if audio_bytes:
         parts.append(BinaryContent(data=audio_bytes, media_type=audio_media_type))
 
-    result = await analyzer.run(parts, message_history=history)
+    if agent is not None:
+        result = await asyncio.wait_for(
+            agent.run(parts, message_history=history),
+            timeout=_ANALYZER_TIMEOUT_SECONDS,
+        )
+    else:
+        async with analyzer:
+            result = await asyncio.wait_for(
+                analyzer.run(parts, message_history=history),
+                timeout=_ANALYZER_TIMEOUT_SECONDS,
+            )
     updated_history_json = result.all_messages_json().decode("utf-8")
     return result.output, updated_history_json

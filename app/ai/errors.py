@@ -9,7 +9,9 @@ from pydantic_ai.exceptions import (
     ModelQuotaExceededError,
     ModelRateLimitError,
     ModelServerError,
+    ModelTimeoutError,
     ModelUnavailableError,
+    RunTimedOut,
 )
 
 
@@ -63,6 +65,9 @@ _TYPE_CLASS_MAP: tuple[tuple[type[BaseException], AIErrorAction, AIErrorKind], .
     (ModelQuotaExceededError, AIErrorAction.MANUAL_RETRY, AIErrorKind.QUOTA_EXCEEDED),
     (ModelServerError, AIErrorAction.AUTO_RETRY, AIErrorKind.SERVER_ERROR),
     (ModelConnectionError, AIErrorAction.AUTO_RETRY, AIErrorKind.CONNECTION),
+    (ModelTimeoutError, AIErrorAction.AUTO_RETRY, AIErrorKind.CONNECTION),
+    (RunTimedOut, AIErrorAction.AUTO_RETRY, AIErrorKind.CONNECTION),
+    (TimeoutError, AIErrorAction.AUTO_RETRY, AIErrorKind.CONNECTION),
 )
 _AUTH_ERROR_MARKERS = (
     "api_key_invalid",

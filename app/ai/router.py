@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import asyncio
+
 from pydantic_ai import Agent, BinaryContent
 
 from app.ai.factory import ModelRole, build_model
 from app.ai.models import IntentRoute
 from app.ai.prompts import ROUTER_SYSTEM_PROMPT
 from app.ai.providers import UserLLMConfig
+
+_ROUTER_TIMEOUT_SECONDS = 30.0
 
 
 def create_router_agent(llm_config: UserLLMConfig) -> Agent[None, IntentRoute]:
@@ -36,5 +40,10 @@ async def classify_intent(
     if not parts:
         parts.append("Hello")
 
-    result = await router_agent.run(parts)
-    return result.output
+    if agent is not None:
+        result = await asyncio.wait_for(agent.run(parts), timeout=_ROUTER_TIMEOUT_SECONDS)
+        return result.output
+
+    async with router_agent:
+        result = await asyncio.wait_for(router_agent.run(parts), timeout=_ROUTER_TIMEOUT_SECONDS)
+        return result.output
