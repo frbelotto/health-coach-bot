@@ -49,7 +49,7 @@ Environment overrides:
   STAGING_VOLUME          Default: auto-detected or health-coach-staging_health-coach-data
   STAGING_ENV_FILE        Default: .env.staging
   ADMIN_TELEGRAM_USER_ID  Default: read safely from STAGING_ENV_FILE
-  HELPER_IMAGE            Default: PROD/STAGING image or python:3.12-slim
+  HELPER_IMAGE            Default: PROD/STAGING image or python:3.15-slim
   DB_FILENAME             Default: health_coach.db
 EOF
 }
@@ -229,7 +229,7 @@ if [[ -z "${HELPER_IMAGE}" ]]; then
   elif container_exists "${STAGING_CONTAINER}"; then
     HELPER_IMAGE="$(docker container inspect -f '{{.Config.Image}}' "${STAGING_CONTAINER}")"
   else
-    HELPER_IMAGE="python:3.12-slim"
+    HELPER_IMAGE="python:3.15-slim"
   fi
 fi
 

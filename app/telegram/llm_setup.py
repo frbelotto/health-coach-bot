@@ -365,7 +365,7 @@ async def handle_llm_text_input(update: Update, context: ContextTypes.DEFAULT_TY
 
         try:
             candidate = UserLLMConfig.from_preset(state.provider, raw_text)
-        except (ValidationError, ValueError):
+        except ValidationError, ValueError:
             await update.message.reply_text(
                 "⚠️ Invalid API key format. Please send a valid non-empty API key (or /cancel)."
             )
@@ -451,7 +451,7 @@ async def handle_llm_text_input(update: Update, context: ContextTypes.DEFAULT_TY
                     field_map[state.tier]: raw_text,
                 }
                 updated = UserLLMConfig(**payload)  # type: ignore[arg-type]
-        except (ValidationError, ValueError):
+        except ValidationError, ValueError:
             await update.message.reply_text(
                 "⚠️ Invalid model name for this provider. Send a valid model ID (no URLs) or /cancel."
             )

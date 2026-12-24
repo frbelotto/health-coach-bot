@@ -450,7 +450,7 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except GoogleHealthAuthError as exc:
         await update.message.reply_text(f"🔐 {i18n.msg(f'auth_errors.{exc.error_key}')}")
         return
-    except (GoogleHealthAPIError, Exception):
+    except GoogleHealthAPIError, Exception:
         logger.exception("Error fetching /today Google Health data")
         await update.message.reply_text(i18n.msg("today.error"))
         return

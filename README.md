@@ -19,7 +19,7 @@ A private, **invite-only multi-user BYOK** (Bring Your Own Key) health assistant
 
 | Layer | Technology |
 | --- | --- |
-| **Runtime** | Python 3.12+, `uv`, Docker & Docker Compose |
+| **Runtime** | Python 3.15+, `uv`, Docker & Docker Compose |
 | **Bot Interface** | `python-telegram-bot` (long polling + `JobQueue` + `BotCommandScopeChat`) |
 | **AI Orchestration** | `pydantic-ai-slim` (per-request explicit BYOK clients, 3-tier `ModelRole` routing, `FallbackModel`) |
 | **OAuth Server** | FastAPI + Uvicorn (bound to `127.0.0.1:8080`, `/oauth/callback` exposed via Tailscale Funnel) |

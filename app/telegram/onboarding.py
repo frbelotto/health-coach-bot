@@ -350,7 +350,7 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
             try:
                 ZoneInfo(candidate_tz)
                 state.iana_timezone = candidate_tz
-            except (ZoneInfoNotFoundError, ValueError):
+            except ZoneInfoNotFoundError, ValueError:
                 tz_error_note = tz_error_note or f"unknown timezone '{candidate_tz}'"
 
         has_lang = bool(state.language_code and state.language_name)

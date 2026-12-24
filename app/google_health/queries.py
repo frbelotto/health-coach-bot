@@ -33,7 +33,7 @@ def _opt_int(val: Any) -> int | None:
         return None
     try:
         return int(val)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 
@@ -42,7 +42,7 @@ def _opt_float(val: Any) -> float | None:
         return None
     try:
         return float(val)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 
@@ -55,7 +55,7 @@ def _parse_date_dict(raw: dict[str, Any] | None) -> date | None:
         return None
     try:
         return date(int(raw["year"]), int(raw["month"]), int(raw["day"]))
-    except (KeyError, TypeError, ValueError):
+    except KeyError, TypeError, ValueError:
         return None
 
 

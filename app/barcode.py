@@ -137,7 +137,7 @@ def _to_float(value: Any) -> float | None:
         return None
     try:
         parsed = float(str(value).replace(",", ".").strip())
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return None
     return parsed if parsed >= 0 else None
 

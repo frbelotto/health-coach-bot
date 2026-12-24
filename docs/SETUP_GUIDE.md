@@ -368,7 +368,7 @@ If `health-coach-bot-staging` is currently running, the script **refuses by defa
 | `STAGING_VOLUME` | Auto-detected or `health-coach-staging_health-coach-data` | Target staging volume (script aborts if equal to `PROD_VOLUME`). |
 | `STAGING_ENV_FILE` | `.env.staging` | File read safely (line-by-line, never sourced) for `ADMIN_TELEGRAM_USER_ID`. |
 | `ADMIN_TELEGRAM_USER_ID` | From `STAGING_ENV_FILE` | Numeric Telegram ID preserved in the sanitized snapshot. |
-| `HELPER_IMAGE` | `PROD`/`STAGING` image or `python:3.12-slim` | Image used for temporary sanitize/swap/reset containers. |
+| `HELPER_IMAGE` | `PROD`/`STAGING` image or `python:3.15-slim` | Image used for temporary sanitize/swap/reset containers. |
 
 ### 9.6 Start, Verify & Day-to-Day Branch Testing
 

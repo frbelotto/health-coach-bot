@@ -354,7 +354,7 @@ def _load_json_dict(path: Path) -> dict[str, str] | None:
         return None
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except OSError, json.JSONDecodeError:
         return None
     if not isinstance(raw, dict):
         return None

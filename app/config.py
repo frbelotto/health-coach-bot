@@ -20,7 +20,7 @@ def _validate_fernet_key(value: SecretStr) -> SecretStr:
         raise ValueError("TOKEN_ENCRYPTION_KEY is required and must be a valid Fernet key.")
     try:
         Fernet(cleaned.encode("utf-8"))
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         raise ValueError(
             "TOKEN_ENCRYPTION_KEY is invalid; generate one with Fernet.generate_key()."
         ) from None
