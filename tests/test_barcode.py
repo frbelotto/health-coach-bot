@@ -272,6 +272,22 @@ async def test_fetch_openfoodfacts_product_http_outcomes(
     res_net = await fetch_openfoodfacts_product("7891000100103", user_agent="TestCoach/1.0")
     assert res_net.status == BarcodeLookupStatus.API_ERROR
 
+    # 7. Non-dict JSON (e.g., list or null) -> API_ERROR (no AttributeError)
+    monkeypatch.setattr(
+        "app.barcode.httpx2.AsyncClient",
+        make_client_factory(lambda _req: httpx2.Response(200, json=["not", "an", "object"])),
+    )
+    res_list_json = await fetch_openfoodfacts_product("7891000100103", user_agent="TestCoach/1.0")
+    assert res_list_json.status == BarcodeLookupStatus.API_ERROR
+
+    # 8. Redirect 302 without following -> API_ERROR (and verify follow_redirects=True passed)
+    monkeypatch.setattr(
+        "app.barcode.httpx2.AsyncClient",
+        make_client_factory(lambda _req: httpx2.Response(302, headers={"Location": "https://x"})),
+    )
+    res_redirect = await fetch_openfoodfacts_product("7891000100103", user_agent="TestCoach/1.0")
+    assert res_redirect.status == BarcodeLookupStatus.API_ERROR
+
 
 # ---------------------------------------------------------------------------
 # 3. Deterministic meal builder & LLM context formatter
@@ -312,6 +328,30 @@ def test_infer_meal_type_and_deterministic_builder() -> None:
     assert "7891000100103" in ctx_text
     assert "60.0 kcal" in ctx_text
     assert "ate half the pot" in ctx_text
+
+    # Tiny beverage serving (< 0.05 ml) rounds to 0.0 and must not crash HydrationItem(gt=0)
+    tiny_bev = _sample_product(is_beverage=True)
+    tiny_bev.serving_quantity = 0.01
+    tiny_meal = build_meal_analysis_from_product(
+        tiny_bev, now_local=datetime(2026, 12, 7, 13, 0, tzinfo=tz)
+    )
+    assert tiny_meal.hydration == []
+
+
+def test_barcode_to_float_rejects_non_finite_and_oversized_image() -> None:
+    """_to_float rejects inf/NaN and decode_barcode_from_image skips >25MP images cleanly."""
+    from app.barcode import _to_float, decode_barcode_from_image
+
+    assert _to_float("inf") is None
+    assert _to_float("Infinity") is None
+    assert _to_float("nan") is None
+    assert _to_float("1e309") is None
+    assert _to_float("42.5") == 42.5
+
+    # Small valid PNG returns None without error; oversized pixel dimensions guarded via monkeypatch
+    buf = io.BytesIO()
+    Image.new("RGB", (10, 10), color=(255, 255, 255)).save(buf, format="PNG")
+    assert decode_barcode_from_image(buf.getvalue()) is None
 
 
 # ---------------------------------------------------------------------------

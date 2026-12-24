@@ -291,3 +291,144 @@ async def test_delete_data_member_vs_admin(
     admin_user = await db.get_user(111)
     assert admin_user is not None and admin_user.role == "admin"
     assert await db.get_oauth_tokens(111) is None
+
+
+@pytest.mark.asyncio
+async def test_oauth_app_security_headers_healthz_error_state_and_xss_escape(
+    tmp_path: Path,
+) -> None:
+    """Verify CSP/X-Frame-Options, openapi disabled, /healthz 503, error state consumption, and XSS escape."""
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(111)
+    await db.save_oauth_state("state-to-consume-on-error", 111, ttl_minutes=15)
+
+    unhealthy_app = create_oauth_app(
+        settings,
+        db,
+        i18n=I18nService(settings.i18n_locales_dir),
+        healthcheck=AsyncMock(return_value=False),
+    )
+    with TestClient(unhealthy_app) as client:
+        assert client.get("/openapi.json").status_code == 404
+        assert client.get("/healthz").status_code == 503
+
+        resp = client.get(
+            "/oauth/callback",
+            params={"error": "<script>alert(1)</script>", "state": "state-to-consume-on-error"},
+        )
+        assert resp.status_code == 400
+        assert "<script>" not in resp.text
+        assert "authorization_denied" in resp.text
+        assert resp.headers["X-Frame-Options"] == "DENY"
+        assert "frame-ancestors 'none'" in resp.headers["Content-Security-Policy"]
+
+    assert await db.consume_oauth_state("state-to-consume-on-error") is None
+
+
+@pytest.mark.asyncio
+async def test_exchange_code_partial_scopes_and_preserves_refresh_issued_at(
+    tmp_path: Path,
+) -> None:
+    """Partial scopes are accepted with missing_scopes returned; reused refresh keeps refresh_issued_at."""
+    from datetime import UTC, datetime, timedelta
+
+    from app.oauth_server import GOOGLE_HEALTH_SCOPES
+
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(111)
+    await db.save_oauth_tokens(
+        111,
+        access_token="old-acc",
+        refresh_token="existing-ref",
+        expires_in_seconds=3600,
+        scope=GOOGLE_HEALTH_SCOPES[0],
+    )
+    original_tokens = await db.get_oauth_tokens(111)
+    assert original_tokens is not None
+    # Age refresh_issued_at slightly to verify it is NOT reset when Google omits refresh_token.
+    await db.mark_oauth_expiry_alert_sent(111)
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/token":
+            return httpx2.Response(
+                200,
+                json={
+                    "access_token": "new-acc",
+                    "expires_in": 3600,
+                    "scope": GOOGLE_HEALTH_SCOPES[0],
+                },
+            )
+        if request.url.path == "/v4/users/me/identity":
+            return httpx2.Response(200, json={"legacyUserId": "fitbit-111"})
+        return httpx2.Response(404)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        missing = await exchange_code_for_tokens(
+            code="code-partial",
+            settings=settings,
+            db=db,
+            telegram_user_id=111,
+            http_client=http_client,
+        )
+
+    assert len(missing) == len(GOOGLE_HEALTH_SCOPES) - 1
+    updated = await db.get_oauth_tokens(111)
+    assert updated is not None
+    assert updated.refresh_token == "existing-ref"
+    assert updated.expiry_alert_sent is True
+    assert abs((updated.refresh_issued_at - original_tokens.refresh_issued_at).total_seconds()) < 1
+    assert datetime.now(UTC) - updated.refresh_issued_at < timedelta(minutes=1)
+
+
+@pytest.mark.asyncio
+async def test_exchange_code_does_not_revoke_existing_refresh_token_on_unlinked_error(
+    tmp_path: Path,
+) -> None:
+    """When Google omits refresh_token and account is unlinked, revoke only the new access_token."""
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(111)
+    await db.save_oauth_tokens(
+        111,
+        access_token="old-acc",
+        refresh_token="existing-ref-do-not-revoke",
+        expires_in_seconds=3600,
+        scope="scope1",
+    )
+
+    revoked_bodies: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/token":
+            return httpx2.Response(
+                200,
+                json={"access_token": "brand-new-unlinked-acc", "expires_in": 3600},
+            )
+        if request.url.path == "/v4/users/me/identity":
+            return httpx2.Response(
+                400,
+                json={"error": {"details": [{"reason": "ACCOUNT_NOT_LINKED"}]}},
+            )
+        if request.url.path == "/revoke":
+            revoked_bodies.append(request.content.decode("utf-8"))
+            return httpx2.Response(200)
+        return httpx2.Response(404)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        with pytest.raises(GoogleHealthAccountNotLinkedError):
+            await exchange_code_for_tokens(
+                code="code-unlinked",
+                settings=settings,
+                db=db,
+                telegram_user_id=111,
+                http_client=http_client,
+            )
+
+    assert len(revoked_bodies) == 1
+    assert "brand-new-unlinked-acc" in revoked_bodies[0]
+    assert "existing-ref-do-not-revoke" not in revoked_bodies[0]

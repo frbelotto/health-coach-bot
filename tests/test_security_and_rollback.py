@@ -55,10 +55,13 @@ async def test_oauth_callback_escapes_xss_and_sets_security_headers(tmp_path: Pa
 
     assert resp.status_code == 400
     assert "<script>" not in resp.text
-    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in resp.text
+    assert "alert(1)" not in resp.text
+    assert "<code>authorization_denied</code>" in resp.text
     assert resp.headers.get("cache-control") == "no-store"
     assert resp.headers.get("x-content-type-options") == "nosniff"
     assert resp.headers.get("referrer-policy") == "no-referrer"
+    assert resp.headers.get("x-frame-options") == "DENY"
+    assert "frame-ancestors 'none'" in resp.headers.get("content-security-policy", "")
 
 
 @pytest.mark.asyncio

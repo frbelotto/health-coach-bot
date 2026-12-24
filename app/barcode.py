@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import math
 import re
 from datetime import datetime
 from enum import StrEnum
@@ -51,6 +52,11 @@ _RETAIL_FORMATS = (
     zxingcpp.BarcodeFormat.UPCE,
 )
 _SERVING_QTY_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(g|gr|gramas?|ml|l)\b", re.IGNORECASE)
+_MAX_BARCODE_IMAGE_PIXELS = 25_000_000
+_MAX_BARCODE_DIM = 2400
+_BARCODE_DECODE_CONCURRENCY = 2
+_BARCODE_DECODE_TIMEOUT_SECONDS = 15.0
+_BARCODE_SEMAPHORE = asyncio.Semaphore(_BARCODE_DECODE_CONCURRENCY)
 
 
 class BarcodeLookupStatus(StrEnum):
@@ -105,41 +111,85 @@ def _extract_digits_from_results(results: list[zxingcpp.Result]) -> str | None:
 
 
 def decode_barcode_from_image(raw_bytes: bytes) -> str | None:
-    """Decode an EAN/UPC retail barcode from raw image bytes using Pillow and zxing-cpp."""
+    """Decode an EAN/UPC retail barcode from raw image bytes using Pillow and zxing-cpp.
+
+    Intent:
+        Extract retail barcodes locally without LLM calls while bounding memory
+        usage and pixel work on untrusted image uploads.
+
+    Constraints:
+        - Rejects images exceeding ``_MAX_BARCODE_IMAGE_PIXELS`` before decoding pixels.
+        - Downscales images larger than ``_MAX_BARCODE_DIM`` before running zxing-cpp.
+    """
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
-            normalized = ImageOps.exif_transpose(img)
-            if normalized.mode not in ("RGB", "L"):
-                normalized = normalized.convert("RGB")
+            if img.width * img.height > _MAX_BARCODE_IMAGE_PIXELS:
+                logger.warning(
+                    "Skipping barcode decode for oversized image (%dx%d pixels)",
+                    img.width,
+                    img.height,
+                )
+                return None
 
-            results = zxingcpp.read_barcodes(normalized, formats=_RETAIL_FORMATS)
-            code = _extract_digits_from_results(results)
-            if code:
-                return code
+            transposed = ImageOps.exif_transpose(img)
+            try:
+                if max(transposed.size) > _MAX_BARCODE_DIM:
+                    transposed.thumbnail((_MAX_BARCODE_DIM, _MAX_BARCODE_DIM))
+                if transposed.mode not in ("RGB", "L"):
+                    normalized = transposed.convert("RGB")
+                else:
+                    normalized = transposed
 
-            # Fallback pass with grayscale + autocontrast for dim or low-contrast photos
-            gray = ImageOps.autocontrast(normalized.convert("L"))
-            results = zxingcpp.read_barcodes(gray, formats=_RETAIL_FORMATS)
-            return _extract_digits_from_results(results)
+                try:
+                    results = zxingcpp.read_barcodes(normalized, formats=_RETAIL_FORMATS)
+                    code = _extract_digits_from_results(results)
+                    if code:
+                        return code
+
+                    # Fallback pass with grayscale + autocontrast for dim or low-contrast photos
+                    with normalized.convert("L") as gray_base:
+                        with ImageOps.autocontrast(gray_base) as gray:
+                            results = zxingcpp.read_barcodes(gray, formats=_RETAIL_FORMATS)
+                            return _extract_digits_from_results(results)
+                finally:
+                    if normalized is not transposed:
+                        normalized.close()
+            finally:
+                if transposed is not img:
+                    transposed.close()
+    except Image.DecompressionBombError, OSError, ValueError:
+        logger.warning("Failed to decode barcode from invalid or oversized image bytes")
+        return None
     except Exception:
         logger.exception("Failed to decode barcode from image bytes")
         return None
 
 
 async def decode_barcode_async(raw_bytes: bytes) -> str | None:
-    """Run local barcode decoding in a worker thread to keep the event loop non-blocking."""
-    return await asyncio.to_thread(decode_barcode_from_image, raw_bytes)
+    """Run local barcode decoding in a bounded worker thread with a timeout."""
+    async with _BARCODE_SEMAPHORE:
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(decode_barcode_from_image, raw_bytes),
+                timeout=_BARCODE_DECODE_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            logger.warning(
+                "Local barcode decode timed out after %.1fs",
+                _BARCODE_DECODE_TIMEOUT_SECONDS,
+            )
+            return None
 
 
 def _to_float(value: Any) -> float | None:
-    """Safely coerce a numeric/string field to a non-negative float."""
+    """Safely coerce a numeric/string field to a finite non-negative float."""
     if value is None or isinstance(value, bool):
         return None
     try:
         parsed = float(str(value).replace(",", ".").strip())
     except ValueError, TypeError:
         return None
-    return parsed if parsed >= 0 else None
+    return parsed if math.isfinite(parsed) and parsed >= 0 else None
 
 
 def _first_nutriment(nutriments: dict[str, Any], *keys: str) -> float | None:
@@ -335,6 +385,8 @@ async def fetch_openfoodfacts_product(
         async with httpx2.AsyncClient(
             timeout=timeout_seconds,
             headers={"User-Agent": user_agent},
+            follow_redirects=True,
+            max_redirects=3,
         ) as client:
             resp = await client.get(api_url, params={"fields": _openfoodfacts_fields_for(language)})
     except httpx2.HTTPError as exc:
@@ -352,7 +404,7 @@ async def fetch_openfoodfacts_product(
             product_url=product_url,
         )
 
-    if resp.status_code >= 400:
+    if resp.status_code != 200:
         logger.warning(
             "Open Food Facts HTTP %s for barcode %s",
             resp.status_code,
@@ -368,6 +420,14 @@ async def fetch_openfoodfacts_product(
         payload = resp.json()
     except ValueError:
         logger.warning("Invalid JSON from Open Food Facts for barcode %s", clean_barcode)
+        return BarcodeLookupResult(
+            status=BarcodeLookupStatus.API_ERROR,
+            barcode=clean_barcode,
+            product_url=product_url,
+        )
+
+    if not isinstance(payload, dict):
+        logger.warning("Non-object JSON from Open Food Facts for barcode %s", clean_barcode)
         return BarcodeLookupResult(
             status=BarcodeLookupStatus.API_ERROR,
             barcode=clean_barcode,
@@ -431,8 +491,9 @@ def build_meal_analysis_from_product(
     )
 
     hydration: list[HydrationItem] = []
-    if product.is_beverage and product.base_unit == "ml":
-        hydration.append(HydrationItem(beverage_name=display_name, milliliters=round(amount, 1)))
+    rounded_ml = round(amount, 1)
+    if product.is_beverage and product.base_unit == "ml" and rounded_ml > 0:
+        hydration.append(HydrationItem(beverage_name=display_name, milliliters=rounded_ml))
 
     if i18n is not None:
         ref_parts = [

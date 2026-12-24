@@ -180,6 +180,15 @@ class GoogleHealthClient:
             self._refresh_locks[telegram_user_id] = lock
         return lock
 
+    def refresh_lock(self, telegram_user_id: int) -> asyncio.Lock:
+        """Return the per-user lock coordinating OAuth token persistence and refreshes.
+
+        Intent:
+            Prevent concurrent OAuth callback token writes and background refreshes
+            from overwriting each other with stale tokens.
+        """
+        return self._get_refresh_lock(telegram_user_id)
+
     def for_user(
         self, telegram_user_id: int, language_code: str = "en"
     ) -> ScopedGoogleHealthClient:
