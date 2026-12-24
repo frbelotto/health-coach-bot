@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import html
 import logging
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from telegram import BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -48,6 +48,7 @@ from app.telegram.media import (
 from app.telegram.media import (
     cleanup_user_media_dir as _cleanup_user_media_dir,
 )
+from app.telegram.progress import edit_query_message_safe, send_message_safe
 
 if TYPE_CHECKING:
     from app.telegram.retry_queue import RetryQueueService
@@ -56,6 +57,118 @@ logger = logging.getLogger(__name__)
 I18nLike = I18nService | UserI18nView
 WEEKLY_TIME_STATES_KEY = "weekly_time_states"
 CUSTOM_PERSONA_STATES_KEY = "custom_persona_states"
+IN_FLIGHT_DRAFT_IDS_KEY = "in_flight_draft_ids"
+FINALIZED_CALLBACKS_KEY = "finalized_callback_actions"
+_EPHEMERAL_STATE_TTL = timedelta(minutes=10)
+_MAX_FINALIZED_CALLBACKS = 500
+_PROCESSING_ANNOUNCE_SENTINEL = object()
+
+
+def set_ephemeral_state(states: dict[int, Any], user_id: int, value: Any) -> None:
+    """Store an expiring per-user UI text-input state entry (10-minute TTL)."""
+    states[user_id] = (datetime.now(UTC) + _EPHEMERAL_STATE_TTL, value)
+
+
+def get_ephemeral_state(states: dict[int, Any], user_id: int) -> Any | None:
+    """Return an active ephemeral state value, purging it if expired."""
+    entry = states.get(user_id)
+    if entry is None:
+        return None
+    if isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[0], datetime):
+        expires_at, value = entry
+        if datetime.now(UTC) > expires_at:
+            states.pop(user_id, None)
+            return None
+        return value
+    return entry
+
+
+def pop_ephemeral_state(states: dict[int, Any], user_id: int) -> Any | None:
+    """Pop and return an active ephemeral state value, or None if missing/expired."""
+    value = get_ephemeral_state(states, user_id)
+    states.pop(user_id, None)
+    return value
+
+
+def purge_expired_ephemeral_states(bot_data: dict[str, Any]) -> None:
+    """Remove expired entries from ephemeral text-input and pending barcode state dicts."""
+    now = datetime.now(UTC)
+    for key in (WEEKLY_TIME_STATES_KEY, CUSTOM_PERSONA_STATES_KEY, "barcode_pending"):
+        state_map = bot_data.get(key)
+        if not isinstance(state_map, dict):
+            continue
+        expired_keys = [
+            uid
+            for uid, entry in state_map.items()
+            if isinstance(entry, tuple)
+            and len(entry) == 2
+            and isinstance(entry[0], datetime)
+            and now > entry[0]
+        ]
+        for uid in expired_keys:
+            state_map.pop(uid, None)
+
+
+def _get_in_flight_drafts(bot_data: dict[str, Any]) -> set[int]:
+    in_flight = bot_data.get(IN_FLIGHT_DRAFT_IDS_KEY)
+    if not isinstance(in_flight, set):
+        in_flight = set()
+        bot_data[IN_FLIGHT_DRAFT_IDS_KEY] = in_flight
+    return in_flight
+
+
+def _finalized_key(user_id: int, action: str, target: str, query: Any) -> tuple[Any, ...] | None:
+    msg_id = getattr(getattr(query, "message", None), "message_id", None)
+    if isinstance(msg_id, int):
+        return (user_id, action, target, msg_id)
+    return None
+
+
+def _is_already_finalized(bot_data: dict[str, Any], key: tuple[Any, ...] | None) -> bool:
+    if key is None:
+        return False
+    finalized = bot_data.get(FINALIZED_CALLBACKS_KEY)
+    return isinstance(finalized, dict) and key in finalized
+
+
+def _mark_finalized(bot_data: dict[str, Any], key: tuple[Any, ...] | None) -> None:
+    if key is None:
+        return
+    finalized = bot_data.get(FINALIZED_CALLBACKS_KEY)
+    if not isinstance(finalized, dict):
+        finalized = {}
+        bot_data[FINALIZED_CALLBACKS_KEY] = finalized
+    finalized[key] = True
+    while len(finalized) > _MAX_FINALIZED_CALLBACKS:
+        oldest = next(iter(finalized))
+        finalized.pop(oldest, None)
+
+
+async def _reply_callback_error_safe(
+    context: ContextTypes.DEFAULT_TYPE,
+    query: Any,
+    user_id: int,
+    text: str,
+    *,
+    parse_mode: str | None = None,
+) -> None:
+    """Reply to a callback's message safely, falling back to bot.send_message if inaccessible."""
+    msg = getattr(query, "message", None)
+    if msg is not None and callable(getattr(msg, "reply_text", None)):
+        try:
+            if parse_mode:
+                await msg.reply_text(text, parse_mode=parse_mode)
+            else:
+                await msg.reply_text(text)
+            return
+        except TelegramError as exc:
+            logger.debug("Callback reply_text failed; falling back to send_message_safe: %s", exc)
+    bot = getattr(context, "bot", None)
+    if bot is not None:
+        try:
+            await send_message_safe(bot, chat_id=user_id, text=text, parse_mode=parse_mode)
+        except TelegramError as exc:
+            logger.warning("Failed to deliver callback fallback message: %s", exc)
 
 
 async def answer_callback_safe(
@@ -257,7 +370,7 @@ async def _rollback_created_entries(
 
 def _needs_user_lock(action: str, target: str) -> bool:
     """Return True when a callback action mutates per-user state and requires serialization."""
-    if action in ("save", "cancel", "toggle", "undo"):
+    if action in ("save", "cancel", "toggle", "undo", "ann"):
         return True
     if action == "deldata" and target == "confirm":
         return True
@@ -453,34 +566,45 @@ async def _dispatch_callback_action(
 
     if action == "ann":
         if not is_admin(active_user, settings):
-            await query.edit_message_text(text=i18n.msg("callbacks.unauthorized"))
+            await edit_query_message_safe(query, text=i18n.msg("callbacks.unauthorized"))
             return
         sub_action, _, draft_id = target.partition(":")
-        drafts: dict[str, AdminAnnouncementDraft] = context.bot_data.setdefault(
-            ADMIN_ANNOUNCE_DRAFTS_KEY, {}
-        )
-        draft = drafts.pop(draft_id, None)
+        drafts: dict[str, Any] = context.bot_data.setdefault(ADMIN_ANNOUNCE_DRAFTS_KEY, {})
+        existing_draft = drafts.get(draft_id)
+        if existing_draft is _PROCESSING_ANNOUNCE_SENTINEL:
+            await answer_callback_safe(query)
+            return
+        draft: AdminAnnouncementDraft | None = drafts.pop(draft_id, None)
         if sub_action == "cancel":
-            await query.edit_message_text(text="❌ Admin broadcast cancelled.", reply_markup=None)
+            await edit_query_message_safe(
+                query, text="❌ Admin broadcast cancelled.", reply_markup=None
+            )
             return
         if sub_action == "confirm":
             if draft is None or draft.admin_user_id != user.id or draft.is_expired:
-                await query.edit_message_text(
+                await edit_query_message_safe(
+                    query,
                     text="⏳ This broadcast preview has expired. Run /announce again.",
                     reply_markup=None,
                 )
                 return
-            await query.edit_message_text(
-                text="⏳ Translating and delivering announcement...",
-                reply_markup=None,
-            )
-            stats = await broadcast_admin_announcement(
-                context.bot,
-                db,
-                admin_user_id=user.id,
-                raw_text=draft.raw_text,
-                bot_data=context.bot_data,
-            )
+            drafts[draft_id] = _PROCESSING_ANNOUNCE_SENTINEL
+            try:
+                await edit_query_message_safe(
+                    query,
+                    text="⏳ Translating and delivering announcement...",
+                    reply_markup=None,
+                )
+                stats = await broadcast_admin_announcement(
+                    context.bot,
+                    db,
+                    admin_user_id=user.id,
+                    raw_text=draft.raw_text,
+                    bot_data=context.bot_data,
+                )
+            finally:
+                if drafts.get(draft_id) is _PROCESSING_ANNOUNCE_SENTINEL:
+                    drafts.pop(draft_id, None)
             loc_info = ""
             if stats.translated_locales:
                 loc_info += "\n🌐 <b>Translated:</b> " + ", ".join(
@@ -490,7 +614,8 @@ async def _dispatch_callback_action(
                 loc_info += "\n📝 <b>Original text fallback:</b> " + ", ".join(
                     f"<code>{html.escape(c)}</code>" for c in stats.fallback_locales
                 )
-            await query.edit_message_text(
+            await edit_query_message_safe(
+                query,
                 text=(
                     "📢 <b>Admin Broadcast Processed</b>\n\n"
                     f"• <b>Sent now:</b> {stats.sent}\n"
@@ -539,8 +664,9 @@ async def _dispatch_callback_action(
 
         if target == "persona_custom":
             time_states.pop(user.id, None)
-            custom_states[user.id] = "profile"
-            await query.edit_message_text(
+            set_ephemeral_state(custom_states, user.id, "profile")
+            await edit_query_message_safe(
+                query,
                 text=i18n.msg("coach_style.custom_prompt_ask"),
                 parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup(
@@ -608,7 +734,35 @@ async def _dispatch_callback_action(
             )
 
             async def _run_strategy(is_retry: bool) -> None:
-                reply = await run_strategy_reality_check(deps)
+                active_deps = deps
+                if is_retry:
+                    fresh_user = await db.get_user(user.id)
+                    fresh_llm = await db.get_user_llm_config(user.id)
+                    if fresh_user is None:
+                        return
+                    fresh_i18n = context.bot_data["i18n"].for_user(
+                        fresh_user.language_code,
+                        language_name=fresh_user.language_name,
+                        iana_timezone=fresh_user.iana_timezone,
+                    )
+                    if fresh_llm is None:
+                        await _reply_text_for_flow(
+                            update, context, fresh_i18n.msg("llm.not_configured"), is_retry=True
+                        )
+                        return
+                    active_deps = CoachDeps(
+                        settings=settings,
+                        llm_config=fresh_llm,
+                        db=db,
+                        gh_client=_scope_gh_client(raw_gh, user.id, fresh_i18n.language_code)
+                        if raw_gh is not None
+                        else raw_gh,
+                        telegram_user_id=user.id,
+                        language=fresh_i18n.language_code,
+                        tz=fresh_i18n.tz,
+                        coach_config=CoachBehaviorConfig.from_user(fresh_user),
+                    )
+                reply = await run_strategy_reality_check(active_deps)
                 await _reply_text_for_flow(update, context, reply, is_retry=is_retry)
 
             await _execute_ai_flow(
@@ -675,8 +829,9 @@ async def _dispatch_callback_action(
                     raise ValueError
             except ValueError:
                 return
-            time_states[user.id] = day_idx
-            await query.edit_message_text(
+            set_ephemeral_state(time_states, user.id, day_idx)
+            await edit_query_message_safe(
+                query,
                 text=i18n.msg(
                     "profile.weekly_pick_hour",
                     day=html.escape(i18n.button(f"day_{day_idx}")),
@@ -777,137 +932,164 @@ async def _dispatch_callback_action(
         return
 
     if action == "cancel":
+        fkey = _finalized_key(user.id, action, target, query)
+        if _is_already_finalized(context.bot_data, fkey):
+            return
         try:
             draft_id = int(target)
         except ValueError:
-            await query.edit_message_text(i18n.msg("callbacks.invalid_draft"))
+            await edit_query_message_safe(query, i18n.msg("callbacks.invalid_draft"))
             return
         draft = await db.get_meal_draft(draft_id)
         if not draft or draft.telegram_user_id != user.id or draft.status != "active":
-            await query.edit_message_text(i18n.msg("callbacks.draft_expired"))
+            await edit_query_message_safe(query, i18n.msg("callbacks.draft_expired"))
             return
         if draft.media_paths:
             _cleanup_media_files(draft.media_paths, settings.media_cache_dir)
         await db.delete_meal_draft(draft_id)
-        await query.edit_message_text(i18n.msg("callbacks.cancelled"))
+        _mark_finalized(context.bot_data, fkey)
+        await edit_query_message_safe(query, i18n.msg("callbacks.cancelled"))
         return
 
     if action == "save":
+        fkey = _finalized_key(user.id, action, target, query)
+        if _is_already_finalized(context.bot_data, fkey):
+            return
         try:
             draft_id = int(target)
         except ValueError:
-            await query.edit_message_text(i18n.msg("callbacks.invalid_draft"))
+            await edit_query_message_safe(query, i18n.msg("callbacks.invalid_draft"))
             return
-        draft = await db.get_meal_draft(draft_id)
-        if not draft or draft.telegram_user_id != user.id or draft.status != "active":
-            await query.edit_message_text(i18n.msg("callbacks.draft_expired"))
-            return
-
-        analysis = MealAnalysisResult.model_validate_json(draft.draft_json)
-        consumed_at = analysis.parsed_consumed_at(datetime.now(i18n.tz))
-        nutrition_names: list[str] = []
-        hydration_names: list[str] = []
-
+        in_flight = _get_in_flight_drafts(context.bot_data)
+        in_flight.add(draft_id)
         try:
-            if analysis.items:
-                if draft.granularity_mode == "grouped" or len(analysis.items) == 1:
-                    payload = build_nutrition_log_payload(
-                        food_display_name=analysis.summary_title,
-                        meal_type=analysis.meal_type,
-                        consumed_at=consumed_at,
-                        tz=i18n.tz,
-                        calories_kcal=analysis.total_calories_kcal,
-                        carbs_grams=analysis.total_carbs_grams,
-                        fat_grams=analysis.total_fat_grams,
-                        protein_grams=analysis.total_protein_grams,
-                        fiber_grams=analysis.total_fiber_grams,
-                        sugar_grams=sum(i.sugar_grams for i in analysis.items),
-                        sodium_mg=sum(i.sodium_mg for i in analysis.items),
-                        saturated_fat_grams=sum(i.saturated_fat_grams for i in analysis.items),
-                    )
-                    nutrition_names.append(await gh_client.create_nutrition_log(payload))
-                else:
-                    for item in analysis.items:
+            draft = await db.get_meal_draft(draft_id)
+            if not draft or draft.telegram_user_id != user.id or draft.status != "active":
+                await edit_query_message_safe(query, i18n.msg("callbacks.draft_expired"))
+                return
+
+            analysis = MealAnalysisResult.model_validate_json(draft.draft_json)
+            consumed_at = analysis.parsed_consumed_at(datetime.now(i18n.tz))
+            nutrition_names: list[str] = []
+            hydration_names: list[str] = []
+
+            try:
+                if analysis.items:
+                    if draft.granularity_mode == "grouped" or len(analysis.items) == 1:
                         payload = build_nutrition_log_payload(
-                            food_display_name=item.name,
+                            food_display_name=analysis.summary_title,
                             meal_type=analysis.meal_type,
                             consumed_at=consumed_at,
                             tz=i18n.tz,
-                            calories_kcal=item.calories_kcal,
-                            carbs_grams=item.carbs_grams,
-                            fat_grams=item.fat_grams,
-                            protein_grams=item.protein_grams,
-                            fiber_grams=item.fiber_grams,
-                            sugar_grams=item.sugar_grams,
-                            sodium_mg=item.sodium_mg,
-                            saturated_fat_grams=item.saturated_fat_grams,
+                            calories_kcal=analysis.total_calories_kcal,
+                            carbs_grams=analysis.total_carbs_grams,
+                            fat_grams=analysis.total_fat_grams,
+                            protein_grams=analysis.total_protein_grams,
+                            fiber_grams=analysis.total_fiber_grams,
+                            sugar_grams=sum(i.sugar_grams for i in analysis.items),
+                            sodium_mg=sum(i.sodium_mg for i in analysis.items),
+                            saturated_fat_grams=sum(i.saturated_fat_grams for i in analysis.items),
                         )
                         nutrition_names.append(await gh_client.create_nutrition_log(payload))
+                    else:
+                        for item in analysis.items:
+                            payload = build_nutrition_log_payload(
+                                food_display_name=item.name,
+                                meal_type=analysis.meal_type,
+                                consumed_at=consumed_at,
+                                tz=i18n.tz,
+                                calories_kcal=item.calories_kcal,
+                                carbs_grams=item.carbs_grams,
+                                fat_grams=item.fat_grams,
+                                protein_grams=item.protein_grams,
+                                fiber_grams=item.fiber_grams,
+                                sugar_grams=item.sugar_grams,
+                                sodium_mg=item.sodium_mg,
+                                saturated_fat_grams=item.saturated_fat_grams,
+                            )
+                            nutrition_names.append(await gh_client.create_nutrition_log(payload))
 
-            for h in analysis.hydration:
-                h_payload = build_hydration_log_payload(
-                    milliliters=h.milliliters,
-                    consumed_at=consumed_at,
-                    tz=i18n.tz,
-                )
-                hydration_names.append(await gh_client.create_hydration_log(h_payload))
-
-        except (GoogleHealthAuthError, GoogleHealthAPIError) as exc:
-            logger.exception("Failed to save meal draft %s to Google Health", draft_id)
-            rollback_note = ""
-            if nutrition_names or hydration_names:
-                rollback_ok = await _rollback_created_entries(
-                    gh_client, nutrition_names, hydration_names
-                )
-                rollback_note = (
-                    i18n.msg("callbacks.rollback_success")
-                    if rollback_ok
-                    else i18n.msg("callbacks.rollback_failed")
-                )
-
-            if isinstance(exc, GoogleHealthAuthError):
-                auth_error = i18n.msg(f"auth_errors.{exc.error_key}")
-                await query.message.reply_text(
-                    i18n.msg(
-                        "callbacks.save_auth_failed",
-                        auth_error=auth_error,
-                        rollback_note=rollback_note,
+                for h in analysis.hydration:
+                    h_payload = build_hydration_log_payload(
+                        milliliters=h.milliliters,
+                        consumed_at=consumed_at,
+                        tz=i18n.tz,
                     )
-                )
-            else:
-                await query.message.reply_text(
-                    i18n.msg("callbacks.save_failed", rollback_note=rollback_note)
-                )
-            return
+                    hydration_names.append(await gh_client.create_hydration_log(h_payload))
 
-        entry_ids: list[int] = []
-        if nutrition_names:
-            saved_tip = (
-                analysis.coach_tip.strip() if active_user.coach_history_feedback_enabled else ""
-            )
-            rec = await db.create_logged_entry(
-                draft_id=draft.id,
-                telegram_user_id=user.id,
-                data_type="nutrition-log",
-                resource_names=nutrition_names,
-                summary_text=analysis.summary_title,
-                coach_tip=saved_tip,
-                meal_type=analysis.meal_type.value,
-            )
-            entry_ids.append(rec.id)
-        if hydration_names:
-            rec = await db.create_logged_entry(
-                draft_id=draft.id,
-                telegram_user_id=user.id,
-                data_type="hydration-log",
-                resource_names=hydration_names,
-                summary_text=f"Hydration ({analysis.total_hydration_ml:.0f} ml)",
-            )
-            entry_ids.append(rec.id)
+            except (GoogleHealthAuthError, GoogleHealthAPIError) as exc:
+                logger.exception("Failed to save meal draft %s to Google Health", draft_id)
+                rollback_note = ""
+                if nutrition_names or hydration_names:
+                    rollback_ok = await _rollback_created_entries(
+                        gh_client, nutrition_names, hydration_names
+                    )
+                    rollback_note = (
+                        i18n.msg("callbacks.rollback_success")
+                        if rollback_ok
+                        else i18n.msg("callbacks.rollback_failed")
+                    )
 
-        if draft.media_paths:
-            _cleanup_media_files(draft.media_paths, settings.media_cache_dir)
-        await db.delete_meal_draft(draft.id)
+                if isinstance(exc, GoogleHealthAuthError):
+                    auth_error = i18n.msg(f"auth_errors.{exc.error_key}")
+                    await _reply_callback_error_safe(
+                        context,
+                        query,
+                        user.id,
+                        i18n.msg(
+                            "callbacks.save_auth_failed",
+                            auth_error=auth_error,
+                            rollback_note=rollback_note,
+                        ),
+                    )
+                elif isinstance(exc, GoogleHealthAPIError) and exc.status_code == 403:
+                    await _reply_callback_error_safe(
+                        context,
+                        query,
+                        user.id,
+                        i18n.msg("callbacks.save_missing_scope"),
+                        parse_mode="HTML",
+                    )
+                else:
+                    await _reply_callback_error_safe(
+                        context,
+                        query,
+                        user.id,
+                        i18n.msg("callbacks.save_failed", rollback_note=rollback_note),
+                    )
+                return
+
+            entry_ids: list[int] = []
+            if nutrition_names:
+                saved_tip = (
+                    analysis.coach_tip.strip() if active_user.coach_history_feedback_enabled else ""
+                )
+                rec = await db.create_logged_entry(
+                    draft_id=draft.id,
+                    telegram_user_id=user.id,
+                    data_type="nutrition-log",
+                    resource_names=nutrition_names,
+                    summary_text=analysis.summary_title,
+                    coach_tip=saved_tip,
+                    meal_type=analysis.meal_type.value,
+                )
+                entry_ids.append(rec.id)
+            if hydration_names:
+                rec = await db.create_logged_entry(
+                    draft_id=draft.id,
+                    telegram_user_id=user.id,
+                    data_type="hydration-log",
+                    resource_names=hydration_names,
+                    summary_text=f"Hydration ({analysis.total_hydration_ml:.0f} ml)",
+                )
+                entry_ids.append(rec.id)
+
+            if draft.media_paths:
+                _cleanup_media_files(draft.media_paths, settings.media_cache_dir)
+            await db.delete_meal_draft(draft.id)
+            _mark_finalized(context.bot_data, fkey)
+        finally:
+            in_flight.discard(draft_id)
 
         msg = i18n.msg("meal.saved_header", title=html.escape(analysis.summary_title))
         if analysis.items:
@@ -929,13 +1111,29 @@ async def _dispatch_callback_action(
             logger.debug("Skipping deterministic post-save daily totals: %s", exc)
 
         reply_markup = build_undo_keyboard(entry_ids, i18n) if entry_ids else None
-        await query.edit_message_text(text=msg, parse_mode="HTML", reply_markup=reply_markup)
+        edited = await edit_query_message_safe(
+            query, text=msg, parse_mode="HTML", reply_markup=reply_markup
+        )
+        if not edited and getattr(context, "bot", None) is not None:
+            try:
+                await send_message_safe(
+                    context.bot,
+                    chat_id=user.id,
+                    text=msg,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                )
+            except TelegramError as exc:
+                logger.warning("Failed to send fallback save confirmation: %s", exc)
         return
 
     if action == "undo":
+        fkey = _finalized_key(user.id, action, target, query)
+        if _is_already_finalized(context.bot_data, fkey):
+            return
         entry_ids = [int(x) for x in target.split(",") if x.isdigit()]
         if not entry_ids:
-            await query.edit_message_text(i18n.msg("callbacks.undo_empty"))
+            await edit_query_message_safe(query, i18n.msg("callbacks.undo_empty"))
             return
 
         deleted_count = 0
@@ -948,40 +1146,46 @@ async def _dispatch_callback_action(
                 await db.delete_logged_entry(eid)
                 deleted_count += 1
         except GoogleHealthAuthError as exc:
-            await query.message.reply_text(f"🔐 {i18n.msg(f'auth_errors.{exc.error_key}')}")
+            await _reply_callback_error_safe(
+                context, query, user.id, f"🔐 {i18n.msg(f'auth_errors.{exc.error_key}')}"
+            )
             return
         except GoogleHealthAPIError:
             logger.exception("Failed to undo entries %s in Google Health", entry_ids)
-            await query.message.reply_text(i18n.msg("callbacks.undo_failed"))
+            await _reply_callback_error_safe(
+                context, query, user.id, i18n.msg("callbacks.undo_failed")
+            )
             return
 
         if deleted_count == 0:
-            await query.edit_message_text(i18n.msg("callbacks.undo_expired"))
+            await edit_query_message_safe(query, i18n.msg("callbacks.undo_expired"))
             return
 
-        await query.edit_message_text(i18n.msg("callbacks.undo_success"))
+        _mark_finalized(context.bot_data, fkey)
+        await edit_query_message_safe(query, i18n.msg("callbacks.undo_success"))
         return
 
     if action == "cancel_retry":
         retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
         cancelled = await retry_queue.cancel_task(target, user.id) if retry_queue else False
         if cancelled:
-            await query.edit_message_text(i18n.msg("ai_retry.cancelled"))
+            await edit_query_message_safe(query, i18n.msg("ai_retry.cancelled"))
         else:
-            await query.edit_message_text(i18n.msg("ai_retry.already_finished"))
+            await edit_query_message_safe(query, i18n.msg("ai_retry.already_finished"))
         return
 
     if action == "retry_now":
         retry_queue = context.bot_data.get("retry_queue")
-        if not retry_queue or not retry_queue.can_trigger_manual(target, user.id):
-            await query.edit_message_text(i18n.msg("ai_retry.already_finished"))
+        if not retry_queue:
+            await edit_query_message_safe(query, i18n.msg("ai_retry.already_finished"))
             return
-        await query.edit_message_text(i18n.msg("ai_retry.retrying_now"), reply_markup=None)
-        await retry_queue.execute_task(
+        status = await retry_queue.execute_task(
             target,
             bot=context.bot,
             job_queue=context.job_queue,
             i18n=i18n,
             manual_trigger=True,
         )
+        if status == "unavailable":
+            await edit_query_message_safe(query, i18n.msg("ai_retry.already_finished"))
         return

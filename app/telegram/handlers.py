@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import re
@@ -7,8 +8,9 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from PIL import Image, UnidentifiedImageError
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import BadRequest
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
 from app.ai.analyzer import (
@@ -60,9 +62,12 @@ from app.telegram.admin import (
 from app.telegram.announcements import ADMIN_ANNOUNCE_STATES_KEY
 from app.telegram.callbacks import (
     CUSTOM_PERSONA_STATES_KEY,
+    IN_FLIGHT_DRAFT_IDS_KEY,
     WEEKLY_TIME_STATES_KEY,
     build_coach_style_keyboard,
     build_draft_keyboard,
+    get_ephemeral_state,
+    pop_ephemeral_state,
     render_profile_message,
 )
 from app.telegram.concurrency import get_user_locks
@@ -71,7 +76,12 @@ from app.telegram.formatters import (
     format_daily_summary,
     format_meal_preview,
 )
-from app.telegram.progress import ProgressTracker, keep_typing
+from app.telegram.progress import (
+    TELEGRAM_MAX_MESSAGE_LENGTH,
+    ProgressTracker,
+    keep_typing,
+    split_telegram_text,
+)
 from app.telegram.retry_queue import (
     RetryOperation,
     RetryQueueService,
@@ -81,6 +91,32 @@ from app.telegram.retry_queue import (
 )
 
 logger = logging.getLogger(__name__)
+_MAX_MEDIA_DOWNLOAD_BYTES = 20 * 1024 * 1024
+
+
+async def _refresh_user_and_i18n(
+    context: ContextTypes.DEFAULT_TYPE,
+    user_id: int,
+) -> tuple[UserRecord, UserI18nView] | None:
+    """Re-fetch user and rebuild i18n view inside a lock so revoked users abort safely."""
+    db: Database = context.bot_data["db"]
+    user = await db.get_user(user_id)
+    if user is None:
+        return None
+    i18n_service: I18nService = context.bot_data["i18n"]
+    return user, i18n_service.for_user(
+        user.language_code,
+        language_name=user.language_name,
+        iana_timezone=user.iana_timezone,
+    )
+
+
+def _get_in_flight_drafts(context: ContextTypes.DEFAULT_TYPE) -> set[int]:
+    in_flight = context.bot_data.get(IN_FLIGHT_DRAFT_IDS_KEY)
+    if not isinstance(in_flight, set):
+        in_flight = set()
+        context.bot_data[IN_FLIGHT_DRAFT_IDS_KEY] = in_flight
+    return in_flight
 
 
 async def _get_authorized_and_i18n(
@@ -162,21 +198,32 @@ async def _reply_text_for_flow(
     *,
     is_retry: bool,
 ) -> None:
-    """Reply using bot.send_message when running as a background retry, else reply_text on target."""
+    """Reply safely with chunking (>4096 chars) and fallback when the reply target is deleted."""
     target_msg = _resolve_reply_target(update)
-    if is_retry and getattr(context, "bot", None) is not None and update.effective_chat:
+    bot = getattr(context, "bot", None)
+    chat_id = _effective_chat_id(update)
+    if is_retry and bot is not None and chat_id is not None:
         await send_message_safe(
-            context.bot,
-            chat_id=update.effective_chat.id,
+            bot,
+            chat_id=chat_id,
             text=text,
             reply_to_message_id=getattr(update.message, "message_id", None),
         )
         return
     if target_msg is not None:
-        await target_msg.reply_text(text)
-        return
-    if getattr(context, "bot", None) is not None and update.effective_chat:
-        await send_message_safe(context.bot, chat_id=update.effective_chat.id, text=text)
+        chunks = split_telegram_text(text, TELEGRAM_MAX_MESSAGE_LENGTH)
+        try:
+            for chunk in chunks:
+                await target_msg.reply_text(chunk)
+            return
+        except BadRequest as exc:
+            if bot is not None and chat_id is not None:
+                logger.debug("reply_text failed (%s); falling back to send_message_safe", exc)
+                await send_message_safe(bot, chat_id=chat_id, text=text)
+                return
+            raise
+    if bot is not None and chat_id is not None:
+        await send_message_safe(bot, chat_id=chat_id, text=text)
 
 
 def _effective_chat_id(update: Update) -> int | None:
@@ -269,10 +316,20 @@ async def _execute_ai_flow(
             if classify_ai_error(exc).kind == AIErrorKind.INVALID_API_KEY
             else error_msg_key
         )
+        err_text = user_i18n.msg(err_key)
         if target_msg is not None:
-            await target_msg.reply_text(user_i18n.msg(err_key))
-        elif bot is not None and chat_id is not None:
-            await send_message_safe(bot, chat_id=chat_id, text=user_i18n.msg(err_key))
+            try:
+                await target_msg.reply_text(err_text)
+                return
+            except TelegramError as reply_exc:
+                logger.debug(
+                    "Failed to reply with error notice (%s); trying send_message_safe", reply_exc
+                )
+        if bot is not None and chat_id is not None:
+            try:
+                await send_message_safe(bot, chat_id=chat_id, text=err_text)
+            except TelegramError as send_exc:
+                logger.warning("Failed to deliver fallback error notice: %s", send_exc)
 
 
 async def build_start_welcome_html(
@@ -348,6 +405,10 @@ async def cmd_disconnect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     user, i18n = auth
     db: Database = context.bot_data["db"]
     async with get_user_locks(context.bot_data).acquire(user.telegram_user_id):
+        refreshed = await _refresh_user_and_i18n(context, user.telegram_user_id)
+        if refreshed is None:
+            return
+        user, i18n = refreshed
         tokens = await db.get_oauth_tokens(user.telegram_user_id)
         if tokens is None:
             await update.message.reply_text(i18n.msg("disconnect.not_connected"))
@@ -464,26 +525,42 @@ async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if auth is None or not update.message or not update.effective_user:
         return
     user, i18n = auth
-    async with get_user_locks(context.bot_data).acquire(user.telegram_user_id):
-        gh_client = _scope_gh_client(
-            context.bot_data["gh_client"], user.telegram_user_id, i18n.language_code
-        )
-        llm_config = await _get_user_llm_config_or_prompt(
-            update, context, user.telegram_user_id, i18n
-        )
+    user_id = user.telegram_user_id
+    async with get_user_locks(context.bot_data).acquire(user_id):
+        refreshed = await _refresh_user_and_i18n(context, user_id)
+        if refreshed is None:
+            return
+        user, i18n = refreshed
+        db: Database = context.bot_data["db"]
+        llm_config = await _get_user_llm_config_or_prompt(update, context, user_id, i18n)
         if llm_config is None:
             return
-        deps = _get_deps(context, user, llm_config, i18n)
 
         async def _run_summary(is_retry: bool) -> None:
-            end_d = datetime.now(i18n.tz).date()
+            active_user, active_i18n, active_llm = user, i18n, llm_config
+            if is_retry:
+                ref = await _refresh_user_and_i18n(context, user_id)
+                if ref is None:
+                    return
+                active_user, active_i18n = ref
+                active_llm = await db.get_user_llm_config(user_id)
+                if active_llm is None:
+                    await _reply_text_for_flow(
+                        update, context, active_i18n.msg("llm.not_configured"), is_retry=True
+                    )
+                    return
+            gh_client = _scope_gh_client(
+                context.bot_data["gh_client"], user_id, active_i18n.language_code
+            )
+            deps = _get_deps(context, active_user, active_llm, active_i18n)
+            end_d = datetime.now(active_i18n.tz).date()
             start_d = end_d - timedelta(days=6)
             try:
                 weekly_summary = await get_health_range_summary(
                     gh_client,
                     start_date=start_d,
                     end_date=end_d,
-                    tz=i18n.tz,
+                    tz=active_i18n.tz,
                     include_meal_details=False,
                     include_body_lookback=True,
                 )
@@ -491,7 +568,7 @@ async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 await _reply_text_for_flow(
                     update,
                     context,
-                    f"🔐 {i18n.msg(f'auth_errors.{exc.error_key}')}",
+                    f"🔐 {active_i18n.msg(f'auth_errors.{exc.error_key}')}",
                     is_retry=is_retry,
                 )
                 return
@@ -540,7 +617,7 @@ async def cmd_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     text, keyboard = await render_profile_message(db, settings, user, i18n)
-    await update.message.reply_html(text, reply_markup=keyboard)
+    await _reply_html_safe(update.message, text, reply_markup=keyboard)
 
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -552,15 +629,22 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     uid = user.telegram_user_id
 
     async with get_user_locks(context.bot_data).acquire(uid):
+        refreshed = await _refresh_user_and_i18n(context, uid)
+        if refreshed is None:
+            return
+        user, i18n = refreshed
         cancelled_any = False
-        custom_states: dict[int, str] = context.bot_data.get(CUSTOM_PERSONA_STATES_KEY, {})
+        custom_states: dict[int, Any] = context.bot_data.get(CUSTOM_PERSONA_STATES_KEY, {})
         if uid in custom_states:
-            return_to = custom_states.pop(uid, "profile")
-            await update.message.reply_text(i18n.msg("coach_style.custom_cancelled"))
-            if return_to == "onboarding":
-                db: Database = context.bot_data["db"]
-                await update.message.reply_html(await build_start_welcome_html(db, i18n, uid))
-            cancelled_any = True
+            return_to = pop_ephemeral_state(custom_states, uid)
+            if return_to is not None:
+                await update.message.reply_text(i18n.msg("coach_style.custom_cancelled"))
+                if return_to == "onboarding":
+                    db: Database = context.bot_data["db"]
+                    await _reply_html_safe(
+                        update.message, await build_start_welcome_html(db, i18n, uid)
+                    )
+                cancelled_any = True
 
         announce_states: dict[int, bool] = context.bot_data.get(ADMIN_ANNOUNCE_STATES_KEY, {})
         if uid in announce_states:
@@ -568,11 +652,11 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             await update.message.reply_text("❌ Admin broadcast input cancelled.")
             cancelled_any = True
 
-        time_states: dict[int, int] = context.bot_data.get(WEEKLY_TIME_STATES_KEY, {})
+        time_states: dict[int, Any] = context.bot_data.get(WEEKLY_TIME_STATES_KEY, {})
         if uid in time_states:
-            time_states.pop(uid, None)
-            await update.message.reply_text(i18n.msg("profile.weekly_time_cancelled"))
-            cancelled_any = True
+            if pop_ephemeral_state(time_states, uid) is not None:
+                await update.message.reply_text(i18n.msg("profile.weekly_time_cancelled"))
+                cancelled_any = True
 
         if not cancelled_any:
             await update.message.reply_text(i18n.msg("cancel.nothing_active"))
@@ -628,7 +712,15 @@ def _html_to_plain_text(html_text: str) -> str:
 
 
 async def _reply_html_safe(message: Any, html_text: str, **kwargs: Any) -> Any:
-    """Send an HTML reply, falling back to plain text if Telegram rejects malformed HTML entities."""
+    """Send an HTML reply, chunking oversized content and falling back to plain text."""
+    if len(html_text) > TELEGRAM_MAX_MESSAGE_LENGTH:
+        plain = html_to_plain_text(html_text)
+        last_sent = None
+        chunks = split_telegram_text(plain, TELEGRAM_MAX_MESSAGE_LENGTH)
+        for idx, chunk in enumerate(chunks):
+            chunk_kwargs = dict(kwargs) if idx == len(chunks) - 1 else {}
+            last_sent = await message.reply_text(chunk, **chunk_kwargs)
+        return last_sent
     try:
         return await message.reply_html(html_text, **kwargs)
     except BadRequest as exc:
@@ -719,30 +811,42 @@ async def _process_barcode_photo(
         llm_config = await _get_user_llm_config_or_prompt(update, context, user_id, i18n)
         if llm_config is None:
             return
-        coach_cfg = CoachBehaviorConfig.from_user(user)
 
         async def _run_barcode_scaling(is_retry: bool) -> None:
-            meal_context = await _build_meal_context(context, user, i18n)
+            active_user, active_i18n, active_llm = user, i18n, llm_config
+            if is_retry:
+                ref = await _refresh_user_and_i18n(context, user_id)
+                if ref is None:
+                    return
+                active_user, active_i18n = ref
+                active_llm = await db.get_user_llm_config(user_id)
+                if active_llm is None:
+                    await _reply_text_for_flow(
+                        update, context, active_i18n.msg("llm.not_configured"), is_retry=True
+                    )
+                    return
+            active_coach = CoachBehaviorConfig.from_user(active_user)
+            meal_context = await _build_meal_context(context, active_user, active_i18n)
             analysis, history_json = await analyze_new_meal(
-                llm_config,
+                active_llm,
                 now_local=now_local,
                 caption_or_text=product_context,
                 image_bytes=None,
-                language=i18n.language_code,
-                iana_timezone=i18n.iana_timezone,
+                language=active_i18n.language_code,
+                iana_timezone=active_i18n.iana_timezone,
                 user_profile_context=meal_context,
-                coach_config=coach_cfg,
+                coach_config=active_coach,
             )
             await _send_new_draft_preview(
                 update=update,
                 context=context,
                 settings=settings,
                 db=db,
-                i18n=i18n,
+                i18n=active_i18n,
                 analysis=analysis,
                 history_json=history_json,
                 media_paths=[],
-                show_life_impact=coach_cfg.life_impact_enabled,
+                show_life_impact=active_coach.life_impact_enabled,
                 is_retry=is_retry,
             )
 
@@ -814,7 +918,20 @@ async def _send_new_draft_preview(
             reply_markup=keyboard,
         )
     else:
-        sent = await update.message.reply_html(preview_text, reply_markup=keyboard)
+        try:
+            sent = await _reply_html_safe(update.message, preview_text, reply_markup=keyboard)
+        except BadRequest as exc:
+            if bot is not None:
+                logger.debug("reply_html failed for draft preview (%s); sending directly", exc)
+                sent = await send_message_safe(
+                    bot,
+                    chat_id=update.effective_chat.id,
+                    text=preview_text,
+                    parse_mode="HTML",
+                    reply_markup=keyboard,
+                )
+            else:
+                raise
     if sent and getattr(sent, "message_id", None) is not None:
         await db.update_meal_draft(draft.id, preview_message_id=sent.message_id)
 
@@ -836,72 +953,105 @@ async def _refine_existing_draft(
     is_retry: bool = False,
 ) -> str | None:
     assert update.message and update.effective_chat and update.effective_user
-    draft = await db.get_meal_draft(draft_id)
-    if not draft or draft.status != "active":
-        return "draft_inactive"
+    in_flight = _get_in_flight_drafts(context)
+    in_flight.add(draft_id)
+    try:
+        if is_retry:
+            ref = await _refresh_user_and_i18n(context, user.telegram_user_id)
+            if ref is None:
+                return "draft_inactive"
+            user, i18n = ref
+            fresh_llm = await db.get_user_llm_config(user.telegram_user_id)
+            if fresh_llm is None:
+                await _reply_text_for_flow(
+                    update, context, i18n.msg("llm.not_configured"), is_retry=True
+                )
+                return "draft_inactive"
+            llm_config = fresh_llm
 
-    coach_cfg = CoachBehaviorConfig.from_user(user)
-    current = MealAnalysisResult.model_validate_json(draft.draft_json)
-    meal_context = await _build_meal_context(context, user, i18n)
-    updated, updated_history_json = await refine_meal(
-        llm_config,
-        now_local=now_local or datetime.now(i18n.tz),
-        previous_history_json=draft.message_history_json,
-        current_draft=current,
-        refinement_text=refinement_text,
-        audio_bytes=audio_bytes,
-        audio_media_type=audio_media_type,
-        language=i18n.language_code,
-        iana_timezone=i18n.iana_timezone,
-        user_profile_context=meal_context,
-        coach_config=coach_cfg,
-    )
-    await db.update_meal_draft(
-        draft.id,
-        draft_json=updated.model_dump_json(),
-        message_history_json=updated_history_json,
-        ttl_minutes=settings.draft_ttl_minutes,
-    )
+        draft = await db.get_meal_draft(draft_id)
+        if not draft or draft.status != "active":
+            return "draft_inactive"
 
-    preview_text = format_meal_preview(
-        updated,
-        granularity_mode=draft.granularity_mode,
-        tz=i18n.tz,
-        i18n=i18n,
-        show_life_impact=coach_cfg.life_impact_enabled,
-    )
-    keyboard = build_draft_keyboard(draft.id, draft.granularity_mode, len(updated.items) > 1, i18n)
-    bot = getattr(context, "bot", None)
-
-    if draft.preview_message_id and bot is not None:
-        edited = await edit_message_safe(
-            bot,
-            chat_id=draft.chat_id,
-            message_id=draft.preview_message_id,
-            text=preview_text,
-            parse_mode="HTML",
-            reply_markup=keyboard,
+        coach_cfg = CoachBehaviorConfig.from_user(user)
+        current = MealAnalysisResult.model_validate_json(draft.draft_json)
+        meal_context = await _build_meal_context(context, user, i18n)
+        updated, updated_history_json = await refine_meal(
+            llm_config,
+            now_local=now_local or datetime.now(i18n.tz),
+            previous_history_json=draft.message_history_json,
+            current_draft=current,
+            refinement_text=refinement_text,
+            audio_bytes=audio_bytes,
+            audio_media_type=audio_media_type,
+            language=i18n.language_code,
+            iana_timezone=i18n.iana_timezone,
+            user_profile_context=meal_context,
+            coach_config=coach_cfg,
         )
-        if edited:
-            await _reply_text_for_flow(
-                update, context, i18n.msg("meal.preview_updated"), is_retry=is_retry
+        await db.update_meal_draft(
+            draft.id,
+            draft_json=updated.model_dump_json(),
+            message_history_json=updated_history_json,
+            ttl_minutes=settings.draft_ttl_minutes,
+        )
+
+        preview_text = format_meal_preview(
+            updated,
+            granularity_mode=draft.granularity_mode,
+            tz=i18n.tz,
+            i18n=i18n,
+            show_life_impact=coach_cfg.life_impact_enabled,
+        )
+        keyboard = build_draft_keyboard(
+            draft.id, draft.granularity_mode, len(updated.items) > 1, i18n
+        )
+        bot = getattr(context, "bot", None)
+
+        if draft.preview_message_id and bot is not None:
+            edited = await edit_message_safe(
+                bot,
+                chat_id=draft.chat_id,
+                message_id=draft.preview_message_id,
+                text=preview_text,
+                parse_mode="HTML",
+                reply_markup=keyboard,
             )
-            return None
+            if edited:
+                await _reply_text_for_flow(
+                    update, context, i18n.msg("meal.preview_updated"), is_retry=is_retry
+                )
+                return None
 
-    if is_retry and bot is not None:
-        sent = await send_message_safe(
-            bot,
-            chat_id=update.effective_chat.id,
-            text=preview_text,
-            parse_mode="HTML",
-            reply_to_message_id=getattr(update.message, "message_id", None),
-            reply_markup=keyboard,
-        )
-    else:
-        sent = await update.message.reply_html(preview_text, reply_markup=keyboard)
-    if sent and getattr(sent, "message_id", None) is not None:
-        await db.update_meal_draft(draft.id, preview_message_id=sent.message_id)
-    return None
+        if is_retry and bot is not None:
+            sent = await send_message_safe(
+                bot,
+                chat_id=update.effective_chat.id,
+                text=preview_text,
+                parse_mode="HTML",
+                reply_to_message_id=getattr(update.message, "message_id", None),
+                reply_markup=keyboard,
+            )
+        else:
+            try:
+                sent = await _reply_html_safe(update.message, preview_text, reply_markup=keyboard)
+            except BadRequest as exc:
+                if bot is not None:
+                    logger.debug("reply_html failed for refined draft (%s); sending directly", exc)
+                    sent = await send_message_safe(
+                        bot,
+                        chat_id=update.effective_chat.id,
+                        text=preview_text,
+                        parse_mode="HTML",
+                        reply_markup=keyboard,
+                    )
+                else:
+                    raise
+        if sent and getattr(sent, "message_id", None) is not None:
+            await db.update_meal_draft(draft.id, preview_message_id=sent.message_id)
+        return None
+    finally:
+        in_flight.discard(draft_id)
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -916,10 +1066,23 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     chat_id = _effective_chat_id(update)
     user_id = update.effective_user.id
     async with get_user_locks(context.bot_data).acquire(user_id):
-        async with keep_typing(bot, chat_id, chat=update.message.chat):
-            photo = update.message.photo[-1]
-            tg_file = await photo.get_file()
-            raw_bytes = bytes(await tg_file.download_as_bytearray())
+        refreshed = await _refresh_user_and_i18n(context, user_id)
+        if refreshed is None:
+            return
+        user, i18n = refreshed
+        photo = update.message.photo[-1]
+        photo_size = getattr(photo, "file_size", None)
+        if isinstance(photo_size, int) and photo_size > _MAX_MEDIA_DOWNLOAD_BYTES:
+            await update.message.reply_text(i18n.msg("errors.media_too_large"))
+            return
+        try:
+            async with keep_typing(bot, chat_id, chat=update.message.chat):
+                tg_file = await photo.get_file()
+                raw_bytes = bytes(await tg_file.download_as_bytearray())
+        except TelegramError as exc:
+            logger.warning("Failed to download Telegram photo for user=%s: %s", user_id, exc)
+            await update.message.reply_text(i18n.msg("errors.analyze_photo"))
+            return
 
         is_barcode_cmd, caption_text = _extract_barcode_caption(update.message.caption)
         pending_text = _pop_active_barcode_pending(context, user_id)
@@ -939,36 +1102,53 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             )
             return
 
-        optimized = optimize_image_bytes(raw_bytes)
+        try:
+            optimized = await asyncio.to_thread(optimize_image_bytes, raw_bytes)
+        except UnidentifiedImageError, OSError, Image.DecompressionBombError:
+            logger.warning("Invalid or unreadable meal photo uploaded by user=%s", user_id)
+            await update.message.reply_text(i18n.msg("errors.invalid_image"))
+            return
         now_local = datetime.now(i18n.tz)
         caption = update.message.caption
         llm_config = await _get_user_llm_config_or_prompt(update, context, user_id, i18n)
         if llm_config is None:
             return
-        coach_cfg = CoachBehaviorConfig.from_user(user)
 
         async def _run_photo(is_retry: bool) -> None:
-            meal_context = await _build_meal_context(context, user, i18n)
+            active_user, active_i18n, active_llm = user, i18n, llm_config
+            if is_retry:
+                ref = await _refresh_user_and_i18n(context, user_id)
+                if ref is None:
+                    return
+                active_user, active_i18n = ref
+                active_llm = await db.get_user_llm_config(user_id)
+                if active_llm is None:
+                    await _reply_text_for_flow(
+                        update, context, active_i18n.msg("llm.not_configured"), is_retry=True
+                    )
+                    return
+            active_coach = CoachBehaviorConfig.from_user(active_user)
+            meal_context = await _build_meal_context(context, active_user, active_i18n)
             analysis, history_json = await analyze_new_meal(
-                llm_config,
+                active_llm,
                 now_local=now_local,
                 caption_or_text=caption,
                 image_bytes=optimized,
-                language=i18n.language_code,
-                iana_timezone=i18n.iana_timezone,
+                language=active_i18n.language_code,
+                iana_timezone=active_i18n.iana_timezone,
                 user_profile_context=meal_context,
-                coach_config=coach_cfg,
+                coach_config=active_coach,
             )
             await _send_new_draft_preview(
                 update=update,
                 context=context,
                 settings=settings,
                 db=db,
-                i18n=i18n,
+                i18n=active_i18n,
                 analysis=analysis,
                 history_json=history_json,
                 media_paths=[],
-                show_life_impact=coach_cfg.life_impact_enabled,
+                show_life_impact=active_coach.life_impact_enabled,
                 is_retry=is_retry,
             )
 
@@ -997,17 +1177,31 @@ async def handle_image_document(update: Update, context: ContextTypes.DEFAULT_TY
     user, i18n = auth
     user_id = update.effective_user.id
     async with get_user_locks(context.bot_data).acquire(user_id):
+        refreshed = await _refresh_user_and_i18n(context, user_id)
+        if refreshed is None:
+            return
+        user, i18n = refreshed
         is_barcode_cmd, caption_text = _extract_barcode_caption(update.message.caption)
         pending_text = _pop_active_barcode_pending(context, user_id)
         if not is_barcode_cmd and pending_text is None:
             return
 
+        doc_size = getattr(update.message.document, "file_size", None)
+        if isinstance(doc_size, int) and doc_size > _MAX_MEDIA_DOWNLOAD_BYTES:
+            await update.message.reply_text(i18n.msg("errors.media_too_large"))
+            return
+
         db: Database = context.bot_data["db"]
         bot = getattr(context, "bot", None)
         chat_id = _effective_chat_id(update)
-        async with keep_typing(bot, chat_id, chat=update.message.chat):
-            tg_file = await update.message.document.get_file()
-            raw_bytes = bytes(await tg_file.download_as_bytearray())
+        try:
+            async with keep_typing(bot, chat_id, chat=update.message.chat):
+                tg_file = await update.message.document.get_file()
+                raw_bytes = bytes(await tg_file.download_as_bytearray())
+        except TelegramError as exc:
+            logger.warning("Failed to download image document for user=%s: %s", user_id, exc)
+            await update.message.reply_text(i18n.msg("errors.invalid_image"))
+            return
         combined_consumption = " ".join(
             part for part in (pending_text, caption_text) if part
         ).strip()
@@ -1038,15 +1232,27 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
     db: Database = context.bot_data["db"]
     user_id = update.effective_user.id
     async with get_user_locks(context.bot_data).acquire(user_id):
+        refreshed = await _refresh_user_and_i18n(context, user_id)
+        if refreshed is None:
+            return
+        user, i18n = refreshed
         llm_config = await _get_user_llm_config_or_prompt(update, context, user_id, i18n)
         if llm_config is None:
             return
-        coach_cfg = CoachBehaviorConfig.from_user(user)
+        voice_size = getattr(voice, "file_size", None)
+        if isinstance(voice_size, int) and voice_size > _MAX_MEDIA_DOWNLOAD_BYTES:
+            await update.message.reply_text(i18n.msg("errors.media_too_large"))
+            return
         bot = getattr(context, "bot", None)
         chat_id = _effective_chat_id(update)
-        async with keep_typing(bot, chat_id, chat=update.message.chat):
-            tg_file = await voice.get_file()
-            audio_bytes = bytes(await tg_file.download_as_bytearray())
+        try:
+            async with keep_typing(bot, chat_id, chat=update.message.chat):
+                tg_file = await voice.get_file()
+                audio_bytes = bytes(await tg_file.download_as_bytearray())
+        except TelegramError as exc:
+            logger.warning("Failed to download Telegram audio for user=%s: %s", user_id, exc)
+            await update.message.reply_text(i18n.msg("errors.process_audio"))
+            return
         media_type = voice.mime_type or "audio/ogg"
         now_local = datetime.now(i18n.tz)
 
@@ -1081,10 +1287,23 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
 
         async def _run_audio(is_retry: bool) -> None:
             nonlocal resolved_intent
+            active_user, active_i18n, active_llm = user, i18n, llm_config
+            if is_retry:
+                ref = await _refresh_user_and_i18n(context, user_id)
+                if ref is None:
+                    return
+                active_user, active_i18n = ref
+                active_llm = await db.get_user_llm_config(user_id)
+                if active_llm is None:
+                    await _reply_text_for_flow(
+                        update, context, active_i18n.msg("llm.not_configured"), is_retry=True
+                    )
+                    return
+            active_coach = CoachBehaviorConfig.from_user(active_user)
             if resolved_intent is None:
                 resolved_intent = (
                     await classify_intent(
-                        llm_config, audio_bytes=audio_bytes, audio_media_type=media_type
+                        active_llm, audio_bytes=audio_bytes, audio_media_type=media_type
                     )
                 ).intent
                 logger.info(
@@ -1093,32 +1312,32 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
                     user_id,
                 )
             if resolved_intent == IntentKind.LOG_ENTRY:
-                meal_context = await _build_meal_context(context, user, i18n)
+                meal_context = await _build_meal_context(context, active_user, active_i18n)
                 analysis, history_json = await analyze_new_meal(
-                    llm_config,
+                    active_llm,
                     now_local=now_local,
                     audio_bytes=audio_bytes,
                     audio_media_type=media_type,
-                    language=i18n.language_code,
-                    iana_timezone=i18n.iana_timezone,
+                    language=active_i18n.language_code,
+                    iana_timezone=active_i18n.iana_timezone,
                     user_profile_context=meal_context,
-                    coach_config=coach_cfg,
+                    coach_config=active_coach,
                 )
                 await _send_new_draft_preview(
                     update=update,
                     context=context,
                     settings=settings,
                     db=db,
-                    i18n=i18n,
+                    i18n=active_i18n,
                     analysis=analysis,
                     history_json=history_json,
                     media_paths=[],
-                    show_life_impact=coach_cfg.life_impact_enabled,
+                    show_life_impact=active_coach.life_impact_enabled,
                     is_retry=is_retry,
                 )
                 return
 
-            deps = _get_deps(context, user, llm_config, i18n)
+            deps = _get_deps(context, active_user, active_llm, active_i18n)
             reply = await run_coach_chat(deps, audio_bytes=audio_bytes, audio_media_type=media_type)
             await _reply_text_for_flow(update, context, reply, is_retry=is_retry)
 
@@ -1150,6 +1369,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     user_id = update.effective_user.id
     async with get_user_locks(context.bot_data).acquire(user_id):
+        refreshed = await _refresh_user_and_i18n(context, user_id)
+        if refreshed is None:
+            return
+        user, i18n = refreshed
+
         from app.telegram.llm_setup import handle_llm_text_input
 
         if await handle_llm_text_input(update, context):
@@ -1166,49 +1390,54 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 admin_user_id=user_id,
                 raw_text=text,
             )
-            await update.message.reply_html(preview_html, reply_markup=keyboard)
+            await _reply_html_safe(update.message, preview_html, reply_markup=keyboard)
             return
 
-        custom_states: dict[int, str] = context.bot_data.get(CUSTOM_PERSONA_STATES_KEY, {})
-        if user_id in custom_states:
+        custom_states: dict[int, Any] = context.bot_data.get(CUSTOM_PERSONA_STATES_KEY, {})
+        custom_return_to = get_ephemeral_state(custom_states, user_id)
+        if custom_return_to is not None:
             if len(text) > MAX_CUSTOM_PERSONA_CHARS:
-                await update.message.reply_html(
+                await _reply_html_safe(
+                    update.message,
                     i18n.msg(
                         "coach_style.custom_too_long",
                         length=len(text),
                         max_len=MAX_CUSTOM_PERSONA_CHARS,
-                    )
+                    ),
                 )
                 return
-            return_to = custom_states.pop(user_id, "profile")
+            pop_ephemeral_state(custom_states, user_id)
             updated_user = await db.update_user_coach_settings(
                 user_id,
                 persona="custom",
                 custom_prompt=text,
             )
             await db.clear_coach_messages(user_id)
-            if return_to == "onboarding":
-                await update.message.reply_html(i18n.msg("coach_style.custom_saved"))
-                await update.message.reply_html(await build_start_welcome_html(db, i18n, user_id))
+            if custom_return_to == "onboarding":
+                await _reply_html_safe(update.message, i18n.msg("coach_style.custom_saved"))
+                await _reply_html_safe(
+                    update.message, await build_start_welcome_html(db, i18n, user_id)
+                )
             else:
-                await update.message.reply_html(
+                await _reply_html_safe(
+                    update.message,
                     format_coach_style_menu(updated_user, i18n=i18n, switched=True),
                     reply_markup=build_coach_style_keyboard(updated_user, i18n=i18n),
                 )
             return
 
-        time_states: dict[int, int] = context.bot_data.get(WEEKLY_TIME_STATES_KEY, {})
-        if user_id in time_states:
-            day_idx = time_states[user_id]
+        time_states: dict[int, Any] = context.bot_data.get(WEEKLY_TIME_STATES_KEY, {})
+        day_idx = get_ephemeral_state(time_states, user_id)
+        if day_idx is not None:
             match = _HHMM_RE.match(text)
             if not match:
-                await update.message.reply_html(i18n.msg("profile.weekly_invalid_time"))
+                await _reply_html_safe(update.message, i18n.msg("profile.weekly_invalid_time"))
                 return
             hour_val, min_val = int(match.group(1)), int(match.group(2))
             if not (0 <= hour_val <= 23 and 0 <= min_val <= 59):
-                await update.message.reply_html(i18n.msg("profile.weekly_invalid_time"))
+                await _reply_html_safe(update.message, i18n.msg("profile.weekly_invalid_time"))
                 return
-            time_states.pop(user_id, None)
+            pop_ephemeral_state(time_states, user_id)
             updated_user = await db.update_user_weekly_summary(
                 user_id,
                 enabled=True,
@@ -1217,14 +1446,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 minute=min_val,
             )
             prof_text, prof_kb = await render_profile_message(db, settings, updated_user, i18n)
-            await update.message.reply_html(prof_text, reply_markup=prof_kb)
+            await _reply_html_safe(update.message, prof_text, reply_markup=prof_kb)
             return
 
         now_local = datetime.now(i18n.tz)
         llm_config = await _get_user_llm_config_or_prompt(update, context, user_id, i18n)
         if llm_config is None:
             return
-        coach_cfg = CoachBehaviorConfig.from_user(user)
 
         active_draft = await db.get_active_meal_draft(user_id)
         if active_draft:
@@ -1256,39 +1484,52 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         async def _run_text(is_retry: bool) -> None:
             nonlocal resolved_intent
+            active_user, active_i18n, active_llm = user, i18n, llm_config
+            if is_retry:
+                ref = await _refresh_user_and_i18n(context, user_id)
+                if ref is None:
+                    return
+                active_user, active_i18n = ref
+                active_llm = await db.get_user_llm_config(user_id)
+                if active_llm is None:
+                    await _reply_text_for_flow(
+                        update, context, active_i18n.msg("llm.not_configured"), is_retry=True
+                    )
+                    return
+            active_coach = CoachBehaviorConfig.from_user(active_user)
             if resolved_intent is None:
-                resolved_intent = (await classify_intent(llm_config, text=text)).intent
+                resolved_intent = (await classify_intent(active_llm, text=text)).intent
                 logger.info(
                     "[text_message] Routed intent=%s (user=%s)",
                     resolved_intent,
                     user_id,
                 )
             if resolved_intent == IntentKind.LOG_ENTRY:
-                meal_context = await _build_meal_context(context, user, i18n)
+                meal_context = await _build_meal_context(context, active_user, active_i18n)
                 analysis, history_json = await analyze_new_meal(
-                    llm_config,
+                    active_llm,
                     now_local=now_local,
                     caption_or_text=text,
-                    language=i18n.language_code,
-                    iana_timezone=i18n.iana_timezone,
+                    language=active_i18n.language_code,
+                    iana_timezone=active_i18n.iana_timezone,
                     user_profile_context=meal_context,
-                    coach_config=coach_cfg,
+                    coach_config=active_coach,
                 )
                 await _send_new_draft_preview(
                     update=update,
                     context=context,
                     settings=settings,
                     db=db,
-                    i18n=i18n,
+                    i18n=active_i18n,
                     analysis=analysis,
                     history_json=history_json,
                     media_paths=[],
-                    show_life_impact=coach_cfg.life_impact_enabled,
+                    show_life_impact=active_coach.life_impact_enabled,
                     is_retry=is_retry,
                 )
                 return
 
-            deps = _get_deps(context, user, llm_config, i18n)
+            deps = _get_deps(context, active_user, active_llm, active_i18n)
             reply = await run_coach_chat(deps, text=text)
             await _reply_text_for_flow(update, context, reply, is_retry=is_retry)
 

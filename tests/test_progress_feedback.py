@@ -383,3 +383,119 @@ async def test_prof_strategy_uses_progress_bubble_and_hands_off_on_503(
     assert len(bot.edited_messages) == 1
     assert bot.edited_messages[0]["message_id"] == 501
     assert bot.deleted_messages == []
+
+
+@pytest.mark.asyncio
+async def test_send_and_edit_safe_chunking_independent_fallbacks_and_not_modified() -> None:
+    """Verify >4096 chunking, independent reply+HTML fallback, and Message-is-not-modified handling."""
+    from telegram.error import BadRequest
+
+    from app.telegram.progress import (
+        edit_message_safe,
+        edit_query_message_safe,
+        send_message_safe,
+        split_telegram_text,
+    )
+
+    long_text = "\n\n".join(["Paragraph " + ("A" * 500) for _ in range(12)])
+    chunks = split_telegram_text(long_text)
+    assert len(chunks) >= 2
+    assert all(len(c) <= 4096 for c in chunks)
+
+    sent_calls: list[dict[str, Any]] = []
+
+    async def fake_send(**kwargs: Any) -> Any:
+        sent_calls.append(kwargs)
+        if "reply_to_message_id" in kwargs:
+            raise BadRequest("Message to be replied not found")
+        if kwargs.get("parse_mode") == "HTML":
+            raise BadRequest("Can't parse entities: unsupported start tag")
+        return SimpleNamespace(message_id=len(sent_calls))
+
+    res = await send_message_safe(
+        SimpleNamespace(send_message=fake_send),
+        chat_id=1,
+        text="<b>broken",
+        parse_mode="HTML",
+        reply_to_message_id=99,
+    )
+    assert res is not None
+    assert len(sent_calls) == 3
+
+    edit_mock = AsyncMock(side_effect=BadRequest("Message is not modified"))
+    ok = await edit_message_safe(
+        SimpleNamespace(edit_message_text=edit_mock),
+        chat_id=1,
+        message_id=10,
+        text="<b>Hello</b>",
+        parse_mode="HTML",
+    )
+    assert ok is True
+    assert edit_mock.await_count == 1  # Did NOT strip HTML and retry!
+
+    q_mock = SimpleNamespace(
+        edit_message_text=AsyncMock(side_effect=BadRequest("Message is not modified"))
+    )
+    assert await edit_query_message_safe(q_mock, "<b>Same</b>", parse_mode="HTML") is True
+    assert q_mock.edit_message_text.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_retry_queue_forbidden_purges_and_ephemeral_ttl_helpers(tmp_path: Path) -> None:
+    """Forbidden during retry status delivery purges task and fires on_terminal; ephemeral TTL expires cleanly."""
+    from datetime import UTC, datetime, timedelta
+
+    from pydantic_ai.exceptions import ModelUnavailableError
+    from telegram.error import Forbidden
+
+    from app.telegram.callbacks import (
+        WEEKLY_TIME_STATES_KEY,
+        get_ephemeral_state,
+        purge_expired_ephemeral_states,
+        set_ephemeral_state,
+    )
+    from app.telegram.media import cleanup_media_files
+    from app.telegram.retry_queue import RetryQueueService
+
+    terminal_reasons: list[str] = []
+
+    async def on_term(reason: str) -> None:
+        terminal_reasons.append(reason)
+
+    settings = make_test_settings(tmp_path, database_path=tmp_path / "t.db")
+    i18n = I18nService(settings.i18n_locales_dir)
+    rq = RetryQueueService()
+    blocked_bot = SimpleNamespace(
+        send_message=AsyncMock(side_effect=Forbidden("Bot was blocked by the user"))
+    )
+    await rq.run_with_retry(
+        operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
+        bot=blocked_bot,
+        job_queue=None,
+        i18n=i18n,
+        telegram_user_id=77,
+        chat_id=77,
+        task_label="test_blocked",
+        on_terminal=on_term,
+    )
+    assert rq.active_count_global() == 0
+    assert terminal_reasons == ["forbidden"]
+
+    # Ephemeral state TTL helper
+    states: dict[int, Any] = {}
+    set_ephemeral_state(states, 1, 3)
+    assert get_ephemeral_state(states, 1) == 3
+    states[2] = (datetime.now(UTC) - timedelta(seconds=1), 5)
+    bot_data = {WEEKLY_TIME_STATES_KEY: states}
+    purge_expired_ephemeral_states(bot_data)
+    assert 2 not in states and 1 in states
+
+    # Symlink guard in cleanup_media_files
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    real_file = cache / "real.jpg"
+    real_file.write_bytes(b"data")
+    sym = cache / "link.jpg"
+    sym.symlink_to(real_file)
+    cleanup_media_files([str(sym), str(cache)], cache)
+    assert real_file.exists() and sym.is_symlink()

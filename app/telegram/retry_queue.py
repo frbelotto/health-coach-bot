@@ -12,6 +12,7 @@ from enum import StrEnum
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import Forbidden, TelegramError
 
 from app.ai.errors import AIErrorAction, AIErrorKind, classify_ai_error, format_delay_label
 from app.i18n.service import I18nService, UserI18nView
@@ -42,6 +43,7 @@ AI_RETRY_MANUAL_TTL_HOURS: int = 24
 AI_RETRY_MAX_CONCURRENCY: int = 3
 
 RetryOperation = Callable[[bool], Awaitable[str | None]]
+TerminalCallback = Callable[[str], Awaitable[None]]
 
 
 async def _replace_or_send_notice(
@@ -108,6 +110,9 @@ class RetryTask:
     attempt_count: int = 0
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     scheduled_job: Any = None
+    owner_i18n: I18nLike | None = None
+    on_terminal: TerminalCallback | None = None
+    running_task: asyncio.Task[Any] | None = None
 
 
 def build_retry_keyboard(task_id: str, i18n: I18nService) -> InlineKeyboardMarkup:
@@ -163,12 +168,21 @@ class RetryQueueService:
     @staticmethod
     def _release(task: RetryTask) -> None:
         task.operation = None
+        task.on_terminal = None
+        task.running_task = None
         if task.scheduled_job is not None:
             try:
                 task.scheduled_job.schedule_removal()
             except Exception:
                 pass
             task.scheduled_job = None
+
+    async def shutdown(self) -> None:
+        """Cancel all pending retry jobs and release captured closures during shutdown."""
+        for task in list(self._tasks.values()):
+            task.status = RetryTaskStatus.CANCELLED
+            self._release(task)
+        self._tasks.clear()
 
     def protected_draft_ids(self) -> set[int]:
         """Return meal draft IDs that must not expire while a queued refinement is pending."""
@@ -204,7 +218,7 @@ class RetryQueueService:
         return self._tasks.get(task_id)
 
     async def cancel_task(self, task_id: str, telegram_user_id: int) -> bool:
-        """Cancel a queued task owned by the user and release its captured closure."""
+        """Cancel a queued or running task owned by the user and release its captured closure."""
         task = self._tasks.get(task_id)
         if (
             not task
@@ -212,10 +226,19 @@ class RetryQueueService:
             or task.status not in _ACTIVE_STATUSES
         ):
             return False
+        on_terminal = task.on_terminal
+        running = task.running_task
         task.status = RetryTaskStatus.CANCELLED
         task.updated_at = datetime.now(UTC)
         self._release(task)
         self._tasks.pop(task_id, None)
+        if running is not None and not running.done() and running is not asyncio.current_task():
+            running.cancel()
+        if on_terminal is not None:
+            try:
+                await on_terminal("cancelled")
+            except Exception:
+                logger.exception("[retry:%s] Failed in on_terminal(cancelled)", task_id)
         logger.info(
             "[retry:%s] Cancelled %s (user=%s)", task.task_id, task.task_label, telegram_user_id
         )
@@ -263,11 +286,11 @@ class RetryQueueService:
         task: RetryTask,
         *,
         bot: Any,
-        i18n: I18nService,
+        i18n: I18nLike,
         text: str,
         parse_mode: str | None = "HTML",
         with_keyboard: bool = False,
-    ) -> None:
+    ) -> bool:
         markup = build_retry_keyboard(task.task_id, i18n) if with_keyboard else None
         if task.status_message_id is not None:
             edited = await edit_message_safe(
@@ -279,23 +302,46 @@ class RetryQueueService:
                 reply_markup=markup,
             )
             if edited:
-                return
-        sent = await send_message_safe(
-            bot,
-            chat_id=task.chat_id,
-            text=text,
-            parse_mode=parse_mode,
-            reply_to_message_id=task.original_message_id,
-            reply_markup=markup,
-        )
+                return True
+        try:
+            sent = await send_message_safe(
+                bot,
+                chat_id=task.chat_id,
+                text=text,
+                parse_mode=parse_mode,
+                reply_to_message_id=task.original_message_id,
+                reply_markup=markup,
+            )
+        except Forbidden:
+            logger.info(
+                "[retry:%s] Bot blocked by user=%s; purging task.",
+                task.task_id,
+                task.telegram_user_id,
+            )
+            on_terminal = task.on_terminal
+            self._tasks.pop(task.task_id, None)
+            task.status = RetryTaskStatus.CANCELLED
+            self._release(task)
+            if on_terminal is not None:
+                try:
+                    await on_terminal("forbidden")
+                except Exception:
+                    logger.exception("[retry:%s] Failed in on_terminal(forbidden)", task.task_id)
+            return False
+        except TelegramError as exc:
+            logger.warning(
+                "[retry:%s] Failed to deliver retry status message: %s", task.task_id, exc
+            )
+            return False
         if sent and getattr(sent, "message_id", None) is not None:
             task.status_message_id = sent.message_id
+        return True
 
     async def _evict_oldest_manual(
         self,
         *,
         bot: Any,
-        i18n: I18nService,
+        i18n: I18nLike,
         telegram_user_id: int | None = None,
     ) -> bool:
         candidates = [
@@ -307,15 +353,22 @@ class RetryQueueService:
         if not candidates:
             return False
         oldest = min(candidates, key=lambda t: t.updated_at)
+        owner_i18n = oldest.owner_i18n or i18n
+        on_terminal = oldest.on_terminal
         oldest.status = RetryTaskStatus.EXPIRED
         self._release(oldest)
         self._tasks.pop(oldest.task_id, None)
+        if on_terminal is not None:
+            try:
+                await on_terminal("evicted")
+            except Exception:
+                logger.exception("[retry:%s] Failed in on_terminal(evicted)", oldest.task_id)
         if oldest.status_message_id is not None:
             await edit_message_safe(
                 bot,
                 chat_id=oldest.chat_id,
                 message_id=oldest.status_message_id,
-                text=i18n.msg("ai_retry.already_finished"),
+                text=owner_i18n.msg("ai_retry.already_finished"),
                 reply_markup=None,
             )
         return True
@@ -349,7 +402,7 @@ class RetryQueueService:
         operation: RetryOperation,
         bot: Any,
         job_queue: Any,
-        i18n: I18nService,
+        i18n: I18nLike,
         telegram_user_id: int,
         chat_id: int,
         task_label: str,
@@ -357,6 +410,7 @@ class RetryQueueService:
         dedup_key: str | None = None,
         draft_id: int | None = None,
         progress: ProgressTracker | None = None,
+        on_terminal: TerminalCallback | None = None,
     ) -> bool:
         """Run an AI operation once and enqueue automatic/manual recovery on transient failures.
 
@@ -425,10 +479,13 @@ class RetryQueueService:
                     )
                     return False
 
+            can_auto_retry = (
+                classification.action == AIErrorAction.AUTO_RETRY
+                and bool(self.retry_delays)
+                and job_queue is not None
+            )
             initial_status = (
-                RetryTaskStatus.PENDING
-                if classification.action == AIErrorAction.AUTO_RETRY and self.retry_delays
-                else RetryTaskStatus.AWAITING_MANUAL
+                RetryTaskStatus.PENDING if can_auto_retry else RetryTaskStatus.AWAITING_MANUAL
             )
             task = RetryTask(
                 task_id=uuid.uuid4().hex[:12],
@@ -441,28 +498,38 @@ class RetryQueueService:
                 draft_id=draft_id,
                 status_message_id=initial_status_id,
                 status=initial_status,
+                owner_i18n=i18n,
+                on_terminal=on_terminal,
             )
             reason_text = i18n.msg(f"ai_retry.reason.{classification.kind}")
-            alert_text = (
-                i18n.msg(
+            if initial_status == RetryTaskStatus.PENDING:
+                alert_text = i18n.msg(
                     "ai_retry.scheduled",
                     reason=reason_text,
                     first_delay=format_delay_label(self.retry_delays[0]),
                     max_attempts=len(self.retry_delays),
                 )
-                if initial_status == RetryTaskStatus.PENDING
-                else i18n.msg("ai_retry.quota_exceeded", reason=reason_text)
-            )
+            elif classification.action == AIErrorAction.MANUAL_RETRY:
+                alert_text = i18n.msg("ai_retry.quota_exceeded", reason=reason_text)
+            else:
+                alert_text = i18n.msg(
+                    "ai_retry.exhausted_manual",
+                    max_attempts=len(self.retry_delays),
+                )
             self._tasks[task.task_id] = task
-            await self._notify_status(task, bot=bot, i18n=i18n, text=alert_text, with_keyboard=True)
             if initial_status == RetryTaskStatus.PENDING:
                 delay = self._compute_delay(self.retry_delays[0])
-                self._schedule_task(
-                    task,
-                    job_queue=job_queue,
-                    delay_seconds=delay,
-                    i18n=i18n,
-                )
+                try:
+                    self._schedule_task(
+                        task,
+                        job_queue=job_queue,
+                        delay_seconds=delay,
+                        i18n=i18n,
+                    )
+                except Exception:
+                    self._tasks.pop(task.task_id, None)
+                    self._release(task)
+                    raise
                 logger.info(
                     "[retry:%s] Queued %s (user=%s) — attempt 1/%s scheduled in %ds",
                     task.task_id,
@@ -479,6 +546,7 @@ class RetryQueueService:
                     telegram_user_id,
                     classification.kind,
                 )
+            await self._notify_status(task, bot=bot, i18n=i18n, text=alert_text, with_keyboard=True)
             return False
 
     async def execute_task(
@@ -487,25 +555,30 @@ class RetryQueueService:
         *,
         bot: Any,
         job_queue: Any,
-        i18n: I18nService,
+        i18n: I18nLike,
         manual_trigger: bool = False,
-    ) -> None:
-        """Execute a queued retry task under per-user and global concurrency guards."""
+    ) -> str:
+        """Execute a queued retry task under global-then-per-user concurrency guards.
+
+        Returns:
+            ``"started"`` when executed, ``"unavailable"`` when already finished/cancelled/running.
+        """
         task = self._tasks.get(task_id)
         if not task or task.status not in (
             RetryTaskStatus.PENDING,
             RetryTaskStatus.AWAITING_MANUAL,
         ):
-            return
+            return "unavailable"
 
-        async with self.user_locks.acquire(task.telegram_user_id), self._semaphore:
+        target_user_id = task.telegram_user_id
+        async with self._semaphore, self.user_locks.acquire(target_user_id):
             task = self._tasks.get(task_id)
             if (
                 not task
                 or task.operation is None
                 or task.status not in (RetryTaskStatus.PENDING, RetryTaskStatus.AWAITING_MANUAL)
             ):
-                return
+                return "unavailable"
 
             if task.scheduled_job is not None:
                 try:
@@ -516,6 +589,7 @@ class RetryQueueService:
 
             task.status = RetryTaskStatus.PROCESSING
             task.updated_at = datetime.now(UTC)
+            owner_i18n = task.owner_i18n or i18n
             mode = "manual" if manual_trigger else "auto"
             logger.info(
                 "[retry:%s] Starting %s retry %s/%s for %s (user=%s)",
@@ -528,63 +602,79 @@ class RetryQueueService:
             )
             started = time.monotonic()
 
-            if not manual_trigger:
-                await self._notify_status(
-                    task,
-                    bot=bot,
-                    i18n=i18n,
-                    text=i18n.msg(
-                        "ai_retry.retrying_attempt",
-                        attempt=task.attempt_count + 1,
-                        max_attempts=len(self.retry_delays),
-                    ),
-                    parse_mode=None,
-                    with_keyboard=False,
-                )
+            status_key = "ai_retry.retrying_now" if manual_trigger else "ai_retry.retrying_attempt"
+            status_kwargs = (
+                {}
+                if manual_trigger
+                else {"attempt": task.attempt_count + 1, "max_attempts": len(self.retry_delays)}
+            )
+            await self._notify_status(
+                task,
+                bot=bot,
+                i18n=owner_i18n,
+                text=owner_i18n.msg(status_key, **status_kwargs),
+                parse_mode=None,
+                with_keyboard=False,
+            )
+
+            if task.task_id not in self._tasks or task.status != RetryTaskStatus.PROCESSING:
+                return "unavailable"
 
             try:
+                task.running_task = asyncio.current_task()
                 async with keep_typing(bot, task.chat_id):
                     outcome = await task.operation(True)
+            except asyncio.CancelledError:
+                if task.task_id in self._tasks and task.status == RetryTaskStatus.PROCESSING:
+                    task.status = RetryTaskStatus.AWAITING_MANUAL
+                    task.updated_at = datetime.now(UTC)
+                raise
             except Exception as exc:
                 await self._handle_retry_exception(
                     task,
                     exc=exc,
                     bot=bot,
                     job_queue=job_queue,
-                    i18n=i18n,
+                    i18n=owner_i18n,
                     manual_trigger=manual_trigger,
                 )
-                return
-
-            if task.task_id in self._tasks and task.status == RetryTaskStatus.PROCESSING:
-                self._tasks.pop(task.task_id, None)
-                task.status = RetryTaskStatus.COMPLETED
-                self._release(task)
-                elapsed = time.monotonic() - started
-                if outcome == "draft_inactive":
-                    logger.info(
-                        "[retry:%s] Closed %s (draft_inactive) in %.1fs (user=%s)",
-                        task.task_id,
-                        task.task_label,
-                        elapsed,
-                        task.telegram_user_id,
+                return "started"
+            else:
+                if task.task_id in self._tasks and task.status == RetryTaskStatus.PROCESSING:
+                    self._tasks.pop(task.task_id, None)
+                    task.status = RetryTaskStatus.COMPLETED
+                    self._release(task)
+                    elapsed = time.monotonic() - started
+                    if outcome == "draft_inactive":
+                        logger.info(
+                            "[retry:%s] Closed %s (draft_inactive) in %.1fs (user=%s)",
+                            task.task_id,
+                            task.task_label,
+                            elapsed,
+                            task.telegram_user_id,
+                        )
+                    else:
+                        logger.info(
+                            "[retry:%s] Recovered %s in %.1fs (user=%s)",
+                            task.task_id,
+                            task.task_label,
+                            elapsed,
+                            task.telegram_user_id,
+                        )
+                    key = (
+                        "ai_retry.draft_no_longer_active"
+                        if outcome == "draft_inactive"
+                        else "ai_retry.resolved"
                     )
-                else:
-                    logger.info(
-                        "[retry:%s] Recovered %s in %.1fs (user=%s)",
-                        task.task_id,
-                        task.task_label,
-                        elapsed,
-                        task.telegram_user_id,
+                    await self._notify_status(
+                        task, bot=bot, i18n=owner_i18n, text=owner_i18n.msg(key), parse_mode=None
                     )
-                key = (
-                    "ai_retry.draft_no_longer_active"
-                    if outcome == "draft_inactive"
-                    else "ai_retry.resolved"
-                )
-                await self._notify_status(
-                    task, bot=bot, i18n=i18n, text=i18n.msg(key), parse_mode=None
-                )
+                return "started"
+            finally:
+                task.running_task = None
+                if task.task_id in self._tasks and task.status == RetryTaskStatus.PROCESSING:
+                    task.status = RetryTaskStatus.AWAITING_MANUAL
+                    task.updated_at = datetime.now(UTC)
 
     async def _handle_retry_exception(
         self,
@@ -705,9 +795,15 @@ class RetryQueueService:
             return
 
         logger.exception("Permanent error during AI retry %s (%s)", task.task_id, task.task_label)
+        on_terminal = task.on_terminal
         self._tasks.pop(task.task_id, None)
         task.status = RetryTaskStatus.FAILED
         self._release(task)
+        if on_terminal is not None:
+            try:
+                await on_terminal("failed")
+            except Exception:
+                logger.exception("[retry:%s] Failed in on_terminal(failed)", task.task_id)
         err_key = (
             "llm.invalid_key_runtime"
             if classification.kind == AIErrorKind.INVALID_API_KEY
