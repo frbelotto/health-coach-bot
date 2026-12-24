@@ -139,9 +139,27 @@ read_admin_id_from_env() {
   printf '%s' "${found}"
 }
 
+assert_distinct_containers() {
+  if [[ "${PROD_CONTAINER}" == "${STAGING_CONTAINER}" ]]; then
+    fail "STAGING_CONTAINER and PROD_CONTAINER must not be the same container ('${STAGING_CONTAINER}')."
+  fi
+}
+
 assert_distinct_volumes() {
   if [[ -n "${PROD_VOLUME}" && -n "${STAGING_VOLUME}" && "${STAGING_VOLUME}" == "${PROD_VOLUME}" ]]; then
     fail "STAGING_VOLUME and PROD_VOLUME must not be the same volume ('${STAGING_VOLUME}')."
+  fi
+}
+
+assert_safe_staging_volume_project() {
+  local vol="$1"
+  if ! volume_exists "${vol}"; then
+    return 0
+  fi
+  local project
+  project="$(docker volume inspect -f '{{index .Labels "com.docker.compose.project"}}' "${vol}" 2>/dev/null || true)"
+  if [[ -n "${project}" && "${project}" != "health-coach-staging" ]]; then
+    fail "Refusing to modify volume '${vol}' belonging to Compose project '${project}' (expected 'health-coach-staging')."
   fi
 }
 
@@ -179,6 +197,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+assert_distinct_containers
 assert_distinct_volumes
 
 if [[ "${MODE}" == "snapshot" ]]; then
@@ -201,7 +220,7 @@ fi
 
 if [[ -z "${PROD_VOLUME}" ]]; then
   PROD_VOLUME="$(detect_container_volume "${PROD_CONTAINER}")"
-  if [[ -z "${PROD_VOLUME}" && "${MODE}" == "snapshot" ]]; then
+  if [[ -z "${PROD_VOLUME}" ]]; then
     mapfile -t candidate_volumes < <(
       docker volume ls --format '{{.Name}}' |
         grep -E '(^|_)health-coach-data$' |
@@ -214,6 +233,7 @@ if [[ -z "${PROD_VOLUME}" ]]; then
 fi
 
 assert_distinct_volumes
+assert_safe_staging_volume_project "${STAGING_VOLUME}"
 
 STAGING_WAS_RUNNING="false"
 if container_is_running "${STAGING_CONTAINER}"; then
@@ -225,9 +245,9 @@ fi
 
 if [[ -z "${HELPER_IMAGE}" ]]; then
   if container_exists "${PROD_CONTAINER}"; then
-    HELPER_IMAGE="$(docker container inspect -f '{{.Config.Image}}' "${PROD_CONTAINER}")"
+    HELPER_IMAGE="$(docker container inspect -f '{{.Image}}' "${PROD_CONTAINER}")"
   elif container_exists "${STAGING_CONTAINER}"; then
-    HELPER_IMAGE="$(docker container inspect -f '{{.Config.Image}}' "${STAGING_CONTAINER}")"
+    HELPER_IMAGE="$(docker container inspect -f '{{.Image}}' "${STAGING_CONTAINER}")"
   else
     HELPER_IMAGE="python:3.15-slim"
   fi
@@ -362,9 +382,14 @@ if [[ "${SQLITE_MAGIC}" != "SQLite format 3" ]]; then
   fail "Captured snapshot does not have a valid SQLite header."
 fi
 
+SANITIZE_USER="$(id -u):$(id -g)"
+if docker info -f '{{.SecurityOptions}}' 2>/dev/null | grep -q rootless; then
+  SANITIZE_USER="0:0"
+fi
+
 printf 'Sanitizing snapshot for admin user %s...\n' "${ADMIN_TELEGRAM_USER_ID}"
 docker run --rm -i \
-  --user "$(id -u):$(id -g)" \
+  --user "${SANITIZE_USER}" \
   -v "${TMP_DIR}:/work" \
   "${HELPER_IMAGE}" \
   python3 -B - "/work/snapshot.db" "${ADMIN_TELEGRAM_USER_ID}" < "${SANITIZE_SCRIPT}"
@@ -381,11 +406,15 @@ docker run --rm --user 0:0 \
 import os, shutil, sys
 from pathlib import Path
 
+os.umask(0o077)
 db_name = sys.argv[1]
 data_dir = Path("/data")
 media_dir = data_dir / "media_cache"
 target_db = data_dir / db_name
 tmp_db = data_dir / f".{db_name}.tmp"
+
+os.chown(data_dir, 10001, 10001)
+os.chmod(data_dir, 0o700)
 
 for suffix in ("", "-wal", "-shm", "-journal"):
     candidate = data_dir / f"{db_name}{suffix}"

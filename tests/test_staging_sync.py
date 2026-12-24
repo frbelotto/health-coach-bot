@@ -308,3 +308,116 @@ def test_staging_config_and_ignore_hygiene() -> None:
     prod_compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert "container_name: health-coach-bot" in prod_compose
     assert '"127.0.0.1:8080:8080"' in prod_compose
+
+
+def test_sanitize_staging_database_fails_closed_on_unknown_table(tmp_path: Path) -> None:
+    """Sanitizer refuses snapshots containing unallowlisted tables to prevent silent PII leaks."""
+    sanitizer = _load_sanitizer_module()
+    db_path = tmp_path / "unknown_table.db"
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.execute(
+            "CREATE TABLE users (telegram_user_id INTEGER PRIMARY KEY, weekly_summary_enabled INTEGER NOT NULL DEFAULT 0)"
+        )
+        conn.execute("INSERT INTO users VALUES (100, 0)")
+        conn.execute("CREATE TABLE future_sensitive_table (telegram_user_id INTEGER, secret TEXT)")
+        conn.execute("INSERT INTO future_sensitive_table VALUES (200, 'leak')")
+        conn.commit()
+
+    with pytest.raises(RuntimeError, match="future_sensitive_table"):
+        sanitizer.sanitize_staging_database(db_path, admin_telegram_user_id=100)
+
+
+@pytest.mark.asyncio
+async def test_sanitize_staging_database_scrubs_orphan_rows_in_retained_tables(
+    tmp_path: Path,
+) -> None:
+    """Orphan non-admin rows in retained tables are explicitly deleted even without CASCADE."""
+    sanitizer = _load_sanitizer_module()
+    db_path = tmp_path / "orphans.db"
+    db = Database(db_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        conn.execute(
+            """
+            INSERT INTO user_llm_config (
+                telegram_user_id, provider, api_key_encrypted,
+                default_model, fast_model, coach_model, fallback_models_json, updated_at
+            ) VALUES (999, 'openai', 'fernet:orphan-key', 'gpt-4o', 'gpt-4o-mini', 'gpt-4o', '[]', '2026-01-01T00:00:00+00:00')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO oauth_tokens (
+                telegram_user_id, access_token, refresh_token,
+                expires_at, refresh_issued_at, scope, expiry_alert_sent, updated_at
+            ) VALUES (999, 'fernet:a', 'fernet:r', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', 'scope', 0, '2026-01-01T00:00:00+00:00')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO user_profile (
+                telegram_user_id, goal, dietary_preferences, restrictions, notes, updated_at
+            ) VALUES (999, 'fernet:g', 'fernet:p', 'fernet:r', 'fernet:n', '2026-01-01T00:00:00+00:00')
+            """
+        )
+        conn.commit()
+
+    sanitizer.sanitize_staging_database(db_path, admin_telegram_user_id=100)
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        for table in ("user_llm_config", "oauth_tokens", "user_profile"):
+            remaining = conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE telegram_user_id != 100"
+            ).fetchone()[0]
+            assert remaining == 0
+
+
+def test_sync_script_rejects_identical_prod_and_staging_containers() -> None:
+    """sync_staging_db.sh aborts immediately when PROD_CONTAINER equals STAGING_CONTAINER."""
+    env = os.environ.copy()
+    env.update(
+        {
+            "PROD_CONTAINER": "health-coach-bot",
+            "STAGING_CONTAINER": "health-coach-bot",
+            "ADMIN_TELEGRAM_USER_ID": "100",
+        }
+    )
+    proc = subprocess.run(
+        ["bash", str(SYNC_SCRIPT_PATH), "--reset"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "must not be the same container" in proc.stderr
+
+
+def test_sync_script_uses_immutable_image_id_umask_and_rootless_support() -> None:
+    """sync_staging_db.sh uses {{.Image}}, umask 077 during install, and rootless detection."""
+    script_text = SYNC_SCRIPT_PATH.read_text(encoding="utf-8")
+    assert "{{.Config.Image}}" not in script_text
+    assert "{{.Image}}" in script_text
+    assert "assert_safe_staging_volume_project" in script_text
+    assert "rootless" in script_text
+    install_section = script_text.split("Installing sanitized snapshot", maxsplit=1)[1]
+    assert "os.umask(0o077)" in install_section
+    assert install_section.index("os.chmod(data_dir, 0o700)") < install_section.index(
+        'tmp_db.open("wb")'
+    )
+
+
+def test_staging_docs_warn_about_shared_oauth_revocation_and_ci_pins_setup_uv() -> None:
+    """Staging template/docs warn about RFC 7009 cross-revocation and CI pins setup-uv."""
+    env_example = (REPO_ROOT / ".env.staging.example").read_text(encoding="utf-8")
+    assert "RFC 7009" in env_example
+    setup_guide = (REPO_ROOT / "docs" / "SETUP_GUIDE.md").read_text(encoding="utf-8")
+    assert "RFC 7009" in setup_guide
+    assert "cp .env.staging ../health-coach-bot-staging/.env.staging" not in setup_guide
+
+    ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "astral-sh/setup-uv@v10.4.2" in ci_yml
+    assert "ruff check app tests scripts" in ci_yml
+    assert "ruff format --check app tests scripts" in ci_yml

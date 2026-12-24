@@ -275,11 +275,23 @@ You can run an isolated **staging container** (`health-coach-bot-staging` on `12
 - **Docker Compose requirement:** `docker-compose.staging.yml` uses `!override` tags to replace `env_file` and `ports` without editing `docker-compose.yml`, which requires **Docker Compose v2.24+** (`docker compose version`).
 - **No shared live SQLite volume:** Staging is populated on demand via an online, sanitized SQLite snapshot (`scripts/sync_staging_db.sh`) or wiped cleanly with `--reset`.
 
-### 9.2 Create a Staging Bot (`@BotFather`) & Configure `.env.staging`
+### 9.2 Set Up a Separate Checkout with `git worktree`
+
+Keep your production checkout (e.g., `~/health-coach-bot`) pinned to `main`, and test feature branches in a sibling worktree:
+
+```bash
+cd ~/health-coach-bot
+git worktree add ../health-coach-bot-staging <branch-name>
+```
+
+> **Note on older branches:** If you check out a branch created before `docker-compose.staging.yml` existed, copy or reference `docker-compose.staging.yml` and `scripts/` from `main` (or rebase the branch onto `main`).
+
+### 9.3 Create a Staging Bot (`@BotFather`) & Configure `.env.staging`
 
 1. Open [@BotFather](https://t.me/BotFather) on Telegram and create a second bot (e.g., `@MiniHealthCoachStagingBot`). Never reuse your production `TELEGRAM_BOT_TOKEN` (Telegram long polling fails with `409 Conflict`).
-2. Copy the staging env template and restrict permissions:
+2. Inside the **staging worktree** (avoid keeping a duplicate copy of secrets in the production checkout), copy the staging env template and restrict permissions:
    ```bash
+   cd ../health-coach-bot-staging
    cp .env.staging.example .env.staging
    chmod 600 .env.staging
    ```
@@ -291,18 +303,7 @@ You can run an isolated **staging container** (`health-coach-bot-staging` on `12
    - `TOKEN_ENCRYPTION_KEY` — same Fernet key as production when loading snapshots via `scripts/sync_staging_db.sh`. *(If you plan to run staging permanently clean via `--reset`, you may generate a separate Fernet key instead.)*
    - `MAX_USERS=5` and `OAUTH_TESTING_EXPIRY_ALERT=false` (recommended defaults).
 
-### 9.3 Set Up a Separate Checkout with `git worktree`
-
-Keep your production checkout (e.g., `~/health-coach-bot`) pinned to `main`, and test feature branches in a sibling worktree:
-
-```bash
-cd ~/health-coach-bot
-git worktree add ../health-coach-bot-staging <branch-name>
-cp .env.staging ../health-coach-bot-staging/.env.staging
-chmod 600 ../health-coach-bot-staging/.env.staging
-```
-
-> **Note on older branches:** If you check out a branch created before `docker-compose.staging.yml` existed, copy or reference `docker-compose.staging.yml` and `scripts/` from `main` (or rebase the branch onto `main`).
+> **WARNING — Shared `GOOGLE_CLIENT_ID` revocation risk:** Because staging reuses production's `GOOGLE_CLIENT_ID`, running `/disconnect` or `/delete_data` on the staging bot with your connected admin Google account calls Google's revocation endpoint (RFC 7009) and invalidates the **entire grant** for that `client_id` — immediately disconnecting your live production bot too. Only test revocation flows with a separate throwaway Google account or a dedicated OAuth client.
 
 ### 9.4 Expose `/staging/oauth/callback` via Tailscale Funnel & Google Cloud Console
 
@@ -453,6 +454,7 @@ git worktree remove ../health-coach-bot-staging
 ### 9.8 Operational Notes
 
 - **Real Google Health API v4 writes:** Staging connects to the real Google Health API (there is no dry-run mock layer). After saving test meals in staging, tap the post-save **Undo** button to remove them from your Google Health account.
+- **Do not run `/disconnect` or `/delete_data` on your admin account in staging:** Because staging shares production's `GOOGLE_CLIENT_ID`, revoking the admin token in staging invalidates your live production Google OAuth grant as well (RFC 7009). Use a separate Google account or OAuth client to test revocation flows.
 - **Save RAM on small VPS instances:** Keep the staging container stopped (`docker compose ... stop`) whenever you are not actively testing a branch.
 
 ---

@@ -7,6 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SQLITE_BUSY_TIMEOUT_MS = 5000
+RETAIN_ADMIN_TABLES: tuple[str, ...] = (
+    "user_llm_config",
+    "oauth_tokens",
+    "user_profile",
+)
 PURGE_TABLES: tuple[str, ...] = (
     "pending_announcements",
     "invite_tokens",
@@ -15,6 +20,7 @@ PURGE_TABLES: tuple[str, ...] = (
     "logged_entries",
     "coach_messages",
 )
+KNOWN_TABLES: frozenset[str] = frozenset({"users", *RETAIN_ADMIN_TABLES, *PURGE_TABLES})
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +49,10 @@ def sanitize_staging_database(db_path: Path, admin_telegram_user_id: int) -> San
         - `admin_telegram_user_id` must be a positive integer; raises `ValueError` otherwise.
         - `db_path` must reference an existing file; raises `FileNotFoundError` otherwise.
         - Raises `LookupError` if the `users` table or `admin_telegram_user_id` row is missing.
+        - Fails closed by raising `RuntimeError` if any unexpected table exists outside
+          `KNOWN_TABLES` (excluding SQLite internal `sqlite_sequence`).
+        - Explicitly deletes non-admin rows from `RETAIN_ADMIN_TABLES` instead of relying
+          solely on `ON DELETE CASCADE`, and verifies post-conditions strictly.
         - Always executes on a cloned staging snapshot, never on the live production file.
         - Enables `PRAGMA foreign_keys = ON`, `PRAGMA secure_delete = ON`, disables
           `weekly_summary_enabled`, and runs `VACUUM` + `wal_checkpoint(TRUNCATE)` so
@@ -70,6 +80,13 @@ def sanitize_staging_database(db_path: Path, admin_telegram_user_id: int) -> San
         if "users" not in existing_tables:
             raise LookupError("Missing required 'users' table in SQLite snapshot.")
 
+        unknown_tables = sorted(existing_tables - {"sqlite_sequence"} - KNOWN_TABLES)
+        if unknown_tables:
+            raise RuntimeError(
+                f"Unexpected table(s) in SQLite snapshot: {unknown_tables}. "
+                "Update sanitize_staging_db.py explicitly before syncing."
+            )
+
         admin_exists = conn.execute(
             "SELECT 1 FROM users WHERE telegram_user_id = ?",
             (admin_telegram_user_id,),
@@ -84,6 +101,14 @@ def sanitize_staging_database(db_path: Path, admin_telegram_user_id: int) -> San
             (admin_telegram_user_id,),
         )
         deleted_users = cur.rowcount if cur.rowcount >= 0 else 0
+
+        for table in RETAIN_ADMIN_TABLES:
+            if table in existing_tables:
+                # Table names come strictly from the module-level RETAIN_ADMIN_TABLES constant.
+                conn.execute(
+                    f"DELETE FROM {table} WHERE telegram_user_id != ?",
+                    (admin_telegram_user_id,),
+                )
 
         for table in PURGE_TABLES:
             if table in existing_tables:
@@ -105,6 +130,19 @@ def sanitize_staging_database(db_path: Path, admin_telegram_user_id: int) -> San
                 "Post-sanitization invariant failed for 'users' table: "
                 f"expected single admin row with weekly_summary_enabled=0, got {len(remaining_users)} row(s)."
             )
+
+        for table in RETAIN_ADMIN_TABLES:
+            if table in existing_tables:
+                count_row = conn.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE telegram_user_id != ?",
+                    (admin_telegram_user_id,),
+                ).fetchone()
+                remaining_count = int(count_row[0]) if count_row is not None else -1
+                if remaining_count != 0:
+                    raise RuntimeError(
+                        f"Post-sanitization invariant failed: table '{table}' still has "
+                        f"{remaining_count} non-admin row(s)."
+                    )
 
         for table in PURGE_TABLES:
             if table in existing_tables:
