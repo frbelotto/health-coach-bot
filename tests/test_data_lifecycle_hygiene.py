@@ -678,3 +678,64 @@ def test_settings_undo_retention_days_bounds_and_i18n_key() -> None:
     assert "callbacks.undo_expired" in messages
     assert isinstance(messages["callbacks.undo_expired"], str)
     assert messages["callbacks.undo_expired"].strip()
+
+
+@pytest.mark.asyncio
+async def test_consume_oauth_state_is_atomic_under_concurrency(tmp_path: Path) -> None:
+    """Only one concurrent consumer succeeds for the same one-time OAuth state."""
+    import asyncio
+
+    db = Database(tmp_path / "oauth_atomic.db", encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    await db.save_oauth_state("one-time-state-token-xyz", 100, ttl_minutes=15)
+
+    results = await asyncio.gather(
+        db.consume_oauth_state("one-time-state-token-xyz"),
+        db.consume_oauth_state("one-time-state-token-xyz"),
+        db.consume_oauth_state("one-time-state-token-xyz"),
+    )
+    assert results.count(100) == 1
+    assert results.count(None) == 2
+
+
+@pytest.mark.asyncio
+async def test_protected_draft_ids_protects_expired_status_drafts(tmp_path: Path) -> None:
+    """protected_draft_ids prevents purging drafts even when transitioned to status='expired'."""
+    db = Database(tmp_path / "protect_expired.db", encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+
+    first = await db.create_meal_draft(
+        telegram_user_id=100,
+        chat_id=100,
+        granularity_mode="grouped",
+        draft_json="{}",
+        message_history_json="[]",
+        media_paths=[],
+    )
+    # Creating a second draft marks the first draft status='expired'.
+    second = await db.create_meal_draft(
+        telegram_user_id=100,
+        chat_id=100,
+        granularity_mode="grouped",
+        draft_json="{}",
+        message_history_json="[]",
+        media_paths=[],
+    )
+    assert (await db.get_meal_draft(first.id)).status == "expired"  # type: ignore[union-attr]
+
+    await db.run_periodic_cleanup(protected_draft_ids={first.id})
+    assert await db.get_meal_draft(first.id) is not None
+    assert await db.get_meal_draft(second.id) is not None
+
+    await db.run_periodic_cleanup(protected_draft_ids=set())
+    assert await db.get_meal_draft(first.id) is None
+
+
+@pytest.mark.asyncio
+async def test_database_check_health_returns_true(tmp_path: Path) -> None:
+    """check_health() verifies live SQLite connectivity without mutating state."""
+    db = Database(tmp_path / "health.db", encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    assert await db.check_health() is True

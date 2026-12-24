@@ -169,3 +169,52 @@ async def test_get_settings_cache_and_main_run_fail_fast(
         assert first.admin_telegram_user_id == 42
     finally:
         get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("bad_host", ["", "   ", "\t"])
+def test_settings_rejects_empty_oauth_host(bad_host: str) -> None:
+    """Empty OAUTH_HOST must be rejected so Uvicorn cannot bind all interfaces unintentionally."""
+    with pytest.raises(ValidationError):
+        make_test_settings(oauth_host=bad_host)
+
+
+@pytest.mark.parametrize(
+    "bad_uri",
+    [
+        "",
+        "   ",
+        "not-a-url",
+        "ftp://example.com/oauth/callback",
+        "http://public.example.com/oauth/callback",
+        "https://example.com/oauth callback",
+    ],
+)
+def test_settings_rejects_invalid_google_redirect_uri(bad_uri: str) -> None:
+    """Malformed, non-HTTPS non-loopback, or whitespace-containing redirect URIs fail fast."""
+    with pytest.raises(ValidationError):
+        make_test_settings(google_redirect_uri=bad_uri)
+
+
+def test_settings_accepts_https_and_loopback_http_redirect_uris() -> None:
+    """HTTPS URLs and loopback HTTP URLs are accepted for GOOGLE_REDIRECT_URI."""
+    s1 = make_test_settings(google_redirect_uri=" https://node.ts.net/oauth/callback ")
+    assert s1.google_redirect_uri == "https://node.ts.net/oauth/callback"
+    s2 = make_test_settings(google_redirect_uri="http://localhost:8081/oauth/callback")
+    assert s2.google_redirect_uri == "http://localhost:8081/oauth/callback"
+
+
+@pytest.mark.parametrize("bad_ua", ["", "   ", "Bot/1.0\r\nX-Injected: 1", "Bot/1.0\nEvil"])
+def test_settings_rejects_invalid_openfoodfacts_user_agent(bad_ua: str) -> None:
+    """Empty or multi-line User-Agent values fail fast at Settings construction."""
+    with pytest.raises(ValidationError):
+        make_test_settings(openfoodfacts_user_agent=bad_ua)
+
+
+def test_no_signal_uvicorn_server_does_not_re_raise_signals() -> None:
+    """_NoSignalUvicornServer.capture_signals() yields cleanly without hooking OS signals."""
+    import uvicorn
+
+    cfg = uvicorn.Config(app=lambda scope, receive, send: None, host="127.0.0.1", port=0)
+    server = main_module._NoSignalUvicornServer(cfg)
+    with server.capture_signals():
+        assert server.should_exit is False

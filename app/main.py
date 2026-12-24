@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import html
 import logging
+import signal
+from collections.abc import Iterator
 
 import uvicorn
 from telegram.error import NetworkError, TimedOut
@@ -59,8 +62,24 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logging.getLogger("httpx2").setLevel(logging.WARNING)
+logging.getLogger("httpcore2").setLevel(logging.WARNING)
 logging.getLogger("apscheduler").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
+
+
+class _NoSignalUvicornServer(uvicorn.Server):
+    """Uvicorn server subclass that leaves SIGINT/SIGTERM handling to the app loop.
+
+    Intent:
+        Prevent Uvicorn's built-in ``capture_signals()`` from restoring ``SIG_DFL``
+        and re-raising ``SIGTERM``/``SIGINT`` before ``run()`` finishes tearing down
+        Telegram polling, the retry queue, and HTTP clients.
+    """
+
+    @contextlib.contextmanager
+    def capture_signals(self) -> Iterator[None]:
+        """Yield without installing or re-raising OS signal handlers."""
+        yield
 
 
 async def _handle_telegram_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -158,6 +177,7 @@ async def run() -> None:
         telegram_user_id: int,
         status: str,
         redirect_uri: str | None,
+        missing_scopes: list[str] | None = None,
     ) -> None:
         user = await db.get_user(telegram_user_id)
         if user is None:
@@ -167,9 +187,14 @@ async def run() -> None:
             iana_timezone=user.iana_timezone or "UTC",
         )
         if status == "connected":
+            text = user_i18n.msg("auth.connected_notify")
+            if missing_scopes:
+                note = user_i18n.msg("auth.partial_scopes_note")
+                if note:
+                    text = f"{text}\n\n{note}"
             await tg_app.bot.send_message(
                 chat_id=telegram_user_id,
-                text=user_i18n.msg("auth.connected_notify"),
+                text=text,
                 parse_mode="HTML",
             )
         elif status == "account_not_linked":
@@ -185,16 +210,24 @@ async def run() -> None:
                 disable_web_page_preview=True,
             )
 
+    updater = tg_app.updater
+    if updater is None:
+        await gh_client.close()
+        raise RuntimeError("Telegram updater is not initialized.")
+
+    async def _healthcheck() -> bool:
+        if not tg_app.running or not updater.running:
+            return False
+        return await db.check_health()
+
     oauth_app = create_oauth_app(
         settings,
         db,
         i18n=i18n,
         gh_client=gh_client,
         on_oauth_complete=_on_oauth_complete,
+        healthcheck=_healthcheck,
     )
-    updater = tg_app.updater
-    if updater is None:
-        raise RuntimeError("Telegram updater is not initialized.")
 
     uvicorn_config = uvicorn.Config(
         oauth_app,
@@ -202,8 +235,9 @@ async def run() -> None:
         port=settings.oauth_port,
         log_level="info",
         access_log=False,
+        timeout_graceful_shutdown=10,
     )
-    oauth_server = uvicorn.Server(uvicorn_config)
+    oauth_server = _NoSignalUvicornServer(uvicorn_config)
 
     logger.info(
         "Starting Mini Health Coach (OAuth on %s:%s + Telegram Long Polling)...",
@@ -211,17 +245,53 @@ async def run() -> None:
         settings.oauth_port,
     )
 
-    async with tg_app:
-        await tg_app.start()
-        await updater.start_polling(drop_pending_updates=True)
+    loop = asyncio.get_running_loop()
+    installed_signals: list[signal.Signals] = []
 
+    def _request_shutdown() -> None:
+        oauth_server.should_exit = True
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            await oauth_server.serve()
-        finally:
-            logger.info("Shutting down Mini Health Coach...")
-            await updater.stop()
-            await tg_app.stop()
+            loop.add_signal_handler(sig, _request_shutdown)
+            installed_signals.append(sig)
+        except NotImplementedError:
+            continue
+
+    retry_queue: RetryQueueService | None = tg_app.bot_data.get("retry_queue")
+    try:
+        async with tg_app:
+            try:
+                await tg_app.start()
+                await updater.start_polling(
+                    drop_pending_updates=True,
+                    bootstrap_retries=3,
+                )
+                await oauth_server.serve()
+            finally:
+                logger.info("Shutting down Mini Health Coach...")
+                if retry_queue is not None and hasattr(retry_queue, "shutdown"):
+                    try:
+                        await retry_queue.shutdown()
+                    except Exception:
+                        logger.exception("Error while shutting down RetryQueueService")
+                if updater.running:
+                    try:
+                        await updater.stop()
+                    except Exception:
+                        logger.exception("Error while stopping Telegram updater")
+                if tg_app.running:
+                    try:
+                        await tg_app.stop()
+                    except Exception:
+                        logger.exception("Error while stopping Telegram application")
+    finally:
+        for sig in installed_signals:
+            loop.remove_signal_handler(sig)
+        try:
             await gh_client.close()
+        except Exception:
+            logger.exception("Error while closing GoogleHealthClient")
 
 
 def main() -> None:

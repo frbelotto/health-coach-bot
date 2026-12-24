@@ -323,19 +323,33 @@ class Database:
 
     @asynccontextmanager
     async def _connect(self) -> AsyncIterator[aiosqlite.Connection]:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        _restrict_path_permissions(self.db_path.parent, 0o700)
         async with aiosqlite.connect(self.db_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0) as conn:
             conn.row_factory = aiosqlite.Row
             await conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS};")
-            await conn.execute("PRAGMA journal_mode=WAL;")
             await conn.execute("PRAGMA foreign_keys=ON;")
             await conn.execute("PRAGMA secure_delete = ON;")
-            self._restrict_db_files()
             yield conn
 
+    async def check_health(self) -> bool:
+        """Verify SQLite connectivity with a lightweight read query.
+
+        Intent:
+            Back the ``/healthz`` liveness probe without mutating state.
+        """
+        try:
+            async with self._connect() as conn:
+                cur = await conn.execute("SELECT 1")
+                row = await cur.fetchone()
+                return row is not None
+        except aiosqlite.Error:
+            logger.exception("SQLite health check failed")
+            return False
+
     async def init(self) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        _restrict_path_permissions(self.db_path.parent, 0o700)
         async with self._connect() as conn:
+            await conn.execute("PRAGMA journal_mode=WAL;")
             await conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS users (
@@ -673,10 +687,15 @@ class Database:
                 """,
                 (telegram_user_id, enc_username, enc_display_name, now, now),
             )
+            cur = await conn.execute(
+                "SELECT * FROM users WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            row = await cur.fetchone()
             await conn.commit()
-        user = await self.get_user(telegram_user_id)
-        assert user is not None
-        return user
+        if row is None:
+            raise LookupError(f"Admin user {telegram_user_id} could not be loaded after upsert.")
+        return self._row_to_user(row)
 
     async def get_user(self, telegram_user_id: int) -> UserRecord | None:
         """Fetch an active user by Telegram ID, or None if unauthorized."""
@@ -734,19 +753,22 @@ class Database:
         username: str | None = None,
         display_name: str | None = None,
     ) -> None:
-        """Refresh stored Telegram username/display_name if changed."""
+        """Refresh stored Telegram username/display_name atomically if changed."""
         async with self._connect() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
             cur = await conn.execute(
                 "SELECT username, display_name FROM users WHERE telegram_user_id = ?",
                 (telegram_user_id,),
             )
             row = await cur.fetchone()
             if not row:
+                await conn.rollback()
                 return
             if (
                 self._decrypt_optional(row["username"]) == username
                 and self._decrypt_optional(row["display_name"]) == display_name
             ):
+                await conn.rollback()
                 return
             await conn.execute(
                 """
@@ -792,7 +814,8 @@ class Database:
             )
             row = await cur.fetchone()
             await conn.commit()
-        assert row is not None
+        if row is None:
+            raise LookupError("Invite token could not be loaded after insert.")
         return raw_token, self._row_to_invite(row)
 
     async def redeem_invite_token(
@@ -873,12 +896,14 @@ class Database:
             final_row = await final_cur.fetchone()
             await conn.commit()
 
-        assert final_row is not None
+        if final_row is None:
+            raise LookupError("Invite token could not be loaded after redemption.")
         return "ok", self._row_to_invite(final_row)
 
     async def delete_user_completely(self, telegram_user_id: int) -> tuple[bool, list[str]]:
-        """Delete a user and cascade-purge all user-owned SQLite rows, returning media paths."""
+        """Delete a user and cascade-purge all user-owned SQLite rows atomically."""
         async with self._connect() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
             cur_media = await conn.execute(
                 "SELECT media_paths_json FROM meal_drafts WHERE telegram_user_id = ?",
                 (telegram_user_id,),
@@ -896,9 +921,10 @@ class Database:
             return del_cur.rowcount > 0, paths
 
     async def reset_user_personal_data(self, telegram_user_id: int) -> list[str]:
-        """Purge personal data for an account (used by Admin /delete_data) while preserving role."""
+        """Purge personal data atomically for an account while preserving role."""
         now = _iso(_utc_now())
         async with self._connect() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
             cur_media = await conn.execute(
                 "SELECT media_paths_json FROM meal_drafts WHERE telegram_user_id = ?",
                 (telegram_user_id,),
@@ -977,10 +1003,15 @@ class Database:
                     telegram_user_id,
                 ),
             )
+            cur = await conn.execute(
+                "SELECT * FROM users WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            row = await cur.fetchone()
             await conn.commit()
-        user = await self.get_user(telegram_user_id)
-        assert user is not None
-        return user
+        if row is None:
+            raise LookupError(f"User {telegram_user_id} was not found.")
+        return self._row_to_user(row)
 
     async def mark_weekly_summary_sent(self, telegram_user_id: int, week_key: str) -> None:
         """Record the ISO week key after successful weekly summary delivery."""
@@ -1044,10 +1075,15 @@ class Database:
         sql = f"UPDATE users SET {', '.join(fields)} WHERE telegram_user_id = ?"
         async with self._connect() as conn:
             await conn.execute(sql, values)
+            cur = await conn.execute(
+                "SELECT * FROM users WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            row = await cur.fetchone()
             await conn.commit()
-        user = await self.get_user(telegram_user_id)
-        assert user is not None
-        return user
+        if row is None:
+            raise LookupError(f"User {telegram_user_id} was not found.")
+        return self._row_to_user(row)
 
     # ------------------------------------------------------------------
     # Per-user BYOK LLM Config
@@ -1165,24 +1201,30 @@ class Database:
             await conn.commit()
 
     async def consume_oauth_state(self, state: str) -> int | None:
-        """Consume a one-time OAuth state and return its bound telegram_user_id if unexpired."""
+        """Atomically consume a one-time OAuth state and return its bound user ID if unexpired.
+
+        Intent:
+            Prevent TOCTOU double-consumption when concurrent callback requests
+            present the same OAuth ``state`` token.
+        """
         if not state:
             return None
         now = _iso(_utc_now())
         state_hash = hash_oauth_state(state)
         async with self._connect() as conn:
             cur = await conn.execute(
-                "SELECT state, telegram_user_id, expires_at FROM oauth_states WHERE state = ?",
+                """
+                DELETE FROM oauth_states
+                WHERE state = ?
+                RETURNING telegram_user_id, expires_at
+                """,
                 (state_hash,),
             )
             row = await cur.fetchone()
-            if not row:
-                return None
-            await conn.execute("DELETE FROM oauth_states WHERE state = ?", (state_hash,))
             await conn.commit()
-            if str(row["expires_at"]) < now:
-                return None
-            return int(row["telegram_user_id"])
+        if not row or str(row["expires_at"]) < now:
+            return None
+        return int(row["telegram_user_id"])
 
     async def save_oauth_tokens(
         self,
@@ -1194,19 +1236,26 @@ class Database:
         scope: str,
         reset_refresh_issued_at: bool = True,
     ) -> None:
-        """Encrypt and persist Google Health OAuth tokens for a single user."""
+        """Encrypt and persist Google Health OAuth tokens atomically for a single user."""
         now = _utc_now()
         expires_at = now + timedelta(seconds=max(expires_in_seconds - 60, 30))
-        existing = await self.get_oauth_tokens(telegram_user_id)
-
-        if reset_refresh_issued_at or existing is None:
-            refresh_issued_at = now
-            expiry_alert_sent = 0
-        else:
-            refresh_issued_at = existing.refresh_issued_at
-            expiry_alert_sent = 1 if existing.expiry_alert_sent else 0
 
         async with self._connect() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            cur = await conn.execute(
+                "SELECT * FROM oauth_tokens WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            existing_row = await cur.fetchone()
+            existing = self._row_to_oauth_record(existing_row) if existing_row else None
+
+            if reset_refresh_issued_at or existing is None:
+                refresh_issued_at = now
+                expiry_alert_sent = 0
+            else:
+                refresh_issued_at = existing.refresh_issued_at
+                expiry_alert_sent = 1 if existing.expiry_alert_sent else 0
+
             await conn.execute(
                 """
                 INSERT INTO oauth_tokens (
@@ -1416,10 +1465,12 @@ class Database:
                 ),
             )
             draft_id = int(cur.lastrowid)
+            row_cur = await conn.execute("SELECT * FROM meal_drafts WHERE id = ?", (draft_id,))
+            row = await row_cur.fetchone()
             await conn.commit()
-        record = await self.get_meal_draft(draft_id)
-        assert record is not None
-        return record
+        if row is None:
+            raise LookupError(f"Meal draft {draft_id} could not be loaded after insert.")
+        return self._row_to_draft(row)
 
     def _row_to_draft(self, row: aiosqlite.Row) -> MealDraftRecord:
         return MealDraftRecord(
@@ -1532,30 +1583,19 @@ class Database:
 
         cur = await conn.execute(
             f"""
-            SELECT id, media_paths_json FROM meal_drafts
-            WHERE (status = 'active' AND expires_at <= ?{protection_clause})
-               OR status IN ('saved', 'cancelled', 'expired')
+            DELETE FROM meal_drafts
+            WHERE ((status = 'active' AND expires_at <= ?)
+               OR status IN ('saved', 'cancelled', 'expired')){protection_clause}
+            RETURNING media_paths_json
             """,
             params,
         )
         rows = await cur.fetchall()
         paths: list[str] = []
-        ids: list[int] = []
         for row in rows:
-            ids.append(int(row["id"]))
             paths.extend(self._decrypt_json_list(row["media_paths_json"]))
 
-        deleted_count = 0
-        for start in range(0, len(ids), _SQLITE_DELETE_CHUNK_SIZE):
-            chunk = ids[start : start + _SQLITE_DELETE_CHUNK_SIZE]
-            placeholders = ",".join("?" for _ in chunk)
-            del_cur = await conn.execute(
-                f"DELETE FROM meal_drafts WHERE id IN ({placeholders})",
-                chunk,
-            )
-            deleted_count += del_cur.rowcount
-
-        return paths, deleted_count
+        return paths, len(rows)
 
     async def _purge_logged_entries_in_conn(
         self,
@@ -1631,6 +1671,7 @@ class Database:
         now_dt = _utc_now()
         now_iso = _iso(now_dt)
         async with self._connect() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
             stale_paths, deleted_drafts = await self._purge_meal_drafts_in_conn(
                 conn,
                 now_iso=now_iso,
@@ -1702,10 +1743,22 @@ class Database:
                 ),
             )
             entry_id = int(cur.lastrowid)
+            row_cur = await conn.execute("SELECT * FROM logged_entries WHERE id = ?", (entry_id,))
+            row = await row_cur.fetchone()
             await conn.commit()
-        entry = await self.get_logged_entry(entry_id)
-        assert entry is not None
-        return entry
+        if row is None:
+            raise LookupError(f"Logged entry {entry_id} could not be loaded after insert.")
+        return LoggedEntryRecord(
+            id=int(row["id"]),
+            draft_id=int(row["draft_id"]) if row["draft_id"] is not None else None,
+            telegram_user_id=int(row["telegram_user_id"]),
+            data_type=str(row["data_type"]),
+            resource_names=self._decrypt_json_list(row["resource_names_json"]),
+            summary_text=self._decrypt(str(row["summary_text"] or "")),
+            created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
+            coach_tip=self._decrypt(str(row["coach_tip"] or "")),
+            meal_type=str(row["meal_type"] or ""),
+        )
 
     async def get_logged_entry(self, entry_id: int) -> LoggedEntryRecord | None:
         async with self._connect() as conn:
@@ -1818,30 +1871,56 @@ class Database:
         routine_and_training: str | None = None,
         active_plan: str | None = None,
     ) -> UserProfileRecord:
-        existing = await self.get_user_profile(telegram_user_id)
         now = _iso(_utc_now())
-        new_goal = goal if goal is not None else (existing.goal if existing else "")
-        new_prefs = (
-            dietary_preferences
-            if dietary_preferences is not None
-            else (existing.dietary_preferences if existing else "")
-        )
-        new_restr = (
-            restrictions
-            if restrictions is not None
-            else (existing.restrictions if existing else "")
-        )
-        new_notes = notes if notes is not None else (existing.notes if existing else "")
-        new_routine = (
-            routine_and_training
-            if routine_and_training is not None
-            else (existing.routine_and_training if existing else "")
-        )
-        new_plan = (
-            active_plan if active_plan is not None else (existing.active_plan if existing else "")
-        )
-
         async with self._connect() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            cur = await conn.execute(
+                "SELECT * FROM user_profile WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            existing_row = await cur.fetchone()
+            existing = (
+                UserProfileRecord(
+                    telegram_user_id=int(existing_row["telegram_user_id"]),
+                    goal=self._decrypt(str(existing_row["goal"] or "")),
+                    dietary_preferences=self._decrypt(
+                        str(existing_row["dietary_preferences"] or "")
+                    ),
+                    restrictions=self._decrypt(str(existing_row["restrictions"] or "")),
+                    notes=self._decrypt(str(existing_row["notes"] or "")),
+                    updated_at=_parse_iso(str(existing_row["updated_at"])) or _utc_now(),
+                    routine_and_training=self._decrypt(
+                        str(existing_row["routine_and_training"] or "")
+                    ),
+                    active_plan=self._decrypt(str(existing_row["active_plan"] or "")),
+                )
+                if existing_row
+                else None
+            )
+
+            new_goal = goal if goal is not None else (existing.goal if existing else "")
+            new_prefs = (
+                dietary_preferences
+                if dietary_preferences is not None
+                else (existing.dietary_preferences if existing else "")
+            )
+            new_restr = (
+                restrictions
+                if restrictions is not None
+                else (existing.restrictions if existing else "")
+            )
+            new_notes = notes if notes is not None else (existing.notes if existing else "")
+            new_routine = (
+                routine_and_training
+                if routine_and_training is not None
+                else (existing.routine_and_training if existing else "")
+            )
+            new_plan = (
+                active_plan
+                if active_plan is not None
+                else (existing.active_plan if existing else "")
+            )
+
             await conn.execute(
                 """
                 INSERT INTO user_profile (
@@ -1868,10 +1947,24 @@ class Database:
                     now,
                 ),
             )
+            final_cur = await conn.execute(
+                "SELECT * FROM user_profile WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            final_row = await final_cur.fetchone()
             await conn.commit()
-        profile = await self.get_user_profile(telegram_user_id)
-        assert profile is not None
-        return profile
+        if final_row is None:
+            raise LookupError(f"User profile for {telegram_user_id} could not be loaded.")
+        return UserProfileRecord(
+            telegram_user_id=int(final_row["telegram_user_id"]),
+            goal=self._decrypt(str(final_row["goal"] or "")),
+            dietary_preferences=self._decrypt(str(final_row["dietary_preferences"] or "")),
+            restrictions=self._decrypt(str(final_row["restrictions"] or "")),
+            notes=self._decrypt(str(final_row["notes"] or "")),
+            updated_at=_parse_iso(str(final_row["updated_at"])) or _utc_now(),
+            routine_and_training=self._decrypt(str(final_row["routine_and_training"] or "")),
+            active_plan=self._decrypt(str(final_row["active_plan"] or "")),
+        )
 
     async def mark_user_announced(
         self,
@@ -2090,10 +2183,15 @@ class Database:
                 f"UPDATE users SET {', '.join(fields)} WHERE telegram_user_id = ?",
                 values,
             )
+            cur = await conn.execute(
+                "SELECT * FROM users WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            row = await cur.fetchone()
             await conn.commit()
-        user = await self.get_user(telegram_user_id)
-        assert user is not None
-        return user
+        if row is None:
+            raise LookupError(f"User {telegram_user_id} was not found.")
+        return self._row_to_user(row)
 
     async def clear_coach_messages(self, telegram_user_id: int) -> None:
         """Delete persisted Coach chat history for a user so persona changes take effect immediately.
