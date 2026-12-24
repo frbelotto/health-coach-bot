@@ -127,6 +127,20 @@ def test_google_redirect_uri_default_preserved_as_str() -> None:
     assert type(settings.google_redirect_uri) is str
 
 
+def test_make_test_settings_ignores_process_env_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """make_test_settings preserves defaults even when Settings env vars exist in os.environ."""
+    monkeypatch.setenv("GOOGLE_REDIRECT_URI", "https://leaked.example/oauth/callback")
+    monkeypatch.setenv("OAUTH_PORT", "9999")
+    monkeypatch.setenv("MAX_USERS", "5")
+
+    settings = make_test_settings()
+    assert settings.google_redirect_uri == "http://127.0.0.1:8080/oauth/callback"
+    assert settings.oauth_port == 8080
+    assert settings.max_users == 100
+
+
 @pytest.mark.asyncio
 async def test_get_settings_cache_and_main_run_fail_fast(
     monkeypatch: pytest.MonkeyPatch,
