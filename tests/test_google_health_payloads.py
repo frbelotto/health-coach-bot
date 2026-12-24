@@ -829,6 +829,37 @@ async def test_daily_rollup_chunks_total_calories_to_14_day_windows_and_no_post_
         assert post_attempts == 1
 
 
+@pytest.mark.asyncio
+async def test_create_nutrition_log_handles_null_response_field(tmp_path: Path) -> None:
+    """create_nutrition_log raises GoogleHealthAPIError (not AttributeError) when response is null."""
+    from app.google_health.client import GoogleHealthAPIError
+
+    db = Database(tmp_path / "null_resp.db", encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(777)
+    await db.save_oauth_tokens(
+        777,
+        access_token="tok",
+        refresh_token="ref",
+        expires_in_seconds=3600,
+        scope="s",
+    )
+
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={"done": True, "response": None})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        gh = GoogleHealthClient(
+            make_test_settings(tmp_path, database_path=tmp_path / "null_resp.db"),
+            db,
+            http_client=http_client,
+        ).for_user(777)
+        with pytest.raises(
+            GoogleHealthAPIError, match="Unexpected response creating nutrition-log"
+        ):
+            await gh.create_nutrition_log({"nutritionLog": {}})
+
+
 def test_build_session_interval_dst_safe_and_compact_7d_food_dedup() -> None:
     """build_session_interval uses UTC duration across DST transitions and compact_7d deduplicates >35-char names."""
     from app.google_health.models import build_session_interval

@@ -230,3 +230,25 @@ async def test_llm_full_chat_flow_customize_reset_and_remove(
     )
     ai_reply.assert_awaited_once()
     assert "/llm" in ai_reply.await_args.args[0]
+
+
+def test_sanitize_model_name_openrouter_variant_tags() -> None:
+    """OpenRouter allows one optional :variant suffix while other providers reject colons."""
+    from app.ai.providers import sanitize_model_name
+
+    assert (
+        sanitize_model_name("google/gemini-2.5-flash:free", AllowedProvider.OPENROUTER)
+        == "google/gemini-2.5-flash:free"
+    )
+    assert (
+        sanitize_model_name("openrouter:google/gemini-2.5-flash:beta", AllowedProvider.OPENROUTER)
+        == "google/gemini-2.5-flash:beta"
+    )
+    with pytest.raises(ValueError):
+        sanitize_model_name("gpt-4o:free", AllowedProvider.OPENAI)
+    with pytest.raises(ValueError):
+        sanitize_model_name("google/gemini-2.5-flash:free:extra", AllowedProvider.OPENROUTER)
+    with pytest.raises(ValueError):
+        sanitize_model_name("http://evil/model:free", AllowedProvider.OPENROUTER)
+    with pytest.raises(ValueError):
+        sanitize_model_name("google/gemini-2.5-flash:", AllowedProvider.OPENROUTER)

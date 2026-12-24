@@ -657,3 +657,44 @@ async def test_dynamic_instructions_strip_legacy_system_prompts(tmp_path: Path) 
     stored_after = await db.get_coach_messages_json(100)
     assert stored_after is not None
     _assert_no_system_parts(ModelMessagesTypeAdapter.validate_json(stored_after.encode("utf-8")))
+
+
+@pytest.mark.asyncio
+async def test_onboarding_custom_persona_state_uses_ttl_and_expires(tmp_path: Path) -> None:
+    """onb:persona_custom stores a TTL-bounded ephemeral state swept by purge_expired_ephemeral_states."""
+    from datetime import UTC, datetime, timedelta
+
+    from telegram.ext import ApplicationHandlerStop
+
+    from app.telegram.callbacks import purge_expired_ephemeral_states
+    from app.telegram.onboarding import handle_onboarding_callback
+
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    await db.update_user_locale(
+        100, language_code="en-US", language_name="English", iana_timezone="UTC"
+    )
+    i18n = I18nService(settings.i18n_locales_dir)
+    bot_data: dict[str, object] = {"settings": settings, "db": db, "i18n": i18n}
+    ctx = SimpleNamespace(bot=SimpleNamespace(), bot_data=bot_data)
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=100),
+        effective_chat=SimpleNamespace(id=100, type="private"),
+        callback_query=SimpleNamespace(
+            data="onb:persona_custom",
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        ),
+    )
+    with pytest.raises(ApplicationHandlerStop):
+        await handle_onboarding_callback(update, ctx)
+
+    entry = bot_data[CUSTOM_PERSONA_STATES_KEY][100]
+    assert isinstance(entry, tuple) and len(entry) == 2
+    assert entry[1] == "onboarding"
+    # Simulate expiration
+    bot_data[CUSTOM_PERSONA_STATES_KEY][100] = (datetime.now(UTC) - timedelta(minutes=1), entry[1])
+    purge_expired_ephemeral_states(bot_data)
+    assert 100 not in bot_data[CUSTOM_PERSONA_STATES_KEY]

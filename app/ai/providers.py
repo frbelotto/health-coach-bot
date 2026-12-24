@@ -13,6 +13,7 @@ from pydantic_ai import Agent
 from app.ai.errors import AIErrorKind, classify_ai_error
 
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+_OPENROUTER_VARIANT_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 _FORBIDDEN_MODEL_PREFIXES = ("http:", "https:", "file:")
 
 
@@ -115,15 +116,33 @@ def sanitize_model_name(raw_model: str, provider: AllowedProvider) -> str:
 
     if ":" in cleaned:
         prefix, _, rest = cleaned.partition(":")
-        if prefix.lower() != provider.value or not rest.strip() or ":" in rest:
+        if prefix.lower() == provider.value:
+            cleaned = rest.strip()
+            if not cleaned:
+                raise ValueError(
+                    f"Model '{raw_model.strip()}' does not match selected provider '{provider.value}'."
+                )
+        elif provider != AllowedProvider.OPENROUTER:
             raise ValueError(
                 f"Model '{cleaned}' does not match selected provider '{provider.value}'."
             )
-        cleaned = rest.strip()
+
+    variant_suffix = ""
+    if ":" in cleaned:
+        if provider != AllowedProvider.OPENROUTER:
+            raise ValueError(
+                f"Model '{raw_model.strip()}' does not match selected provider '{provider.value}'."
+            )
+        base_name, _, raw_variant = cleaned.partition(":")
+        cleaned = base_name.strip()
+        raw_variant = raw_variant.strip()
+        if not cleaned or not raw_variant or not _OPENROUTER_VARIANT_RE.fullmatch(raw_variant):
+            raise ValueError(f"Invalid model identifier '{raw_model.strip()}'.")
+        variant_suffix = f":{raw_variant}"
 
     if cleaned.startswith("/") or cleaned.endswith("/") or not _MODEL_NAME_RE.match(cleaned):
-        raise ValueError(f"Invalid model identifier '{cleaned}'.")
-    return cleaned
+        raise ValueError(f"Invalid model identifier '{raw_model.strip()}'.")
+    return f"{cleaned}{variant_suffix}"
 
 
 def mask_api_key(secret: str | SecretStr) -> str:

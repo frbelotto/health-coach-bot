@@ -691,3 +691,64 @@ async def test_fallback_model_continues_on_unsupported_media_and_preserves_503()
     classification = classify_ai_error(exc_info.value)
     assert classification.action == AIErrorAction.AUTO_RETRY
     assert classification.kind == AIErrorKind.HIGH_DEMAND
+
+
+@pytest.mark.asyncio
+async def test_retry_now_blocks_idor_and_ignores_in_progress_double_tap(
+    env_bundle: Any,
+) -> None:
+    """retry_now must block cross-user execution (IDOR) and not clobber an active PROCESSING card."""
+    raw_token, _ = await env_bundle.db.create_invite_token(created_by=555, label="Other")
+    await env_bundle.db.redeem_invite_token(
+        raw_token,
+        telegram_user_id=999,
+        username="other",
+        display_name="Other",
+        max_users=10,
+    )
+    user_i18n = env_bundle.i18n.for_user("en-US", iana_timezone="UTC")
+
+    async def fail_quota(_is_retry: bool) -> str:
+        raise ModelQuotaExceededError("m", "quota exhausted")
+
+    succeeded = await env_bundle.retry_queue.run_with_retry(
+        operation=fail_quota,
+        bot=env_bundle.bot,
+        job_queue=env_bundle.job_queue,
+        i18n=user_i18n,
+        telegram_user_id=555,
+        chat_id=555,
+        task_label="meal_text",
+    )
+    assert succeeded is False
+    task_id = next(iter(env_bundle.retry_queue._tasks))
+    ctx = env_bundle.ctx
+
+    # 1. IDOR: user 999 cannot trigger user 555's task
+    attacker_edit = AsyncMock()
+    attacker_update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=999),
+        callback_query=SimpleNamespace(
+            data=f"retry_now:{task_id}",
+            answer=AsyncMock(),
+            edit_message_text=attacker_edit,
+        ),
+    )
+    await handle_callback_query(attacker_update, ctx)
+    attacker_edit.assert_not_awaited()
+    assert env_bundle.retry_queue.get_task(task_id).status == RetryTaskStatus.AWAITING_MANUAL
+
+    # 2. Double-tap while PROCESSING does not overwrite active status card
+    task = env_bundle.retry_queue.get_task(task_id)
+    task.status = RetryTaskStatus.PROCESSING
+    owner_edit = AsyncMock()
+    owner_update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=555),
+        callback_query=SimpleNamespace(
+            data=f"retry_now:{task_id}",
+            answer=AsyncMock(),
+            edit_message_text=owner_edit,
+        ),
+    )
+    await handle_callback_query(owner_update, ctx)
+    owner_edit.assert_not_awaited()

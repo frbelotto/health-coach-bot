@@ -25,7 +25,11 @@ from app.telegram.admin import (
     is_admin,
     sync_user_commands,
 )
-from app.telegram.callbacks import CUSTOM_PERSONA_STATES_KEY, answer_callback_safe
+from app.telegram.callbacks import (
+    CUSTOM_PERSONA_STATES_KEY,
+    answer_callback_safe,
+    set_ephemeral_state,
+)
 from app.telegram.handlers import build_start_welcome_html
 from app.telegram.llm_setup import (
     build_provider_selection_keyboard,
@@ -537,10 +541,10 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
 
         if query.data == "onb:persona_custom":
             user_view = await resolve_user_i18n(context, user, update=update)
-            custom_states: dict[int, str] = context.bot_data.setdefault(
+            custom_states: dict[int, object] = context.bot_data.setdefault(
                 CUSTOM_PERSONA_STATES_KEY, {}
             )
-            custom_states[uid] = "onboarding"
+            set_ephemeral_state(custom_states, uid, "onboarding")
             await edit_query_message_safe(
                 query,
                 user_view.msg("coach_style.custom_prompt_ask"),

@@ -1141,7 +1141,7 @@ async def _dispatch_callback_action(
         fkey = _finalized_key(user.id, action, target, query)
         if _is_already_finalized(context.bot_data, fkey):
             return
-        entry_ids = [int(x) for x in target.split(",") if x.isdigit()]
+        entry_ids = [int(x) for x in target.split(",") if x.isascii() and x.isdigit()]
         if not entry_ids:
             await edit_query_message_safe(query, i18n.msg("callbacks.undo_empty"))
             return
@@ -1195,7 +1195,15 @@ async def _dispatch_callback_action(
             job_queue=context.job_queue,
             i18n=i18n,
             manual_trigger=True,
+            requester_user_id=user.id,
         )
+        if status == "forbidden":
+            logger.warning(
+                "Blocked unauthorized retry_now attempt (user=%s, task=%s)", user.id, target
+            )
+            return
+        if status == "in_progress":
+            return
         if status == "unavailable":
             await edit_query_message_safe(query, i18n.msg("ai_retry.already_finished"))
         return

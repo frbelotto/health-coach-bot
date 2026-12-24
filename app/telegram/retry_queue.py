@@ -204,15 +204,6 @@ class RetryQueueService:
         """Count all active queued tasks across users."""
         return sum(1 for t in self._tasks.values() if t.status in _ACTIVE_STATUSES)
 
-    def can_trigger_manual(self, task_id: str, telegram_user_id: int) -> bool:
-        """Return True if the user owns the task and it can be retried immediately."""
-        task = self._tasks.get(task_id)
-        return bool(
-            task
-            and task.telegram_user_id == telegram_user_id
-            and task.status in (RetryTaskStatus.PENDING, RetryTaskStatus.AWAITING_MANUAL)
-        )
-
     def get_task(self, task_id: str) -> RetryTask | None:
         """Return a task by ID if still tracked in memory."""
         return self._tasks.get(task_id)
@@ -559,14 +550,23 @@ class RetryQueueService:
         job_queue: Any,
         i18n: I18nLike,
         manual_trigger: bool = False,
+        requester_user_id: int | None = None,
     ) -> str:
         """Execute a queued retry task under global-then-per-user concurrency guards.
 
         Returns:
-            ``"started"`` when executed, ``"unavailable"`` when already finished/cancelled/running.
+            ``"started"`` when executed, ``"forbidden"`` when caller does not own
+            the task, ``"in_progress"`` when already running, or ``"unavailable"``
+            when finished/cancelled/missing.
         """
         task = self._tasks.get(task_id)
-        if not task or task.status not in (
+        if not task:
+            return "unavailable"
+        if requester_user_id is not None and task.telegram_user_id != requester_user_id:
+            return "forbidden"
+        if task.status == RetryTaskStatus.PROCESSING:
+            return "in_progress"
+        if task.status not in (
             RetryTaskStatus.PENDING,
             RetryTaskStatus.AWAITING_MANUAL,
         ):
@@ -575,10 +575,15 @@ class RetryQueueService:
         target_user_id = task.telegram_user_id
         async with self._semaphore, self.user_locks.acquire(target_user_id):
             task = self._tasks.get(task_id)
-            if (
-                not task
-                or task.operation is None
-                or task.status not in (RetryTaskStatus.PENDING, RetryTaskStatus.AWAITING_MANUAL)
+            if not task:
+                return "unavailable"
+            if requester_user_id is not None and task.telegram_user_id != requester_user_id:
+                return "forbidden"
+            if task.status == RetryTaskStatus.PROCESSING:
+                return "in_progress"
+            if task.operation is None or task.status not in (
+                RetryTaskStatus.PENDING,
+                RetryTaskStatus.AWAITING_MANUAL,
             ):
                 return "unavailable"
 

@@ -879,3 +879,38 @@ async def test_localized_barcode_pt_br_replies_and_found_preview(
     assert "Ref./100g:" in parsed.confidence_note
     assert "Emb.: 170 g" in parsed.confidence_note
     assert "Emb.: 170 g" in reply_html.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_cancel_clears_barcode_pending(tmp_path: Path) -> None:
+    """/cancel clears an active barcode_pending state."""
+    from app.telegram.handlers import cmd_barcode, cmd_cancel
+
+    settings = _make_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(555)
+    await db.update_user_locale(
+        555, language_code="en-US", language_name="English", iana_timezone="UTC"
+    )
+    i18n = I18nService(settings.i18n_locales_dir)
+    bot_data: dict[str, Any] = {"settings": settings, "db": db, "i18n": i18n}
+    ctx = SimpleNamespace(bot_data=bot_data, args=["half"])
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=555),
+        message=SimpleNamespace(reply_text=AsyncMock()),
+    )
+    await cmd_barcode(update, ctx)
+    assert 555 in bot_data["barcode_pending"]
+
+    cancel_reply = AsyncMock()
+    await cmd_cancel(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=555),
+            message=SimpleNamespace(reply_text=cancel_reply),
+        ),
+        ctx,
+    )
+    assert 555 not in bot_data["barcode_pending"]
+    cancel_reply.assert_awaited_once()
+    assert "cancel" in cancel_reply.await_args.args[0].lower()

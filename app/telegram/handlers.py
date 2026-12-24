@@ -663,6 +663,10 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 await update.message.reply_text(i18n.msg("profile.weekly_time_cancelled"))
                 cancelled_any = True
 
+        if _pop_active_barcode_pending(context, uid) is not None:
+            await update.message.reply_text("❌ Barcode scan cancelled.")
+            cancelled_any = True
+
         if not cancelled_any:
             await update.message.reply_text(i18n.msg("cancel.nothing_active"))
 

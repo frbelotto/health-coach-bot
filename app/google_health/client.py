@@ -428,6 +428,31 @@ class GoogleHealthClient:
     # ------------------------------------------------------------------
     # Write and Delete
     # ------------------------------------------------------------------
+    async def _create_data_point(
+        self,
+        data_type: str,
+        payload: dict[str, Any],
+        *,
+        telegram_user_id: int,
+        language_code: str | None = None,
+    ) -> str:
+        """Create a single Google Health data point and extract its resource name safely."""
+        data = await self._request(
+            "POST",
+            f"/users/me/dataTypes/{data_type}/dataPoints",
+            telegram_user_id=telegram_user_id,
+            language_code=language_code,
+            json_body=payload,
+            retry_on_server_error=False,
+        )
+        response_obj = data.get("response")
+        name = (response_obj.get("name") if isinstance(response_obj, dict) else None) or data.get(
+            "name"
+        )
+        if not name:
+            raise GoogleHealthAPIError(500, f"Unexpected response creating {data_type}: {data}")
+        return str(name)
+
     async def create_nutrition_log(
         self,
         payload: dict[str, Any],
@@ -435,18 +460,12 @@ class GoogleHealthClient:
         telegram_user_id: int,
         language_code: str | None = None,
     ) -> str:
-        data = await self._request(
-            "POST",
-            "/users/me/dataTypes/nutrition-log/dataPoints",
+        return await self._create_data_point(
+            "nutrition-log",
+            payload,
             telegram_user_id=telegram_user_id,
             language_code=language_code,
-            json_body=payload,
-            retry_on_server_error=False,
         )
-        name = data.get("response", {}).get("name") or data.get("name")
-        if not name:
-            raise GoogleHealthAPIError(500, f"Unexpected response creating nutrition-log: {data}")
-        return str(name)
 
     async def create_hydration_log(
         self,
@@ -455,18 +474,12 @@ class GoogleHealthClient:
         telegram_user_id: int,
         language_code: str | None = None,
     ) -> str:
-        data = await self._request(
-            "POST",
-            "/users/me/dataTypes/hydration-log/dataPoints",
+        return await self._create_data_point(
+            "hydration-log",
+            payload,
             telegram_user_id=telegram_user_id,
             language_code=language_code,
-            json_body=payload,
-            retry_on_server_error=False,
         )
-        name = data.get("response", {}).get("name") or data.get("name")
-        if not name:
-            raise GoogleHealthAPIError(500, f"Unexpected response creating hydration-log: {data}")
-        return str(name)
 
     async def batch_delete(
         self,
