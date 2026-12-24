@@ -13,10 +13,25 @@ from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from app.config import Settings
-from app.db import Database, UserRecord
+from app.db import Database
 from app.i18n.invite_guide import InviteGuideService
 from app.i18n.service import normalize_language_code
 from app.oauth_server import revoke_google_token
+from app.telegram.auth import (
+    INVITE_START_PREFIX as INVITE_START_PREFIX,
+)
+from app.telegram.auth import (
+    extract_invite_token as extract_invite_token,
+)
+from app.telegram.auth import (
+    get_authorized_user as get_authorized_user,
+)
+from app.telegram.auth import (
+    is_admin as is_admin,
+)
+from app.telegram.auth import (
+    sync_user_commands as sync_user_commands,
+)
 from app.telegram.concurrency import get_user_locks
 from app.telegram.media import (
     cleanup_media_files as _cleanup_media_files,
@@ -24,104 +39,13 @@ from app.telegram.media import (
 from app.telegram.media import (
     cleanup_user_media_dir as _cleanup_user_media_dir,
 )
-from app.telegram.progress import split_telegram_text
+from app.telegram.messaging import split_telegram_text
 
 if TYPE_CHECKING:
-    from app.i18n.service import I18nService, UserI18nView
+    from app.i18n.service import I18nService
     from app.telegram.retry_queue import RetryQueueService
 
 logger = logging.getLogger(__name__)
-
-INVITE_START_PREFIX = "inv_"
-_START_INVITE_RE = re.compile(r"^/start(?:@\w+)?\s+inv_([^\s]+)\s*$", re.IGNORECASE)
-
-
-def extract_invite_token(text_or_args: str | list[str] | None) -> str | None:
-    """Extract raw invite token from '/start inv_<token>' text or CommandHandler args."""
-    if text_or_args is None:
-        return None
-    if isinstance(text_or_args, list):
-        if not text_or_args:
-            return None
-        first = text_or_args[0].strip()
-        if first.startswith(INVITE_START_PREFIX) and len(first) > len(INVITE_START_PREFIX):
-            return first.removeprefix(INVITE_START_PREFIX)
-        return None
-    match = _START_INVITE_RE.match(text_or_args.strip())
-    if not match:
-        return None
-    return match.group(1).strip() or None
-
-
-async def get_authorized_user(update: Update, db: Database) -> UserRecord | None:
-    """Return the active UserRecord for the Telegram sender, or None if unauthorized."""
-    tg_user = update.effective_user
-    if not tg_user:
-        return None
-    user = await db.get_user(tg_user.id)
-    if user is None:
-        return None
-    display_name = (
-        " ".join(
-            part
-            for part in (
-                getattr(tg_user, "first_name", None),
-                getattr(tg_user, "last_name", None),
-            )
-            if part
-        ).strip()
-        or None
-    )
-    await db.touch_user_identity(
-        tg_user.id,
-        username=getattr(tg_user, "username", None),
-        display_name=display_name,
-    )
-    return user
-
-
-def is_admin(user: UserRecord | None, settings: Settings) -> bool:
-    """Return True when the user is the configured administrator."""
-    return bool(
-        user is not None
-        and settings.admin_telegram_user_id > 0
-        and user.telegram_user_id == settings.admin_telegram_user_id
-        and user.role == "admin"
-    )
-
-
-async def sync_user_commands(
-    bot: Any,
-    telegram_user_id: int,
-    *,
-    is_admin_user: bool,
-    i18n: I18nService | UserI18nView,
-) -> bool:
-    """Register per-user BotCommandScopeChat menu, exposing admin commands only to the admin.
-
-    Intent:
-        Keep each user's Telegram slash-command menu localized and role-scoped
-        while letting callers track whether synchronization succeeded.
-
-    Constraints:
-        - Returns ``True`` only when ``set_my_commands`` completes without error.
-    """
-    if not hasattr(bot, "set_my_commands"):
-        return False
-    commands = i18n.bot_commands(is_admin=is_admin_user)
-    try:
-        await bot.set_my_commands(
-            commands,
-            scope=BotCommandScopeChat(chat_id=telegram_user_id),
-        )
-        return True
-    except Exception as exc:
-        logger.warning(
-            "Could not register scoped Telegram bot commands for user %s: %s",
-            telegram_user_id,
-            exc,
-        )
-        return False
 
 
 def _format_tg_identity(

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from enum import StrEnum
 from typing import Any
 
-from pydantic_ai.exceptions import ModelAPIError, UserError
+from pydantic_ai import Agent
+from pydantic_ai.exceptions import ModelAPIError, OutputTokenLimitExceeded, UserError
 from pydantic_ai.models import Model
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.fallback import FallbackModel
@@ -21,7 +24,12 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.openrouter import OpenRouterProvider
 
 from app.ai.errors import AIErrorKind, classify_ai_error
-from app.ai.providers import AllowedProvider, UserLLMConfig
+from app.ai.providers import (
+    AllowedProvider,
+    KeyValidationResult,
+    KeyValidationStatus,
+    UserLLMConfig,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -138,3 +146,44 @@ def build_model(llm_config: UserLLMConfig, *, role: ModelRole = ModelRole.DEFAUL
     if not fallbacks:
         return primary
     return FallbackModel(primary, *fallbacks, fallback_on=_should_fallback_on_exception)
+
+
+async def validate_provider_api_key(
+    config: UserLLMConfig,
+    *,
+    probe: Callable[[UserLLMConfig], Awaitable[Any]] | None = None,
+) -> KeyValidationResult:
+    """Perform a lightweight online check against the configured provider without mutating os.environ."""
+
+    async def _default_probe(cfg: UserLLMConfig) -> Any:
+        model = build_single_model(
+            cfg.provider,
+            cfg.fast_model,
+            cfg.api_key.get_secret_value(),
+        )
+        agent: Agent[None, str] = Agent(model=model, output_type=str, retries=0)
+        async with agent:
+            return await agent.run("Reply with OK.", model_settings={"max_tokens": 64})
+
+    runner = probe or _default_probe
+    try:
+        await asyncio.wait_for(runner(config), timeout=15.0)
+        return KeyValidationResult(status=KeyValidationStatus.VALID)
+    except OutputTokenLimitExceeded:
+        return KeyValidationResult(status=KeyValidationStatus.VALID)
+    except TimeoutError:
+        return KeyValidationResult(
+            status=KeyValidationStatus.TRANSIENT_WARNING,
+            detail="timeout",
+        )
+    except Exception as exc:
+        classification = classify_ai_error(exc)
+        if classification.kind == AIErrorKind.INVALID_API_KEY:
+            return KeyValidationResult(
+                status=KeyValidationStatus.INVALID_KEY,
+                detail=classification.log_summary,
+            )
+        return KeyValidationResult(
+            status=KeyValidationStatus.TRANSIENT_WARNING,
+            detail=classification.log_summary or exc.__class__.__name__,
+        )

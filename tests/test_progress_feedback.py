@@ -19,8 +19,9 @@ from app.google_health.models import DailyHealthSummary, WeeklyHealthSummary
 from app.i18n.service import I18nService
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.handlers import _process_barcode_photo, cmd_today
+from app.telegram.messaging import delete_message_safe
 from app.telegram.onboarding import resolve_user_i18n
-from app.telegram.progress import ProgressTracker, delete_message_safe, keep_typing
+from app.telegram.progress import ProgressTracker, keep_typing
 from app.telegram.retry_queue import RetryQueueService
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
@@ -390,7 +391,7 @@ async def test_send_and_edit_safe_chunking_independent_fallbacks_and_not_modifie
     """Verify >4096 chunking, independent reply+HTML fallback, and Message-is-not-modified handling."""
     from telegram.error import BadRequest
 
-    from app.telegram.progress import (
+    from app.telegram.messaging import (
         edit_message_safe,
         edit_query_message_safe,
         send_message_safe,

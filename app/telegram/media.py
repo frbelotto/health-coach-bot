@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import logging
-import os
 import shutil
 from pathlib import Path
+
+from app.fs_utils import restrict_path_permissions
 
 logger = logging.getLogger(__name__)
 
@@ -19,22 +20,14 @@ def user_media_dir(media_cache_dir: Path, telegram_user_id: int) -> Path:
 
     resolved_root = media_cache_dir.resolve()
     resolved_root.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        try:
-            os.chmod(resolved_root, 0o700)
-        except OSError:
-            pass
+    restrict_path_permissions(resolved_root, 0o700)
 
     target = (resolved_root / str(telegram_user_id)).resolve()
     if target == resolved_root or not target.is_relative_to(resolved_root):
         raise ValueError("Resolved user media directory escapes media_cache_dir.")
 
     target.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        try:
-            os.chmod(target, 0o700)
-        except OSError:
-            pass
+    restrict_path_permissions(target, 0o700)
     return target
 
 

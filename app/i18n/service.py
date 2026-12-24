@@ -18,6 +18,7 @@ from telegram import BotCommand
 
 from app.ai.factory import ModelRole
 from app.ai.providers import UserLLMConfig
+from app.fs_utils import restrict_path_permissions as _restrict_path_permissions
 from app.i18n.translator import translate_all_catalogs
 
 _DEFAULT_TRANSLATE_ALL_CATALOGS = translate_all_catalogs
@@ -319,16 +320,6 @@ def _merge_repaired(
             if _diagnose_translation_issue(candidate, base_text) is None:
                 merged[key] = candidate
     return merged
-
-
-def _restrict_path_permissions(path: Path, mode: int) -> None:
-    """Restrict filesystem permissions on POSIX hosts; no-op elsewhere."""
-    if os.name != "posix" or not path.exists():
-        return
-    try:
-        os.chmod(path, mode)
-    except OSError as exc:
-        logger.warning("Could not set permissions %o on %s: %s", mode, path, exc)
 
 
 def _atomic_write_json(

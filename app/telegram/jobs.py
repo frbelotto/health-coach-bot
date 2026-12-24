@@ -25,7 +25,12 @@ from app.telegram.announcements import (
 )
 from app.telegram.callbacks import IN_FLIGHT_DRAFT_IDS_KEY, purge_expired_ephemeral_states
 from app.telegram.media import cleanup_media_files as _cleanup_media_files
-from app.telegram.retry_queue import RetryQueueService, edit_message_safe, send_message_safe
+from app.telegram.messaging import (
+    edit_message_safe,
+    parse_retry_after_seconds,
+    send_message_safe,
+)
+from app.telegram.retry_queue import RetryQueueService
 
 logger = logging.getLogger(__name__)
 
@@ -134,10 +139,7 @@ async def check_oauth_expiry_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             )
             await db.mark_oauth_expiry_alert_sent(user.telegram_user_id)
         except RetryAfter as exc:
-            raw_delay = exc.retry_after
-            seconds = (
-                raw_delay.total_seconds() if isinstance(raw_delay, timedelta) else float(raw_delay)
-            )
+            seconds = parse_retry_after_seconds(exc.retry_after)
             logger.warning(
                 "Rate limited sending OAuth expiry alert to user %s (retry_after=%.1fs)",
                 user.telegram_user_id,

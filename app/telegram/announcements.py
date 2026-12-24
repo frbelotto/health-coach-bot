@@ -15,7 +15,7 @@ from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, Tele
 from app.db import Database, UserRecord
 from app.i18n.service import normalize_language_code
 from app.i18n.translator import translate_announcement_text
-from app.telegram.retry_queue import send_message_safe
+from app.telegram.messaging import send_with_retry_after
 
 logger = logging.getLogger(__name__)
 
@@ -202,17 +202,7 @@ async def _send_with_retry_after(
     text: str,
 ) -> Any:
     """Send a Telegram message, respecting ``RetryAfter`` backoff once when ``<= 30s``."""
-    try:
-        return await send_message_safe(bot, chat_id=chat_id, text=text)
-    except RetryAfter as exc:
-        raw_delay = exc.retry_after
-        seconds = (
-            raw_delay.total_seconds() if isinstance(raw_delay, timedelta) else float(raw_delay)
-        )
-        if seconds > 30.0:
-            raise
-        await asyncio.sleep(max(seconds, 0.1))
-        return await send_message_safe(bot, chat_id=chat_id, text=text)
+    return await send_with_retry_after(bot, chat_id=chat_id, text=text, max_wait_seconds=30.0)
 
 
 def _get_broadcast_lock(bot_data: dict[str, Any] | None) -> asyncio.Lock:

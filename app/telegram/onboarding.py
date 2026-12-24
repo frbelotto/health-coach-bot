@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-import asyncio
 import html
 import logging
-from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -30,6 +27,7 @@ from app.telegram.callbacks import (
     answer_callback_safe,
     set_ephemeral_state,
 )
+from app.telegram.concurrency import get_user_locks
 from app.telegram.handlers import build_start_welcome_html
 from app.telegram.llm_setup import (
     build_provider_selection_keyboard,
@@ -38,7 +36,15 @@ from app.telegram.llm_setup import (
     handle_llm_text_input,
     has_active_llm_setup_state,
 )
-from app.telegram.progress import ProgressTracker, edit_query_message_safe, keep_typing
+from app.telegram.messaging import edit_query_message_safe
+from app.telegram.progress import ProgressTracker, keep_typing
+from app.telegram.state import (
+    OnboardingState,
+    clear_onboarding_state,
+    get_or_create_onboarding_state,
+    peek_onboarding_state,
+    start_onboarding_state,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -69,45 +75,16 @@ def _is_slash_command(text: str, command: str) -> bool:
     return base_cmd == f"/{command.lower()}"
 
 
-@dataclass(slots=True)
-class OnboardingState:
-    """Ephemeral per-user onboarding/reconfiguration state kept in memory until confirmed."""
-
-    stage: Literal["idle", "awaiting_input", "awaiting_confirmation"] = "idle"
-    mode: Literal["initial", "reconfigure"] = "initial"
-    language_code: str | None = None
-    language_name: str | None = None
-    iana_timezone: str | None = None
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
-    def reset(self) -> None:
-        self.stage = "idle"
-        self.mode = "initial"
-        self.language_code = None
-        self.language_name = None
-        self.iana_timezone = None
-
-
-def _get_onboarding_states(context: ContextTypes.DEFAULT_TYPE) -> dict[int, OnboardingState]:
-    return context.bot_data.setdefault(_ONBOARDING_STATES_KEY, {})
-
-
 def get_user_onboarding_state(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> OnboardingState:
     """Return (creating if needed) the per-user OnboardingState."""
-    return _get_onboarding_states(context).setdefault(user_id, OnboardingState())
+    return get_or_create_onboarding_state(context.bot_data, user_id)
 
 
 def start_locale_reconfiguration(
     context: ContextTypes.DEFAULT_TYPE, user_id: int
 ) -> OnboardingState:
     """Place an existing user into language/timezone reconfiguration mode."""
-    state = get_user_onboarding_state(context, user_id)
-    state.stage = "awaiting_input"
-    state.mode = "reconfigure"
-    state.language_code = None
-    state.language_name = None
-    state.iana_timezone = None
-    return state
+    return start_onboarding_state(context.bot_data, user_id, mode="reconfigure")
 
 
 def build_onboarding_coach_style_keyboard(
@@ -324,7 +301,8 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
         return
 
     if _is_slash_command(msg_text, "cancel") and has_active_llm_setup_state(context, uid):
-        clear_llm_setup_state(context, uid)
+        async with get_user_locks(context.bot_data).acquire(uid):
+            clear_llm_setup_state(context, uid)
         await update.message.reply_text("❌ AI provider setup cancelled. Run /llm anytime.")
         raise ApplicationHandlerStop
 
@@ -332,9 +310,13 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
         if await handle_llm_text_input(update, context):
             raise ApplicationHandlerStop
 
-    state = get_user_onboarding_state(context, uid)
+    existing_state = peek_onboarding_state(context.bot_data, uid)
     needs_initial = not user.language_code or not user.iana_timezone
-    is_reconfiguring = state.mode == "reconfigure" and state.stage != "idle"
+    is_reconfiguring = (
+        existing_state is not None
+        and existing_state.mode == "reconfigure"
+        and existing_state.stage != "idle"
+    )
 
     if not needs_initial and not is_reconfiguring:
         await resolve_user_i18n(context, user, update=update)
@@ -344,7 +326,8 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
     llm_config = await db.get_user_llm_config(uid)
     if llm_config is None:
         if is_reconfiguring:
-            state.reset()
+            async with get_user_locks(context.bot_data).acquire(uid):
+                clear_onboarding_state(context.bot_data, uid)
         await update.message.reply_html(
             i18n.onboarding("step1_welcome"),
             reply_markup=build_provider_selection_keyboard(show_back=False),
@@ -352,7 +335,8 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
         raise ApplicationHandlerStop
 
     # Step 2: Language & Timezone Setup (using user's own BYOK key)
-    async with state.lock:
+    async with get_user_locks(context.bot_data).acquire(uid):
+        state = get_or_create_onboarding_state(context.bot_data, uid)
         fresh_user = await db.get_user(uid)
         if fresh_user is None:
             raise ApplicationHandlerStop
@@ -366,7 +350,7 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
         if is_reconfiguring and (
             _is_slash_command(msg_text, "cancel") or msg_text.lower() == "cancel"
         ):
-            state.reset()
+            clear_onboarding_state(context.bot_data, uid)
             user_view = await resolve_user_i18n(context, user, update=update)
             await update.message.reply_text(user_view.msg("profile.lang_tz_cancelled"))
             raise ApplicationHandlerStop
@@ -505,12 +489,16 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
         return
 
     await answer_callback_safe(query)
-    state = get_user_onboarding_state(context, uid)
 
-    async with state.lock:
+    async with get_user_locks(context.bot_data).acquire(uid):
+        fresh_user = await db.get_user(uid)
+        if fresh_user is None:
+            raise ApplicationHandlerStop
+        user = fresh_user
+        state = get_or_create_onboarding_state(context.bot_data, uid)
         if query.data == "onb:cancel":
             was_reconfigure = state.mode == "reconfigure"
-            state.reset()
+            clear_onboarding_state(context.bot_data, uid)
             user_view = await resolve_user_i18n(context, user, update=update)
             msg = (
                 user_view.msg("profile.lang_tz_cancelled")
@@ -629,7 +617,7 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
                 language_name=lang_name,
                 iana_timezone=iana_tz,
             )
-            state.reset()
+            clear_onboarding_state(context.bot_data, uid)
 
             bot = getattr(context, "bot", None)
             if bot is not None:

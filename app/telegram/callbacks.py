@@ -48,7 +48,7 @@ from app.telegram.media import (
 from app.telegram.media import (
     cleanup_user_media_dir as _cleanup_user_media_dir,
 )
-from app.telegram.progress import edit_query_message_safe, send_message_safe
+from app.telegram.messaging import edit_query_message_safe, send_message_safe
 
 if TYPE_CHECKING:
     from app.telegram.retry_queue import RetryQueueService

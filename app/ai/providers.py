@@ -1,16 +1,10 @@
 from __future__ import annotations
 
-import asyncio
 import re
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
-from pydantic_ai import Agent
-
-from app.ai.errors import AIErrorKind, classify_ai_error
 
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 _OPENROUTER_VARIANT_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
@@ -219,47 +213,3 @@ class KeyValidationResult(BaseModel):
 
     status: KeyValidationStatus
     detail: str = ""
-
-
-async def validate_provider_api_key(
-    config: UserLLMConfig,
-    *,
-    probe: Callable[[UserLLMConfig], Awaitable[Any]] | None = None,
-) -> KeyValidationResult:
-    """Perform a lightweight online check against the configured provider without mutating os.environ."""
-    from pydantic_ai.exceptions import OutputTokenLimitExceeded
-
-    from app.ai.factory import build_single_model
-
-    async def _default_probe(cfg: UserLLMConfig) -> Any:
-        model = build_single_model(
-            cfg.provider,
-            cfg.fast_model,
-            cfg.api_key.get_secret_value(),
-        )
-        agent: Agent[None, str] = Agent(model=model, output_type=str, retries=0)
-        async with agent:
-            return await agent.run("Reply with OK.", model_settings={"max_tokens": 64})
-
-    runner = probe or _default_probe
-    try:
-        await asyncio.wait_for(runner(config), timeout=15.0)
-        return KeyValidationResult(status=KeyValidationStatus.VALID)
-    except OutputTokenLimitExceeded:
-        return KeyValidationResult(status=KeyValidationStatus.VALID)
-    except TimeoutError:
-        return KeyValidationResult(
-            status=KeyValidationStatus.TRANSIENT_WARNING,
-            detail="timeout",
-        )
-    except Exception as exc:
-        classification = classify_ai_error(exc)
-        if classification.kind == AIErrorKind.INVALID_API_KEY:
-            return KeyValidationResult(
-                status=KeyValidationStatus.INVALID_KEY,
-                detail=classification.log_summary,
-            )
-        return KeyValidationResult(
-            status=KeyValidationStatus.TRANSIENT_WARNING,
-            detail=classification.log_summary or exc.__class__.__name__,
-        )

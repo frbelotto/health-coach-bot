@@ -33,7 +33,7 @@ from app.db import Database
 from app.google_health.models import MealType
 from app.i18n.service import I18nService, _is_valid_telegram_html, _validate_catalog
 from app.telegram.handlers import cmd_barcode, handle_image_document, handle_photo
-from app.telegram.retry_queue import html_to_plain_text
+from app.telegram.messaging import html_to_plain_text
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 

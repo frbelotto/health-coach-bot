@@ -76,19 +76,15 @@ from app.telegram.formatters import (
     format_daily_summary,
     format_meal_preview,
 )
-from app.telegram.progress import (
+from app.telegram.messaging import (
     TELEGRAM_MAX_MESSAGE_LENGTH,
-    ProgressTracker,
-    keep_typing,
-    split_telegram_text,
-)
-from app.telegram.retry_queue import (
-    RetryOperation,
-    RetryQueueService,
     edit_message_safe,
     html_to_plain_text,
     send_message_safe,
+    split_telegram_text,
 )
+from app.telegram.progress import ProgressTracker, keep_typing
+from app.telegram.retry_queue import RetryOperation, RetryQueueService
 
 logger = logging.getLogger(__name__)
 _MAX_MEDIA_DOWNLOAD_BYTES = 20 * 1024 * 1024

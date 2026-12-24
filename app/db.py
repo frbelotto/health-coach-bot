@@ -4,7 +4,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import os
 import re
 import secrets
 from collections.abc import AsyncIterator
@@ -20,6 +19,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from pydantic import SecretStr
 
 from app.ai.providers import AllowedProvider, UserLLMConfig
+from app.fs_utils import restrict_path_permissions as _restrict_path_permissions
 
 logger = logging.getLogger(__name__)
 INVITE_TOKEN_PURGE_DAYS = 30
@@ -78,16 +78,6 @@ def _parse_iso(value: str | None) -> datetime | None:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=UTC)
     return dt.astimezone(UTC)
-
-
-def _restrict_path_permissions(path: Path, mode: int) -> None:
-    """Restrict filesystem permissions on POSIX hosts; no-op elsewhere."""
-    if os.name != "posix" or not path.exists():
-        return
-    try:
-        os.chmod(path, mode)
-    except OSError as exc:
-        logger.warning("Could not set permissions %o on %s: %s", mode, path, exc)
 
 
 def hash_invite_token(raw_token: str) -> str:

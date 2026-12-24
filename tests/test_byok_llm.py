@@ -14,13 +14,12 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.openrouter import OpenRouterModel
 
 from app.ai.errors import AIErrorKind, classify_ai_error
-from app.ai.factory import build_single_model
+from app.ai.factory import build_single_model, validate_provider_api_key
 from app.ai.providers import (
     AllowedProvider,
     KeyValidationStatus,
     UserLLMConfig,
     mask_api_key,
-    validate_provider_api_key,
 )
 from app.db import Database
 from app.i18n.service import I18nService

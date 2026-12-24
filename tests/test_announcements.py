@@ -97,7 +97,7 @@ async def test_manual_announce_business_hours_queue_cooldown_and_per_locale_tran
     async def fake_send(_bot, *, chat_id: int, text: str, **_kwargs) -> None:
         sent_payloads.append((chat_id, text))
 
-    monkeypatch.setattr("app.telegram.announcements.send_message_safe", fake_send)
+    monkeypatch.setattr("app.telegram.messaging.send_message_safe", fake_send)
     monkeypatch.setattr("app.telegram.announcements.asyncio.sleep", AsyncMock())
 
     bot = SimpleNamespace(send_message=AsyncMock())
@@ -190,7 +190,7 @@ async def test_pending_queue_resilience_forbidden_retryafter_network_error(
 
     # 1. NetworkError -> retains row for next cycle
     monkeypatch.setattr(
-        "app.telegram.announcements.send_message_safe",
+        "app.telegram.messaging.send_message_safe",
         AsyncMock(side_effect=NetworkError("timeout")),
     )
     sent, blocked, failed = await dispatch_due_pending_announcements(
@@ -202,7 +202,7 @@ async def test_pending_queue_resilience_forbidden_retryafter_network_error(
     # 2. RetryAfter -> sleeps & succeeds, deleting row
     monkeypatch.setenv("PTB_TIMEDELTA", "1")
     monkeypatch.setattr(
-        "app.telegram.announcements.send_message_safe",
+        "app.telegram.messaging.send_message_safe",
         AsyncMock(side_effect=[RetryAfter(timedelta(seconds=0.1)), SimpleNamespace(message_id=1)]),
     )
     sent, blocked, failed = await dispatch_due_pending_announcements(
@@ -218,7 +218,7 @@ async def test_pending_queue_resilience_forbidden_retryafter_network_error(
         deliver_after=due_at,
     )
     monkeypatch.setattr(
-        "app.telegram.announcements.send_message_safe",
+        "app.telegram.messaging.send_message_safe",
         AsyncMock(side_effect=Forbidden("blocked")),
     )
     sent, blocked, failed = await dispatch_due_pending_announcements(
@@ -305,7 +305,7 @@ async def test_admin_announce_commands_callbacks_and_non_admin_guard(
         "app.telegram.announcements.translate_announcement_text",
         AsyncMock(return_value="Atualização concluída."),
     )
-    monkeypatch.setattr("app.telegram.announcements.send_message_safe", AsyncMock())
+    monkeypatch.setattr("app.telegram.messaging.send_message_safe", AsyncMock())
     monkeypatch.setattr("app.telegram.announcements.asyncio.sleep", AsyncMock())
 
     confirm_edit = AsyncMock()
@@ -389,7 +389,7 @@ async def test_announce_status_off_hours_count_and_shared_broadcast_lock(
     )
     assert "Eligible off-hours" in status_reply.await_args.args[0]
 
-    monkeypatch.setattr("app.telegram.announcements.send_message_safe", AsyncMock())
+    monkeypatch.setattr("app.telegram.messaging.send_message_safe", AsyncMock())
     monkeypatch.setattr("app.telegram.announcements.asyncio.sleep", AsyncMock())
     await dispatch_due_pending_announcements(bot, db, bot_data=ctx.bot_data, now_utc=ref_utc)
     assert _BROADCAST_LOCK_KEY in ctx.bot_data
@@ -451,7 +451,7 @@ async def test_announce_length_cap_bad_request_invalid_tz_and_extended_retry_aft
             raise RetryAfter(120)
         return SimpleNamespace(message_id=1)
 
-    monkeypatch.setattr("app.telegram.announcements.send_message_safe", fake_send_safe)
+    monkeypatch.setattr("app.telegram.messaging.send_message_safe", fake_send_safe)
     monkeypatch.setattr("app.telegram.announcements.asyncio.sleep", AsyncMock())
     bot = SimpleNamespace(send_message=AsyncMock())
 

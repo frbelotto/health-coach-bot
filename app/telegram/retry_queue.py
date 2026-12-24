@@ -17,19 +17,12 @@ from telegram.error import Forbidden, TelegramError
 from app.ai.errors import AIErrorAction, AIErrorKind, classify_ai_error, format_delay_label
 from app.i18n.service import I18nService, UserI18nView
 from app.telegram.concurrency import UserLockManager
-from app.telegram.progress import (
-    ProgressTracker,
-    keep_typing,
+from app.telegram.messaging import (
+    edit_message_safe,
+    replace_or_send_notice,
+    send_message_safe,
 )
-from app.telegram.progress import (
-    edit_message_safe as edit_message_safe,
-)
-from app.telegram.progress import (
-    html_to_plain_text as html_to_plain_text,
-)
-from app.telegram.progress import (
-    send_message_safe as send_message_safe,
-)
+from app.telegram.progress import ProgressTracker, keep_typing
 
 I18nLike = I18nService | UserI18nView
 
@@ -44,36 +37,6 @@ AI_RETRY_MAX_CONCURRENCY: int = 3
 
 RetryOperation = Callable[[bool], Awaitable[str | None]]
 TerminalCallback = Callable[[str], Awaitable[None]]
-
-
-async def _replace_or_send_notice(
-    bot: Any,
-    *,
-    chat_id: int,
-    status_message_id: int | None,
-    text: str,
-    reply_to_message_id: int | None,
-    parse_mode: str | None = None,
-) -> None:
-    """Edit an existing progress bubble in-place, falling back to sending a new message."""
-    if status_message_id is not None:
-        edited = await edit_message_safe(
-            bot,
-            chat_id=chat_id,
-            message_id=status_message_id,
-            text=text,
-            parse_mode=parse_mode,
-            reply_markup=None,
-        )
-        if edited:
-            return
-    await send_message_safe(
-        bot,
-        chat_id=chat_id,
-        text=text,
-        parse_mode=parse_mode,
-        reply_to_message_id=reply_to_message_id,
-    )
 
 
 class RetryTaskStatus(StrEnum):
@@ -115,7 +78,7 @@ class RetryTask:
     running_task: asyncio.Task[Any] | None = None
 
 
-def build_retry_keyboard(task_id: str, i18n: I18nService) -> InlineKeyboardMarkup:
+def build_retry_keyboard(task_id: str, i18n: I18nLike) -> InlineKeyboardMarkup:
     """Build inline buttons allowing the user to retry immediately or cancel a queued request."""
     return InlineKeyboardMarkup(
         [
@@ -166,16 +129,24 @@ class RetryQueueService:
         )
 
     @staticmethod
-    def _release(task: RetryTask) -> None:
-        task.operation = None
-        task.on_terminal = None
-        task.running_task = None
+    def _clear_scheduled_job(task: RetryTask) -> None:
         if task.scheduled_job is not None:
             try:
                 task.scheduled_job.schedule_removal()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "[retry:%s] Ignoring error removing scheduled job: %s",
+                    task.task_id,
+                    exc.__class__.__name__,
+                )
             task.scheduled_job = None
+
+    @classmethod
+    def _release(cls, task: RetryTask) -> None:
+        task.operation = None
+        task.on_terminal = None
+        task.running_task = None
+        cls._clear_scheduled_job(task)
 
     async def shutdown(self) -> None:
         """Cancel all pending retry jobs and release captured closures during shutdown."""
@@ -367,7 +338,7 @@ class RetryQueueService:
         return True
 
     def _schedule_task(
-        self, task: RetryTask, *, job_queue: Any, delay_seconds: float, i18n: I18nService
+        self, task: RetryTask, *, job_queue: Any, delay_seconds: float, i18n: I18nLike
     ) -> None:
         if job_queue is None:
             logger.warning("JobQueue unavailable; retry %s will remain manual.", task.task_id)
@@ -433,13 +404,8 @@ class RetryQueueService:
 
             initial_status_id = await progress.handoff() if progress is not None else None
 
-            if dedup_key and any(
-                t.telegram_user_id == telegram_user_id
-                and t.dedup_key == dedup_key
-                and t.status in _ACTIVE_STATUSES
-                for t in self._tasks.values()
-            ):
-                await _replace_or_send_notice(
+            if dedup_key and self.has_active_task(telegram_user_id, dedup_key):
+                await replace_or_send_notice(
                     bot,
                     chat_id=chat_id,
                     status_message_id=initial_status_id,
@@ -452,7 +418,7 @@ class RetryQueueService:
                 if not await self._evict_oldest_manual(
                     bot=bot, i18n=i18n, telegram_user_id=telegram_user_id
                 ):
-                    await _replace_or_send_notice(
+                    await replace_or_send_notice(
                         bot,
                         chat_id=chat_id,
                         status_message_id=initial_status_id,
@@ -463,7 +429,7 @@ class RetryQueueService:
 
             if self.active_count_global() >= self.max_global_pending:
                 if not await self._evict_oldest_manual(bot=bot, i18n=i18n):
-                    await _replace_or_send_notice(
+                    await replace_or_send_notice(
                         bot,
                         chat_id=chat_id,
                         status_message_id=initial_status_id,
@@ -587,12 +553,7 @@ class RetryQueueService:
             ):
                 return "unavailable"
 
-            if task.scheduled_job is not None:
-                try:
-                    task.scheduled_job.schedule_removal()
-                except Exception:
-                    pass
-                task.scheduled_job = None
+            self._clear_scheduled_job(task)
 
             task.status = RetryTaskStatus.PROCESSING
             task.updated_at = datetime.now(UTC)
