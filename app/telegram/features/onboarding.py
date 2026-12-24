@@ -1,3 +1,5 @@
+"""Group -1 onboarding gate, lazy locale regeneration, and locale reconfiguration."""
+
 from __future__ import annotations
 
 import html
@@ -10,45 +12,41 @@ from telegram.constants import ChatType
 from telegram.error import TelegramError
 from telegram.ext import ApplicationHandlerStop, ContextTypes
 
-from app.ai.personas import PRESET_PERSONAS, CoachPersona
+from app.ai.personas import CoachPersona
 from app.config import Settings
 from app.db import Database, UserRecord
 from app.i18n.service import I18nService, UserI18nView, normalize_language_code
 from app.i18n.translator import parse_onboarding_input
-from app.telegram.admin import (
+from app.telegram.auth import (
     extract_invite_token,
     get_authorized_user,
     handle_invite_redemption,
     is_admin,
     sync_user_commands,
 )
-from app.telegram.callbacks import (
-    CUSTOM_PERSONA_STATES_KEY,
-    answer_callback_safe,
-    set_ephemeral_state,
-)
 from app.telegram.concurrency import get_user_locks
-from app.telegram.handlers import build_start_welcome_html
-from app.telegram.llm_setup import (
+from app.telegram.deps import I18nLike, build_persona_keyboard_rows
+from app.telegram.features.account import build_start_welcome_html
+from app.telegram.features.llm_setup import (
     build_provider_selection_keyboard,
-    clear_llm_setup_state,
     handle_llm_callback,
     handle_llm_text_input,
-    has_active_llm_setup_state,
 )
-from app.telegram.messaging import edit_query_message_safe
+from app.telegram.messaging import answer_callback_safe, edit_query_message_safe
 from app.telegram.progress import ProgressTracker, keep_typing
 from app.telegram.state import (
-    OnboardingState,
+    CUSTOM_PERSONA_STATES_KEY,
+    SYNCED_COMMAND_HASHES_KEY,
+    clear_llm_setup_state,
     clear_onboarding_state,
     get_or_create_onboarding_state,
+    has_active_llm_setup_state,
     peek_onboarding_state,
-    start_onboarding_state,
+    set_ephemeral_state,
 )
 
 logger = logging.getLogger(__name__)
 
-_ONBOARDING_STATES_KEY = "onboarding_states"
 _STEP2_CALLBACK_ACTIONS = frozenset({"onb:confirm", "onb:retry", "onb:cancel"})
 
 
@@ -75,92 +73,35 @@ def _is_slash_command(text: str, command: str) -> bool:
     return base_cmd == f"/{command.lower()}"
 
 
-def get_user_onboarding_state(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> OnboardingState:
-    """Return (creating if needed) the per-user OnboardingState."""
-    return get_or_create_onboarding_state(context.bot_data, user_id)
-
-
-def start_locale_reconfiguration(
-    context: ContextTypes.DEFAULT_TYPE, user_id: int
-) -> OnboardingState:
-    """Place an existing user into language/timezone reconfiguration mode."""
-    return start_onboarding_state(context.bot_data, user_id, mode="reconfigure")
-
-
-def build_onboarding_coach_style_keyboard(
-    i18n: I18nService | UserI18nView,
-) -> InlineKeyboardMarkup:
+def build_onboarding_coach_style_keyboard(i18n: I18nLike) -> InlineKeyboardMarkup:
     """Build the non-blocking Step 3 Coach Style selection keyboard for new users."""
-    return InlineKeyboardMarkup(
+    rows = build_persona_keyboard_rows(i18n, prefix="onb")
+    rows.append(
         [
-            [
-                InlineKeyboardButton(
-                    i18n.button(f"persona_{PRESET_PERSONAS[0].value}"),
-                    callback_data=f"onb:persona:{PRESET_PERSONAS[0].value}",
-                ),
-                InlineKeyboardButton(
-                    i18n.button(f"persona_{PRESET_PERSONAS[1].value}"),
-                    callback_data=f"onb:persona:{PRESET_PERSONAS[1].value}",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    i18n.button(f"persona_{PRESET_PERSONAS[2].value}"),
-                    callback_data=f"onb:persona:{PRESET_PERSONAS[2].value}",
-                ),
-                InlineKeyboardButton(
-                    i18n.button(f"persona_{PRESET_PERSONAS[3].value}"),
-                    callback_data=f"onb:persona:{PRESET_PERSONAS[3].value}",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    i18n.button(f"persona_{PRESET_PERSONAS[4].value}"),
-                    callback_data=f"onb:persona:{PRESET_PERSONAS[4].value}",
-                ),
-                InlineKeyboardButton(
-                    i18n.button("persona_custom"),
-                    callback_data="onb:persona_custom",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    i18n.button("onb_keep_default"),
-                    callback_data="onb:keep_default",
-                )
-            ],
+            InlineKeyboardButton(
+                i18n.button("onb_keep_default"),
+                callback_data="onb:keep_default",
+            )
         ]
     )
+    return InlineKeyboardMarkup(rows)
 
 
 def build_onboarding_confirm_keyboard(
-    i18n: I18nService | UserI18nView,
+    i18n: I18nLike,
     *,
     allow_cancel: bool = False,
 ) -> InlineKeyboardMarkup:
     """Build the confirmation keyboard for onboarding or locale reconfiguration."""
-    row = [
-        InlineKeyboardButton(i18n.onboarding("btn_confirm"), callback_data="onb:confirm"),
-        InlineKeyboardButton(i18n.onboarding("btn_retry"), callback_data="onb:retry"),
+    rows = [
+        [
+            InlineKeyboardButton(i18n.onboarding("btn_confirm"), callback_data="onb:confirm"),
+            InlineKeyboardButton(i18n.onboarding("btn_retry"), callback_data="onb:retry"),
+        ]
     ]
-    rows = [row]
     if allow_cancel:
         rows.append([InlineKeyboardButton(i18n.button("cancel"), callback_data="onb:cancel")])
     return InlineKeyboardMarkup(rows)
-
-
-async def prompt_step2_language_timezone(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    user_id: int,
-) -> None:
-    """Initialize Step 2 state and send the language/timezone prompt after Step 1 (/llm)."""
-    i18n: I18nService = context.bot_data["i18n"]
-    state = get_user_onboarding_state(context, user_id)
-    state.stage = "awaiting_input"
-    state.mode = "initial"
-    if update.message:
-        await update.message.reply_html(i18n.onboarding("step2_intro"))
 
 
 async def _sync_user_commands_if_stale(
@@ -169,23 +110,22 @@ async def _sync_user_commands_if_stale(
     user: UserRecord,
     view: UserI18nView,
     i18n: I18nService,
+    force: bool = False,
 ) -> None:
-    """Re-sync a user's Telegram slash menu once per updated commands template hash.
-
-    Intent:
-        Ensure every active user sharing a cached locale refreshes their
-        ``BotCommandScopeChat`` menu after template edits—not only the first user
-        who triggered locale regeneration.
-    """
+    """Re-sync a user's Telegram slash menu once per updated commands template hash."""
     bot = getattr(context, "bot", None)
     if bot is None:
         return
     bot_data = getattr(context, "bot_data", None)
     synced_hashes: dict[int, str] | None = (
-        bot_data.setdefault("synced_command_hashes", {}) if isinstance(bot_data, dict) else None
+        bot_data.setdefault(SYNCED_COMMAND_HASHES_KEY, {}) if isinstance(bot_data, dict) else None
     )
     target_hash = i18n.commands_template_hash
-    if synced_hashes is not None and synced_hashes.get(user.telegram_user_id) == target_hash:
+    if (
+        not force
+        and synced_hashes is not None
+        and synced_hashes.get(user.telegram_user_id) == target_hash
+    ):
         return
 
     settings: Settings = context.bot_data["settings"]
@@ -205,12 +145,7 @@ async def resolve_user_i18n(
     *,
     update: Update | None = None,
 ) -> UserI18nView:
-    """Resolve a user's localized UI view, regenerating ephemeral locales lazily if needed.
-
-    Intent:
-        Serve cached locales without overhead while showing a temporary silent
-        progress bubble whenever a cold non-English locale triggers LLM translation.
-    """
+    """Resolve a user's localized UI view, regenerating ephemeral locales lazily if needed."""
     i18n: I18nService = context.bot_data["i18n"]
     if not user.language_code:
         return i18n.for_user("en-US", iana_timezone=user.iana_timezone)
@@ -289,10 +224,7 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
         raise ApplicationHandlerStop
 
     user = await get_authorized_user(update, db)
-    if user is None:
-        raise ApplicationHandlerStop
-
-    if not update.message:
+    if user is None or not update.message:
         raise ApplicationHandlerStop
 
     uid = user.telegram_user_id
@@ -300,13 +232,13 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
     if _is_slash_command(msg_text, "llm"):
         return
 
-    if _is_slash_command(msg_text, "cancel") and has_active_llm_setup_state(context, uid):
+    if _is_slash_command(msg_text, "cancel") and has_active_llm_setup_state(context.bot_data, uid):
         async with get_user_locks(context.bot_data).acquire(uid):
-            clear_llm_setup_state(context, uid)
+            clear_llm_setup_state(context.bot_data, uid)
         await update.message.reply_text("❌ AI provider setup cancelled. Run /llm anytime.")
         raise ApplicationHandlerStop
 
-    if has_active_llm_setup_state(context, uid):
+    if has_active_llm_setup_state(context.bot_data, uid):
         if await handle_llm_text_input(update, context):
             raise ApplicationHandlerStop
 
@@ -336,11 +268,11 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
 
     # Step 2: Language & Timezone Setup (using user's own BYOK key)
     async with get_user_locks(context.bot_data).acquire(uid):
-        state = get_or_create_onboarding_state(context.bot_data, uid)
         fresh_user = await db.get_user(uid)
         if fresh_user is None:
             raise ApplicationHandlerStop
         user = fresh_user
+        state = get_or_create_onboarding_state(context.bot_data, uid)
         needs_initial = not user.language_code or not user.iana_timezone
         is_reconfiguring = state.mode == "reconfigure" and state.stage != "idle"
         if not needs_initial and not is_reconfiguring:
@@ -361,8 +293,7 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
             await update.message.reply_html(i18n.onboarding("welcome"))
             raise ApplicationHandlerStop
 
-        is_command = msg_text.startswith("/")
-        if not msg_text or is_command:
+        if not msg_text or msg_text.startswith("/"):
             await update.message.reply_html(i18n.onboarding("non_text_reminder"))
             raise ApplicationHandlerStop
 
@@ -386,8 +317,8 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
             try:
                 state.language_code = normalize_language_code(parsed.language_code)
                 state.language_name = parsed.language_name.strip()
-            except ValueError:
-                pass
+            except ValueError as exc:
+                logger.debug("Ignoring invalid parsed language code: %s", exc)
 
         tz_error_note = parsed.ambiguity_note.strip()
         if not parsed.missing_timezone and parsed.iana_timezone:
@@ -453,7 +384,6 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
     """Group -1 callback gate enforcing private chat, /llm setup, and onboarding confirmation."""
     db: Database = context.bot_data["db"]
     i18n: I18nService = context.bot_data["i18n"]
-    settings: Settings = context.bot_data["settings"]
 
     query = update.callback_query
     chat_type = _get_chat_type(update)
@@ -463,10 +393,7 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
         raise ApplicationHandlerStop
 
     user = await get_authorized_user(update, db)
-    if user is None:
-        raise ApplicationHandlerStop
-
-    if not query or not query.data:
+    if user is None or not query or not query.data:
         raise ApplicationHandlerStop
 
     uid = user.telegram_user_id
@@ -496,6 +423,7 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
             raise ApplicationHandlerStop
         user = fresh_user
         state = get_or_create_onboarding_state(context.bot_data, uid)
+
         if query.data == "onb:cancel":
             was_reconfigure = state.mode == "reconfigure"
             clear_onboarding_state(context.bot_data, uid)
@@ -619,19 +547,9 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
             )
             clear_onboarding_state(context.bot_data, uid)
 
-            bot = getattr(context, "bot", None)
-            if bot is not None:
-                ok = await sync_user_commands(
-                    bot,
-                    uid,
-                    is_admin_user=is_admin(user, settings),
-                    i18n=user_view,
-                )
-                bot_data = getattr(context, "bot_data", None)
-                if ok and isinstance(bot_data, dict):
-                    bot_data.setdefault("synced_command_hashes", {})[uid] = (
-                        i18n.commands_template_hash
-                    )
+            await _sync_user_commands_if_stale(
+                context, user=user, view=user_view, i18n=i18n, force=True
+            )
 
             if was_reconfigure:
                 if query.message:

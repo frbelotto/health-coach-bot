@@ -31,10 +31,12 @@ from app.ai.prompts import build_analyzer_system_prompt, build_coach_system_prom
 from app.config import Settings
 from app.db import Database
 from app.i18n.service import I18nService
-from app.telegram.admin import cmd_revoke
-from app.telegram.callbacks import CUSTOM_PERSONA_STATES_KEY, handle_callback_query
-from app.telegram.handlers import cmd_cancel, cmd_profile, handle_text
-from app.telegram.onboarding import resolve_user_i18n
+from app.telegram.callbacks import handle_callback_query
+from app.telegram.features.admin import cmd_revoke
+from app.telegram.features.onboarding import resolve_user_i18n
+from app.telegram.features.profile import cmd_profile
+from app.telegram.handlers import cmd_cancel, handle_text
+from app.telegram.state import CUSTOM_PERSONA_STATES_KEY
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 
@@ -666,8 +668,8 @@ async def test_onboarding_custom_persona_state_uses_ttl_and_expires(tmp_path: Pa
 
     from telegram.ext import ApplicationHandlerStop
 
-    from app.telegram.callbacks import purge_expired_ephemeral_states
-    from app.telegram.onboarding import handle_onboarding_callback
+    from app.telegram.features.onboarding import handle_onboarding_callback
+    from app.telegram.state import purge_expired_ephemeral_states
 
     settings = _make_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)

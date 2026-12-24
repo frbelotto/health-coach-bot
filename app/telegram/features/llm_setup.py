@@ -1,8 +1,9 @@
+"""BYOK LLM setup and management feature (/llm command, llm:* callbacks, and key/tier capture)."""
+
 from __future__ import annotations
 
 import html
 import logging
-from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import SecretStr, ValidationError
@@ -18,42 +19,29 @@ from app.ai.providers import (
     UserLLMConfig,
 )
 from app.db import Database
-from app.telegram.admin import get_authorized_user
-from app.telegram.announcements import ADMIN_ANNOUNCE_STATES_KEY
-from app.telegram.callbacks import (
-    CUSTOM_PERSONA_STATES_KEY,
-    WEEKLY_TIME_STATES_KEY,
-    answer_callback_safe,
-)
+from app.telegram.auth import get_authorized_user
 from app.telegram.concurrency import get_user_locks
-from app.telegram.messaging import edit_query_message_safe
+from app.telegram.messaging import answer_callback_safe, edit_query_message_safe
+from app.telegram.state import (
+    LLM_SETUP_STATES_KEY,
+    LlmSetupState,
+    clear_conflicting_text_states,
+    clear_llm_setup_state,
+    get_llm_setup_state,
+    has_active_llm_setup_state,
+    set_llm_setup_state,
+    start_onboarding_state,
+)
 
 logger = logging.getLogger(__name__)
 
-_STATE_KEY = "llm_setup_states"
-
-
-@dataclass(slots=True)
-class LlmSetupState:
-    """Ephemeral per-user state for interactive /llm configuration."""
-
-    stage: Literal["awaiting_key", "editing_tier"]
-    provider: AllowedProvider
-    tier: Literal["default", "fast", "coach", "fallbacks"] | None = None
-
-
-def _get_states(context: ContextTypes.DEFAULT_TYPE) -> dict[int, LlmSetupState]:
-    return context.bot_data.setdefault(_STATE_KEY, {})
-
-
-def clear_llm_setup_state(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> None:
-    """Clear any pending interactive /llm state for a user."""
-    _get_states(context).pop(user_id, None)
-
-
-def has_active_llm_setup_state(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
-    """Return True if the user is currently in an interactive /llm input step."""
-    return user_id in _get_states(context)
+ModelTier = Literal["default", "fast", "coach", "fallbacks"]
+_MODEL_TIERS: dict[str, ModelTier] = {
+    "default": "default",
+    "fast": "fast",
+    "coach": "coach",
+    "fallbacks": "fallbacks",
+}
 
 
 def build_provider_selection_keyboard(*, show_back: bool = False) -> InlineKeyboardMarkup:
@@ -144,6 +132,22 @@ def format_llm_panel_html(config: UserLLMConfig) -> str:
     )
 
 
+async def render_llm_entry_view(
+    db: Database,
+    user_id: int,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the shared /llm entry panel used by /llm, llm:back, and prof:llm."""
+    existing = await db.get_user_llm_config(user_id)
+    if existing is None:
+        return (
+            "🤖 <b>Configure Your AI Provider (BYOK)</b>\n\n"
+            "Select an official cloud provider below.\n"
+            "<i>Tip: <b>Google Gemini (Free Tier)</b> works without a credit card via Google AI Studio.</i>",
+            build_provider_selection_keyboard(show_back=False),
+        )
+    return format_llm_panel_html(existing), build_llm_panel_keyboard()
+
+
 def _is_cancel_command(text: str) -> bool:
     """Return True when ``text`` is ``/cancel`` (optionally ``@botname``) or ``cancel``."""
     cleaned = text.strip()
@@ -153,16 +157,33 @@ def _is_cancel_command(text: str) -> bool:
     return first.split("@", 1)[0] in ("/cancel", "cancel")
 
 
-def _clear_conflicting_text_states(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> None:
-    """Drop other pending text-capture states so /llm owns the next message."""
-    for state_key in (
-        CUSTOM_PERSONA_STATES_KEY,
-        WEEKLY_TIME_STATES_KEY,
-        ADMIN_ANNOUNCE_STATES_KEY,
-    ):
-        state_map = context.bot_data.get(state_key)
-        if isinstance(state_map, dict):
-            state_map.pop(user_id, None)
+def _update_tier_config(existing: UserLLMConfig, tier: ModelTier, raw_text: str) -> UserLLMConfig:
+    """Return a re-validated UserLLMConfig with a single tier updated."""
+    api_key = SecretStr(existing.api_key.get_secret_value())
+    default_model = existing.default_model
+    fast_model = existing.fast_model
+    coach_model = existing.coach_model
+    fallback_models = list(existing.fallback_models)
+    if tier == "fallbacks":
+        fallback_models = (
+            []
+            if raw_text.lower() in ("none", "clear", "-")
+            else [item.strip() for item in raw_text.split(",") if item.strip()]
+        )
+    elif tier == "default":
+        default_model = raw_text
+    elif tier == "fast":
+        fast_model = raw_text
+    else:
+        coach_model = raw_text
+    return UserLLMConfig(
+        provider=existing.provider,
+        api_key=api_key,
+        default_model=default_model,
+        fast_model=fast_model,
+        coach_model=coach_model,
+        fallback_models=fallback_models,
+    )
 
 
 async def cmd_llm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -171,23 +192,14 @@ async def cmd_llm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = await get_authorized_user(update, db)
     if user is None or not update.message:
         return
-
-    clear_llm_setup_state(context, user.telegram_user_id)
-    _clear_conflicting_text_states(context, user.telegram_user_id)
-    existing = await db.get_user_llm_config(user.telegram_user_id)
-    if existing is None:
-        await update.message.reply_html(
-            "🤖 <b>Configure Your AI Provider (BYOK)</b>\n\n"
-            "Select an official cloud provider below.\n"
-            "<i>Tip: <b>Google Gemini (Free Tier)</b> works without a credit card via Google AI Studio.</i>",
-            reply_markup=build_provider_selection_keyboard(show_back=False),
-        )
-        return
-
-    await update.message.reply_html(
-        format_llm_panel_html(existing),
-        reply_markup=build_llm_panel_keyboard(),
-    )
+    user_id = user.telegram_user_id
+    async with get_user_locks(context.bot_data).acquire(user_id):
+        if await db.get_user(user_id) is None:
+            return
+        clear_llm_setup_state(context.bot_data, user_id)
+        clear_conflicting_text_states(context.bot_data, user_id, keep=LLM_SETUP_STATES_KEY)
+        panel_html, keyboard = await render_llm_entry_view(db, user_id)
+    await update.message.reply_html(panel_html, reply_markup=keyboard)
 
 
 async def handle_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -208,6 +220,9 @@ async def handle_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     action = parts[1] if len(parts) > 1 else ""
 
     async with get_user_locks(context.bot_data).acquire(user_id):
+        if await db.get_user(user_id) is None:
+            return True
+
         if action == "pick" and len(parts) == 3:
             try:
                 provider = AllowedProvider(parts[2])
@@ -216,7 +231,11 @@ async def handle_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
                 return True
 
             preset = PROVIDER_PRESETS[provider]
-            _get_states(context)[user_id] = LlmSetupState(stage="awaiting_key", provider=provider)
+            set_llm_setup_state(
+                context.bot_data,
+                user_id,
+                LlmSetupState(stage="awaiting_key", provider=provider),
+            )
             await edit_query_message_safe(
                 query,
                 text=(
@@ -233,7 +252,7 @@ async def handle_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
             return True
 
         if action == "change":
-            clear_llm_setup_state(context, user_id)
+            clear_llm_setup_state(context.bot_data, user_id)
             existing = await db.get_user_llm_config(user_id)
             await edit_query_message_safe(
                 query,
@@ -244,26 +263,15 @@ async def handle_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
             return True
 
         if action == "back":
-            clear_llm_setup_state(context, user_id)
-            existing = await db.get_user_llm_config(user_id)
-            if existing is None:
-                await edit_query_message_safe(
-                    query,
-                    text="🤖 <b>Select your AI provider:</b>",
-                    parse_mode="HTML",
-                    reply_markup=build_provider_selection_keyboard(show_back=False),
-                )
-            else:
-                await edit_query_message_safe(
-                    query,
-                    text=format_llm_panel_html(existing),
-                    parse_mode="HTML",
-                    reply_markup=build_llm_panel_keyboard(),
-                )
+            clear_llm_setup_state(context.bot_data, user_id)
+            panel_html, keyboard = await render_llm_entry_view(db, user_id)
+            await edit_query_message_safe(
+                query, text=panel_html, parse_mode="HTML", reply_markup=keyboard
+            )
             return True
 
         if action == "cancel":
-            clear_llm_setup_state(context, user_id)
+            clear_llm_setup_state(context.bot_data, user_id)
             await edit_query_message_safe(
                 query, "❌ AI provider setup cancelled. Run /llm anytime."
             )
@@ -271,7 +279,7 @@ async def handle_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         existing = await db.get_user_llm_config(user_id)
         if existing is None:
-            clear_llm_setup_state(context, user_id)
+            clear_llm_setup_state(context.bot_data, user_id)
             await edit_query_message_safe(
                 query,
                 text="🤖 No AI provider configured yet. Select one below:",
@@ -281,7 +289,7 @@ async def handle_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
             return True
 
         if action == "models":
-            clear_llm_setup_state(context, user_id)
+            clear_llm_setup_state(context.bot_data, user_id)
             await edit_query_message_safe(
                 query,
                 text=(
@@ -293,17 +301,11 @@ async def handle_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
             )
             return True
 
-        if (
-            action == "tier"
-            and len(parts) == 3
-            and parts[2] in ("default", "fast", "coach", "fallbacks")
-        ):
-            tier = parts[2]
-            assert tier in ("default", "fast", "coach", "fallbacks")
-            _get_states(context)[user_id] = LlmSetupState(
-                stage="editing_tier",
-                provider=existing.provider,
-                tier=tier,  # type: ignore[arg-type]
+        if action == "tier" and len(parts) == 3 and (tier := _MODEL_TIERS.get(parts[2])):
+            set_llm_setup_state(
+                context.bot_data,
+                user_id,
+                LlmSetupState(stage="editing_tier", provider=existing.provider, tier=tier),
             )
             hint = (
                 "Send a comma-separated list of model names (or <code>none</code> to clear):"
@@ -326,11 +328,10 @@ async def handle_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         if action == "reset":
             reset_cfg = UserLLMConfig.from_preset(
-                existing.provider,
-                existing.api_key.get_secret_value(),
+                existing.provider, existing.api_key.get_secret_value()
             )
             await db.save_user_llm_config(user_id, reset_cfg)
-            clear_llm_setup_state(context, user_id)
+            clear_llm_setup_state(context.bot_data, user_id)
             await edit_query_message_safe(
                 query,
                 text=f"↩️ <b>Presets restored!</b>\n\n{format_llm_panel_html(reset_cfg)}",
@@ -362,7 +363,7 @@ async def handle_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
             return True
 
         if action == "delete_confirm":
-            clear_llm_setup_state(context, user_id)
+            clear_llm_setup_state(context.bot_data, user_id)
             await db.delete_user_llm_config(user_id)
             await edit_query_message_safe(
                 query,
@@ -395,19 +396,22 @@ async def handle_llm_text_input(update: Update, context: ContextTypes.DEFAULT_TY
         return False
 
     user_id = update.effective_user.id
-    if not has_active_llm_setup_state(context, user_id):
+    if not has_active_llm_setup_state(context.bot_data, user_id):
         return False
 
     raw_text = update.message.text.strip()
     db: Database = context.bot_data["db"]
 
     async with get_user_locks(context.bot_data).acquire(user_id):
-        state = _get_states(context).get(user_id)
+        if await db.get_user(user_id) is None:
+            clear_llm_setup_state(context.bot_data, user_id)
+            return False
+        state = get_llm_setup_state(context.bot_data, user_id)
         if state is None:
             return False
 
         if _is_cancel_command(raw_text):
-            clear_llm_setup_state(context, user_id)
+            clear_llm_setup_state(context.bot_data, user_id)
             cancel_msg = (
                 "❌ Model customization cancelled."
                 if state.stage == "editing_tier"
@@ -424,7 +428,6 @@ async def handle_llm_text_input(update: Update, context: ContextTypes.DEFAULT_TY
 
         if state.stage == "awaiting_key":
             expected_provider = state.provider
-            # Always delete the message immediately before any validation or branching
             deleted = await _delete_secret_message_safe(update.message)
             manual_warning = ""
             if not deleted:
@@ -446,7 +449,7 @@ async def handle_llm_text_input(update: Update, context: ContextTypes.DEFAULT_TY
                 return True
 
             validation = await validate_provider_api_key(candidate)
-            current_state = _get_states(context).get(user_id)
+            current_state = get_llm_setup_state(context.bot_data, user_id)
             if (
                 current_state is None
                 or current_state.stage != "awaiting_key"
@@ -468,7 +471,7 @@ async def handle_llm_text_input(update: Update, context: ContextTypes.DEFAULT_TY
                 return True
 
             await db.save_user_llm_config(user_id, candidate)
-            clear_llm_setup_state(context, user_id)
+            clear_llm_setup_state(context.bot_data, user_id)
 
             notice = (
                 "⚠️ Saved with a temporary provider warning "
@@ -485,49 +488,20 @@ async def handle_llm_text_input(update: Update, context: ContextTypes.DEFAULT_TY
             # Seamlessly advance new users from Step 1 (/llm) to Step 2 (language & timezone)
             user = await db.get_user(user_id)
             if user is not None and (not user.language_code or not user.iana_timezone):
-                from app.telegram.onboarding import prompt_step2_language_timezone
-
-                await prompt_step2_language_timezone(update, context, user_id)
+                start_onboarding_state(context.bot_data, user_id, mode="initial")
+                i18n = context.bot_data["i18n"]
+                await update.message.reply_html(i18n.onboarding("step2_intro"))
             return True
 
         if state.stage == "editing_tier" and state.tier is not None:
             existing = await db.get_user_llm_config(user_id)
             if existing is None:
-                clear_llm_setup_state(context, user_id)
+                clear_llm_setup_state(context.bot_data, user_id)
                 await update.message.reply_text("Run /llm to configure your AI provider first.")
                 return True
 
             try:
-                if state.tier == "fallbacks":
-                    fallbacks = (
-                        []
-                        if raw_text.lower() in ("none", "clear", "-")
-                        else [item.strip() for item in raw_text.split(",") if item.strip()]
-                    )
-                    updated = UserLLMConfig(
-                        provider=existing.provider,
-                        api_key=SecretStr(existing.api_key.get_secret_value()),
-                        default_model=existing.default_model,
-                        fast_model=existing.fast_model,
-                        coach_model=existing.coach_model,
-                        fallback_models=fallbacks,
-                    )
-                else:
-                    field_map = {
-                        "default": "default_model",
-                        "fast": "fast_model",
-                        "coach": "coach_model",
-                    }
-                    payload = {
-                        "provider": existing.provider,
-                        "api_key": SecretStr(existing.api_key.get_secret_value()),
-                        "default_model": existing.default_model,
-                        "fast_model": existing.fast_model,
-                        "coach_model": existing.coach_model,
-                        "fallback_models": existing.fallback_models,
-                        field_map[state.tier]: raw_text,
-                    }
-                    updated = UserLLMConfig(**payload)  # type: ignore[arg-type]
+                updated = _update_tier_config(existing, state.tier, raw_text)
             except ValidationError, ValueError:
                 await update.message.reply_text(
                     "⚠️ Invalid model name for this provider. Send a valid model ID (no URLs) or /cancel."
@@ -535,7 +509,7 @@ async def handle_llm_text_input(update: Update, context: ContextTypes.DEFAULT_TY
                 return True
 
             await db.save_user_llm_config(user_id, updated)
-            clear_llm_setup_state(context, user_id)
+            clear_llm_setup_state(context.bot_data, user_id)
             await update.message.reply_html(
                 f"✅ <b>Model updated!</b>\n\n{format_llm_panel_html(updated)}",
                 reply_markup=build_llm_panel_keyboard(),

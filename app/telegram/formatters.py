@@ -6,12 +6,9 @@ from zoneinfo import ZoneInfo
 
 from app.ai.models import MealAnalysisResult
 from app.ai.personas import CoachBehaviorConfig, CoachPersona
-from app.config import Settings
 from app.db import UserProfileRecord, UserRecord
 from app.google_health.models import DailyHealthSummary
-from app.i18n.service import I18nService, UserI18nView
-
-I18nLike = I18nService | UserI18nView
+from app.telegram.deps import I18nLike
 
 
 def _format_hm(minutes: int) -> str:
@@ -295,7 +292,6 @@ def format_daily_summary(summary: DailyHealthSummary, *, i18n: I18nLike) -> str:
 
 def format_weekly_schedule_label(
     user: UserRecord | None,
-    _settings: Settings | None = None,
     *,
     i18n: I18nLike,
 ) -> tuple[str, str] | None:
@@ -369,7 +365,6 @@ def format_profile(
     *,
     i18n: I18nLike,
     user: UserRecord | None = None,
-    settings: Settings | None = None,
     llm_provider_label: str | None = None,
     has_oauth: bool | None = None,
 ) -> str:
@@ -404,7 +399,7 @@ def format_profile(
     language_display = html.escape(f"{i18n.language_name} ({i18n.language_code})")
     timezone_display = html.escape(i18n.iana_timezone)
     coach_style_display = html.escape(format_coach_style_summary(user, i18n=i18n))
-    schedule = format_weekly_schedule_label(user, settings, i18n=i18n)
+    schedule = format_weekly_schedule_label(user, i18n=i18n)
     if schedule is None:
         weekly_status = html.escape(i18n.msg("profile.weekly_not_set"))
     else:

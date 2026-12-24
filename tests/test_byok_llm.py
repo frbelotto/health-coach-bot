@@ -23,8 +23,9 @@ from app.ai.providers import (
 )
 from app.db import Database
 from app.i18n.service import I18nService
-from app.telegram.handlers import cmd_profile, handle_text
-from app.telegram.llm_setup import cmd_llm, handle_llm_callback, handle_llm_text_input
+from app.telegram.features.llm_setup import cmd_llm, handle_llm_callback, handle_llm_text_input
+from app.telegram.features.profile import cmd_profile
+from app.telegram.handlers import handle_text
 from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
 
@@ -120,7 +121,7 @@ async def test_llm_full_chat_flow_customize_reset_and_remove(
 
     # 3. User sends key -> message is deleted immediately, validated, saved encrypted
     monkeypatch.setattr(
-        "app.telegram.llm_setup.validate_provider_api_key",
+        "app.telegram.features.llm_setup.validate_provider_api_key",
         AsyncMock(return_value=SimpleNamespace(status=KeyValidationStatus.VALID, detail="")),
     )
     delete_mock = AsyncMock()

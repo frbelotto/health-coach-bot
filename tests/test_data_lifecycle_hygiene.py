@@ -18,11 +18,11 @@ from app.config import Settings
 from app.db import Database, hash_oauth_state
 from app.google_health.client import GoogleHealthAPIError
 from app.i18n.service import TEMPLATES_DIR, I18nService
-from app.telegram.admin import cmd_revoke
 from app.telegram.callbacks import handle_callback_query
-from app.telegram.handlers import handle_photo, handle_text
+from app.telegram.features.admin import cmd_revoke
+from app.telegram.features.meals import handle_photo
+from app.telegram.handlers import handle_text
 from app.telegram.jobs import cleanup_stale_media_job
-from app.telegram.media import user_media_dir
 from app.telegram.retry_queue import RetryQueueService, RetryTaskStatus
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
@@ -96,7 +96,7 @@ async def test_handle_photo_writes_zero_media_cache_files_and_preserves_refine_i
     ).decode("utf-8")
 
     monkeypatch.setattr(
-        "app.telegram.handlers.analyze_new_meal",
+        "app.telegram.features.meals.analyze_new_meal",
         AsyncMock(return_value=(_sample_meal("Salmon Plate"), serialized_history)),
     )
 
@@ -106,9 +106,9 @@ async def test_handle_photo_writes_zero_media_cache_files_and_preserves_refine_i
         captured_previous_history.append(kwargs.get("previous_history_json"))  # type: ignore[arg-type]
         return _sample_meal("Half Salmon Plate"), serialized_history
 
-    monkeypatch.setattr("app.telegram.handlers.refine_meal", fake_refine)
+    monkeypatch.setattr("app.telegram.features.meals.refine_meal", fake_refine)
     monkeypatch.setattr(
-        "app.telegram.handlers.get_today_meal_context",
+        "app.telegram.features.meals.get_today_meal_context",
         AsyncMock(return_value=None),
     )
 
@@ -186,7 +186,8 @@ async def test_legacy_media_cleanup_preserved_on_job_delete_data_and_revoke(
     i18n = I18nService(settings.i18n_locales_dir)
 
     # 1. Periodic job cleans legacy file referenced in an expired draft
-    u100_dir = user_media_dir(settings.media_cache_dir, 100)
+    u100_dir = settings.media_cache_dir / "100"
+    u100_dir.mkdir(parents=True, exist_ok=True)
     legacy_job_file = u100_dir / "legacy_job.jpg"
     legacy_job_file.write_bytes(b"legacy1")
     d_exp = await db.create_meal_draft(
@@ -208,9 +209,12 @@ async def test_legacy_media_cleanup_preserved_on_job_delete_data_and_revoke(
     assert await db.get_meal_draft(d_exp.id) is None
 
     # 2. /delete_data wipes user's media_cache/<uid>/
-    u201_dir = user_media_dir(settings.media_cache_dir, 201)
+    u201_dir = settings.media_cache_dir / "201"
+    u201_dir.mkdir(parents=True, exist_ok=True)
     (u201_dir / "legacy_deldata.jpg").write_bytes(b"legacy2")
-    monkeypatch.setattr("app.telegram.callbacks.revoke_google_token", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        "app.telegram.features.account.revoke_google_token", AsyncMock(return_value=True)
+    )
     await handle_callback_query(
         SimpleNamespace(
             effective_user=SimpleNamespace(id=201),
@@ -228,7 +232,8 @@ async def test_legacy_media_cleanup_preserved_on_job_delete_data_and_revoke(
     assert not u201_dir.exists()
 
     # 3. /revoke wipes target member's media_cache/<uid>/
-    u202_dir = user_media_dir(settings.media_cache_dir, 202)
+    u202_dir = settings.media_cache_dir / "202"
+    u202_dir.mkdir(parents=True, exist_ok=True)
     (u202_dir / "legacy_revoke.jpg").write_bytes(b"legacy3")
     await cmd_revoke(
         SimpleNamespace(
@@ -266,7 +271,7 @@ async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserv
         batch_delete=AsyncMock(),
     )
     monkeypatch.setattr(
-        "app.telegram.callbacks.get_today_meal_context",
+        "app.telegram.features.meals.get_today_meal_context",
         AsyncMock(return_value=None),
     )
     ctx = SimpleNamespace(

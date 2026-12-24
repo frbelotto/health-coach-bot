@@ -1,3 +1,5 @@
+"""Admin commands and callbacks: /invite, /users, /revoke, and /announce."""
+
 from __future__ import annotations
 
 import html
@@ -5,80 +7,56 @@ import logging
 import re
 import uuid
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from telegram import BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from app.config import Settings
-from app.db import Database
+from app.db import Database, UserRecord
 from app.i18n.invite_guide import InviteGuideService
 from app.i18n.service import normalize_language_code
-from app.oauth_server import revoke_google_token
-from app.telegram.auth import (
-    INVITE_START_PREFIX as INVITE_START_PREFIX,
+from app.telegram.announcements import (
+    ADMIN_ANNOUNCE_DRAFTS_KEY,
+    ADMIN_ANNOUNCE_MAX_LENGTH,
+    ADMIN_ANNOUNCE_STATES_KEY,
+    AdminAnnouncementDraft,
+    broadcast_admin_announcement,
+    classify_announce_recipients,
+    get_announce_queue_status,
 )
 from app.telegram.auth import (
-    extract_invite_token as extract_invite_token,
-)
-from app.telegram.auth import (
-    get_authorized_user as get_authorized_user,
-)
-from app.telegram.auth import (
-    is_admin as is_admin,
-)
-from app.telegram.auth import (
-    sync_user_commands as sync_user_commands,
+    INVITE_START_PREFIX,
+    format_tg_identity,
+    is_admin,
+    require_admin_message,
 )
 from app.telegram.concurrency import get_user_locks
-from app.telegram.media import (
-    cleanup_media_files as _cleanup_media_files,
+from app.telegram.deps import I18nLike
+from app.telegram.features.account import offboard_user
+from app.telegram.messaging import (
+    answer_callback_safe,
+    edit_query_message_safe,
+    reply_html_safe,
 )
-from app.telegram.media import (
-    cleanup_user_media_dir as _cleanup_user_media_dir,
+from app.telegram.state import (
+    ANNOUNCE_STATE_TTL,
+    clear_conflicting_text_states,
+    get_ephemeral_state,
+    pop_ephemeral_state,
+    set_ephemeral_state,
 )
-from app.telegram.messaging import split_telegram_text
-
-if TYPE_CHECKING:
-    from app.i18n.service import I18nService
-    from app.telegram.retry_queue import RetryQueueService
 
 logger = logging.getLogger(__name__)
-
-
-def _format_tg_identity(
-    *,
-    telegram_user_id: int,
-    display_name: str | None,
-    username: str | None,
-) -> str:
-    """Format an escaped Telegram user identity string for HTML admin messages."""
-    parts: list[str] = []
-    if display_name:
-        parts.append(f"<b>{html.escape(display_name)}</b>")
-    if username:
-        parts.append(f"@{html.escape(username)}")
-    parts.append(f"(<code>{telegram_user_id}</code>)")
-    return " ".join(parts)
+_PROCESSING_ANNOUNCE_SENTINEL = object()
 
 
 def _parse_invite_args(args: list[str] | None) -> tuple[str, str | None, bool]:
-    """Parse optional ``--lang <locale>`` and ``--no-guide`` flags alongside invite label.
-
-    Intent:
-        Allow admins to override the onboarding guide locale or suppress PDF
-        attachment while keeping free-text invite labels ergonomic.
-
-    Constraints:
-        - Raises ``ValueError`` if ``--lang`` is missing a locale or receives an
-          invalid language code.
-        - Truncates labels to 64 characters.
-    """
+    """Parse optional ``--lang <locale>`` and ``--no-guide`` flags alongside invite label."""
     if not args:
         return "", None, True
-
     requested_lang: str | None = None
     attach_guide = True
     label_parts: list[str] = []
@@ -93,26 +71,18 @@ def _parse_invite_args(args: list[str] | None) -> tuple[str, str | None, bool]:
             idx += 1
             requested_lang = normalize_language_code(args[idx])
         elif token.startswith("--lang="):
-            raw_lang = token.removeprefix("--lang=")
-            requested_lang = normalize_language_code(raw_lang)
+            requested_lang = normalize_language_code(token.removeprefix("--lang="))
         else:
             label_parts.append(token)
         idx += 1
-
-    label = " ".join(label_parts).strip()[:64]
-    return label, requested_lang, attach_guide
+    return " ".join(label_parts).strip()[:64], requested_lang, attach_guide
 
 
 def _resolve_invite_guide_service(
     context: ContextTypes.DEFAULT_TYPE,
     settings: Settings,
 ) -> InviteGuideService:
-    """Return shared ``InviteGuideService`` from ``bot_data``, creating one lazily if omitted.
-
-    Intent:
-        Share the in-memory localized guide cache and per-language locks across
-        ``/invite`` calls while supporting lightweight test contexts.
-    """
+    """Return shared ``InviteGuideService`` from ``bot_data``, creating one lazily if omitted."""
     bot_data = getattr(context, "bot_data", None)
     if isinstance(bot_data, dict):
         existing = bot_data.get("invite_guide")
@@ -125,16 +95,7 @@ def _resolve_invite_guide_service(
 
 
 def _format_invite_guide_notice(*, target_locale: str, reason: str, fallback_sent: bool) -> str:
-    """Format an admin-only notice for English fallback or guide delivery failure.
-
-    Intent:
-        Alert the admin separately whenever Message 2 falls back to English or
-        fails to render/deliver, keeping Message 2 completely clean.
-
-    Constraints:
-        - Escapes all dynamic inputs for Telegram HTML safety.
-        - Must never include API keys, invite tokens, or raw provider payloads.
-    """
+    """Format an admin-only notice for English fallback or guide delivery failure."""
     safe_locale = html.escape(target_locale)
     safe_reason = html.escape(reason)
     if fallback_sent:
@@ -161,115 +122,13 @@ async def _reply_admin_notice(message: Any, text_html: str) -> None:
         logger.warning("Failed to send admin notice for invite guide: %s", exc.__class__.__name__)
 
 
-async def handle_invite_redemption(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    raw_token: str,
-) -> bool:
-    """Redeem an invite deep-link token. Returns True if the update was handled as an invite."""
-    tg_user = update.effective_user
-    if not tg_user or not update.message:
-        return False
-
-    settings: Settings = context.bot_data["settings"]
-    db: Database = context.bot_data["db"]
-    i18n: I18nService = context.bot_data["i18n"]
-
-    display_name = (
-        " ".join(
-            part
-            for part in (
-                getattr(tg_user, "first_name", None),
-                getattr(tg_user, "last_name", None),
-            )
-            if part
-        ).strip()
-        or None
-    )
-    username = getattr(tg_user, "username", None)
-    status, invite = await db.redeem_invite_token(
-        raw_token,
-        telegram_user_id=tg_user.id,
-        username=username,
-        display_name=display_name,
-        max_users=settings.max_users,
-    )
-
-    if status == "already_member":
-        return False
-
-    if status == "ok":
-        bot = getattr(context, "bot", None)
-        if bot is not None:
-            await sync_user_commands(bot, tg_user.id, is_admin_user=False, i18n=i18n)
-            if settings.admin_telegram_user_id > 0:
-                total_users = await db.count_users()
-                identity = _format_tg_identity(
-                    telegram_user_id=tg_user.id,
-                    display_name=display_name,
-                    username=username,
-                )
-                label_line = (
-                    f"\n🏷️ <b>Label:</b> {html.escape(invite.label)}"
-                    if invite and invite.label
-                    else ""
-                )
-                try:
-                    await bot.send_message(
-                        chat_id=settings.admin_telegram_user_id,
-                        text=(
-                            "🎉 <b>New user joined via invite</b>\n"
-                            f"👤 {identity}"
-                            f"{label_line}\n"
-                            f"👥 <b>Capacity:</b> {total_users}/{settings.max_users}"
-                        ),
-                        parse_mode="HTML",
-                    )
-                except Exception as exc:
-                    logger.warning("Failed to notify admin about invite redemption: %s", exc)
-
-        await update.message.reply_html(
-            "✅ <b>Invite accepted!</b> Welcome to Mini Health Coach.\n\n"
-            "Send any message or command to continue setup."
-        )
-        return True
-
-    if status == "limit_reached":
-        await update.message.reply_text(
-            "⚠️ User capacity has been reached. Please contact the administrator."
-        )
-        return True
-
-    # Uniform message for invalid, expired, or already-used tokens (prevents token oracle)
-    await update.message.reply_text(
-        "⚠️ This invite link is invalid, expired, or has already been used. "
-        "Please request a new invite from the administrator."
-    )
-    return True
-
-
 async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin-only: generate a single-use invite deep-link and forwardable onboarding guide.
-
-    Intent:
-        Issue an invite token within ``max_users`` capacity and deliver an
-        admin summary followed by a clean, forwardable localized HTML guide,
-        alerting the admin separately whenever English fallback or guide
-        delivery failure occurs.
-
-    Constraints:
-        - Guide translation or delivery failures must be logged and never abort
-          delivery of the primary invite link.
-        - Message 2 (the forwardable guide) must never contain admin notices or
-          internal metadata; fallback alerts go in a separate Message 3.
-    """
-    settings: Settings = context.bot_data["settings"]
-    db: Database = context.bot_data["db"]
-    user = await get_authorized_user(update, db)
-    if not is_admin(user, settings) or not update.message:
+    """Admin-only: generate a single-use invite deep-link and forwardable onboarding guide."""
+    auth = await require_admin_message(update, context)
+    if auth is None or not update.message:
         return
+    user, settings, db = auth
 
-    assert user is not None
     try:
         label, requested_lang, attach_guide = _parse_invite_args(getattr(context, "args", None))
     except ValueError:
@@ -294,7 +153,6 @@ async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         label=label,
         ttl_days=settings.invite_ttl_days,
     )
-
     bot = context.bot
     bot_username = getattr(bot, "username", None)
     if not bot_username and hasattr(bot, "get_me"):
@@ -336,8 +194,8 @@ async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         ):
             try:
                 await chat.send_action(ChatAction.TYPING)
-            except TelegramError:
-                pass
+            except TelegramError as exc:
+                logger.debug("Ignoring typing error during /invite guide rendering: %s", exc)
 
         try:
             guide = await invite_guide.render_invite_guide(
@@ -377,11 +235,10 @@ async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin-only: list authorized users and pending invite count."""
-    settings: Settings = context.bot_data["settings"]
-    db: Database = context.bot_data["db"]
-    user = await get_authorized_user(update, db)
-    if not is_admin(user, settings) or not update.message:
+    auth = await require_admin_message(update, context)
+    if auth is None or not update.message:
         return
+    _user, settings, db = auth
 
     users = await db.list_users()
     pending_invites = await db.count_pending_invites()
@@ -390,10 +247,9 @@ async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"🎟️ <b>Pending invites:</b> {pending_invites}",
         "",
     ]
-
     for item in users:
         role_badge = "🛡️ Admin" if item.role == "admin" else "👤 Member"
-        identity = _format_tg_identity(
+        identity = format_tg_identity(
             telegram_user_id=item.telegram_user_id,
             display_name=item.display_name,
             username=item.username,
@@ -406,17 +262,27 @@ async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         lines.append(f"• {role_badge} — {identity}\n  🌐 {lang_tz}")
 
     lines.append("\n<i>To remove a member:</i> <code>/revoke &lt;telegram_user_id&gt;</code>")
-    for chunk in split_telegram_text("\n".join(lines)):
-        await update.message.reply_html(chunk)
+    chunks: list[str] = []
+    current = ""
+    for line in lines:
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > 4096 and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    for chunk in chunks:
+        await reply_html_safe(update.message, chunk)
 
 
 async def cmd_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin-only: revoke a member's access and purge all their data."""
-    settings: Settings = context.bot_data["settings"]
-    db: Database = context.bot_data["db"]
-    user = await get_authorized_user(update, db)
-    if not is_admin(user, settings) or not update.message:
+    auth = await require_admin_message(update, context)
+    if auth is None or not update.message:
         return
+    user, settings, db = auth
 
     if not context.args or len(context.args) != 1:
         await update.message.reply_html("Usage: <code>/revoke &lt;telegram_user_id&gt;</code>")
@@ -443,48 +309,18 @@ async def cmd_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     user_locks = get_user_locks(getattr(context, "bot_data", None))
     async with user_locks.acquire(target_id):
-        retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
-        cancelled_tasks = retry_queue.cancel_all_for_user(target_id) if retry_queue else 0
-
-        target_tokens = await db.get_oauth_tokens(target_id)
-        if target_tokens is not None:
-            await revoke_google_token(target_tokens.refresh_token or target_tokens.access_token)
-
-        deleted, media_paths = await db.delete_user_completely(target_id)
-        if media_paths:
-            _cleanup_media_files(media_paths, settings.media_cache_dir)
-        _cleanup_user_media_dir(settings.media_cache_dir, target_id)
-
-        bot = getattr(context, "bot", None)
-        if bot is not None and hasattr(bot, "delete_my_commands"):
-            try:
-                await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=target_id))
-            except Exception as exc:
-                logger.warning(
-                    "Failed to clear BotCommandScopeChat for revoked user %s: %s", target_id, exc
-                )
-
-        bot_data = getattr(context, "bot_data", None)
-        if isinstance(bot_data, dict):
-            for state_key in (
-                "weekly_time_states",
-                "onboarding_states",
-                "llm_setup_states",
-                "lang_tz_states",
-                "custom_persona_states",
-                "admin_announce_states",
-                "barcode_pending",
-                "synced_command_hashes",
-            ):
-                state_map = bot_data.get(state_key)
-                if isinstance(state_map, dict):
-                    state_map.pop(target_id, None)
-
+        deleted, cancelled_tasks, media_paths = await offboard_user(
+            user_id=target_id,
+            context=context,
+            db=db,
+            settings=settings,
+            preserve_admin_role=False,
+        )
     user_locks.discard(target_id)
 
     logger.info(
         "Admin %s revoked user %s (deleted=%s, cancelled_retries=%s, removed_media=%s)",
-        user.telegram_user_id if user else settings.admin_telegram_user_id,
+        user.telegram_user_id,
         target_id,
         deleted,
         cancelled_tasks,
@@ -503,19 +339,7 @@ async def build_announce_preview_and_keyboard(
     raw_text: str,
     now_utc: datetime | None = None,
 ) -> tuple[str, InlineKeyboardMarkup | None]:
-    """Create an ephemeral admin broadcast draft and render an instant confirmation preview.
-
-    Intent:
-        Let the admin verify exact wording, recipient count, and target locales
-        with zero LLM calls before confirming broadcast translation/delivery.
-    """
-    from app.telegram.announcements import (
-        ADMIN_ANNOUNCE_DRAFTS_KEY,
-        ADMIN_ANNOUNCE_MAX_LENGTH,
-        AdminAnnouncementDraft,
-        classify_announce_recipients,
-    )
-
+    """Create an ephemeral admin broadcast draft and render an instant confirmation preview."""
     if len(raw_text) > ADMIN_ANNOUNCE_MAX_LENGTH:
         i18n = context.bot_data.get("i18n")
         if i18n is not None and hasattr(i18n, "msg"):
@@ -597,29 +421,16 @@ async def build_announce_preview_and_keyboard(
 
 
 async def cmd_announce(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin-only: preview and broadcast operational notices or inspect queue status.
-
-    Intent:
-        Provide an explicit preview-and-confirm workflow for manual admin
-        announcements with business-hours queueing and 24h anti-spam cooldown,
-        plus ``/announce status``.
-
-    Constraints:
-        - Strictly restricted to ``is_admin(user, settings)``.
-    """
-    settings: Settings = context.bot_data["settings"]
-    db: Database = context.bot_data["db"]
-    user = await get_authorized_user(update, db)
-    if not is_admin(user, settings) or not update.message:
+    """Admin-only: preview and broadcast operational notices or inspect queue status."""
+    auth = await require_admin_message(update, context)
+    if auth is None or not update.message:
         return
+    user, _settings, db = auth
 
-    assert user is not None
     raw_full = (update.message.text or "").strip()
     trailing = re.sub(r"^/announce(?:@\w+)?\s*", "", raw_full, count=1, flags=re.IGNORECASE).strip()
 
     if trailing.lower() == "status":
-        from app.telegram.announcements import get_announce_queue_status
-
         status = await get_announce_queue_status(db, admin_user_id=user.telegram_user_id)
         await update.message.reply_html(
             "📊 <b>Admin /announce Status</b>\n\n"
@@ -631,27 +442,129 @@ async def cmd_announce(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
-    from app.telegram.announcements import ADMIN_ANNOUNCE_STATES_KEY
+    async with get_user_locks(context.bot_data).acquire(user.telegram_user_id):
+        announce_states: dict[int, Any] = context.bot_data.setdefault(ADMIN_ANNOUNCE_STATES_KEY, {})
+        if not trailing:
+            clear_conflicting_text_states(
+                context.bot_data, user.telegram_user_id, keep=ADMIN_ANNOUNCE_STATES_KEY
+            )
+            set_ephemeral_state(
+                announce_states, user.telegram_user_id, True, ttl=ANNOUNCE_STATE_TTL
+            )
+            await update.message.reply_html(
+                "📢 <b>New Admin Announcement</b>\n\n"
+                "Send the announcement text now (it will be translated per recipient locale after you confirm), "
+                "or send <code>/cancel</code>."
+            )
+            return
 
-    announce_states: dict[int, bool] = context.bot_data.setdefault(ADMIN_ANNOUNCE_STATES_KEY, {})
-    if not trailing:
-        for state_key in ("custom_persona_states", "weekly_time_states", "llm_setup_states"):
-            state_map = context.bot_data.get(state_key)
-            if isinstance(state_map, dict):
-                state_map.pop(user.telegram_user_id, None)
-        announce_states[user.telegram_user_id] = True
-        await update.message.reply_html(
-            "📢 <b>New Admin Announcement</b>\n\n"
-            "Send the announcement text now (it will be translated per recipient locale after you confirm), "
-            "or send <code>/cancel</code>."
+        announce_states.pop(user.telegram_user_id, None)
+        preview_html, keyboard = await build_announce_preview_and_keyboard(
+            context=context,
+            db=db,
+            admin_user_id=user.telegram_user_id,
+            raw_text=trailing,
+        )
+    await update.message.reply_html(preview_html, reply_markup=keyboard)
+
+
+async def handle_announce_callback(
+    *,
+    context: ContextTypes.DEFAULT_TYPE,
+    query: Any,
+    target: str,
+    active_user: UserRecord,
+    settings: Settings,
+    db: Database,
+    i18n: I18nLike,
+) -> None:
+    """Handle ``ann:confirm:<id>`` and ``ann:cancel:<id>`` callbacks."""
+    if not is_admin(active_user, settings):
+        await edit_query_message_safe(query, text=i18n.msg("callbacks.unauthorized"))
+        return
+    user_id = active_user.telegram_user_id
+    sub_action, _, draft_id = target.partition(":")
+    drafts: dict[str, Any] = context.bot_data.setdefault(ADMIN_ANNOUNCE_DRAFTS_KEY, {})
+    existing_draft = drafts.get(draft_id)
+    if existing_draft is _PROCESSING_ANNOUNCE_SENTINEL:
+        await answer_callback_safe(query)
+        return
+    draft: AdminAnnouncementDraft | None = drafts.pop(draft_id, None)
+    if sub_action == "cancel":
+        await edit_query_message_safe(
+            query, text="❌ Admin broadcast cancelled.", reply_markup=None
         )
         return
-
-    announce_states.pop(user.telegram_user_id, None)
-    preview_html, keyboard = await build_announce_preview_and_keyboard(
-        context=context,
-        db=db,
-        admin_user_id=user.telegram_user_id,
-        raw_text=trailing,
+    if sub_action != "confirm":
+        return
+    if draft is None or draft.admin_user_id != user_id or draft.is_expired:
+        await edit_query_message_safe(
+            query,
+            text="⏳ This broadcast preview has expired. Run /announce again.",
+            reply_markup=None,
+        )
+        return
+    drafts[draft_id] = _PROCESSING_ANNOUNCE_SENTINEL
+    try:
+        await edit_query_message_safe(
+            query,
+            text="⏳ Translating and delivering announcement...",
+            reply_markup=None,
+        )
+        stats = await broadcast_admin_announcement(
+            context.bot,
+            db,
+            admin_user_id=user_id,
+            raw_text=draft.raw_text,
+            bot_data=context.bot_data,
+        )
+    finally:
+        if drafts.get(draft_id) is _PROCESSING_ANNOUNCE_SENTINEL:
+            drafts.pop(draft_id, None)
+    loc_info = ""
+    if stats.translated_locales:
+        loc_info += "\n🌐 <b>Translated:</b> " + ", ".join(
+            f"<code>{html.escape(c)}</code>" for c in stats.translated_locales
+        )
+    if stats.fallback_locales:
+        loc_info += "\n📝 <b>Original text fallback:</b> " + ", ".join(
+            f"<code>{html.escape(c)}</code>" for c in stats.fallback_locales
+        )
+    await edit_query_message_safe(
+        query,
+        text=(
+            "📢 <b>Admin Broadcast Processed</b>\n\n"
+            f"• <b>Sent now:</b> {stats.sent}\n"
+            f"• <b>Queued for 09:00 local:</b> {stats.queued}\n"
+            f"• <b>Skipped (24h cooldown):</b> {stats.skipped_cooldown}\n"
+            f"• <b>Blocked/deactivated:</b> {stats.blocked}\n"
+            f"• <b>Failed:</b> {stats.failed}"
+            f"{loc_info}"
+        ),
+        parse_mode="HTML",
     )
-    await update.message.reply_html(preview_html, reply_markup=keyboard)
+
+
+async def handle_announce_text_capture(
+    *,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    settings: Settings,
+    db: Database,
+    user: UserRecord,
+    text: str,
+) -> bool:
+    """Capture admin announcement draft text when awaiting ``/announce`` input."""
+    assert update.message
+    user_id = user.telegram_user_id
+    announce_states = context.bot_data.get(ADMIN_ANNOUNCE_STATES_KEY)
+    if not isinstance(announce_states, dict) or not is_admin(user, settings):
+        return False
+    if get_ephemeral_state(announce_states, user_id) is None:
+        return False
+    pop_ephemeral_state(announce_states, user_id)
+    preview_html, keyboard = await build_announce_preview_and_keyboard(
+        context=context, db=db, admin_user_id=user_id, raw_text=text
+    )
+    await reply_html_safe(update.message, preview_html, reply_markup=keyboard)
+    return True

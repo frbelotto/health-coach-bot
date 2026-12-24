@@ -15,7 +15,7 @@ from app.db import Database
 from app.google_health.client import GoogleHealthClient
 from app.i18n.service import I18nService
 from app.telegram.jobs import check_oauth_expiry_job, register_jobs, weekly_summary_dispatcher_job
-from app.telegram.media import cleanup_user_media_dir, user_media_dir
+from app.telegram.media import cleanup_user_media_dir
 from app.telegram.retry_queue import RetryQueueService
 from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
@@ -108,7 +108,7 @@ async def test_multiuser_weekly_dispatcher_schedules_isolation_and_idempotency(
     )
 
     monkeypatch.setattr(
-        "app.telegram.jobs.get_health_range_summary",
+        "app.telegram.features.coach.get_health_range_summary",
         AsyncMock(return_value=SimpleNamespace()),
     )
 
@@ -117,7 +117,7 @@ async def test_multiuser_weekly_dispatcher_schedules_isolation_and_idempotency(
             raise RuntimeError("transient coach failure for 100")
         return f"Summary for {deps.telegram_user_id}"
 
-    monkeypatch.setattr("app.telegram.jobs.generate_weekly_summary_text", fake_generate)
+    monkeypatch.setattr("app.telegram.features.coach.generate_weekly_summary_text", fake_generate)
 
     sent_messages: list[tuple[int, str]] = []
 
@@ -184,14 +184,14 @@ async def test_oauth_expiry_alert_flag_controls_registration_and_execution(tmp_p
     job_queue_off = SimpleNamespace(run_repeating=lambda *a, **kw: None)
     calls_off: list[str] = []
     job_queue_off.run_repeating = lambda fn, **_kw: calls_off.append(fn.__name__)
-    register_jobs(SimpleNamespace(job_queue=job_queue_off), settings_off, i18n)
+    register_jobs(SimpleNamespace(job_queue=job_queue_off), settings_off)
     assert "check_oauth_expiry_job" not in calls_off
     assert "weekly_summary_dispatcher_job" in calls_off
 
     settings_on = _make_settings(tmp_path, expiry_alert=True)
     calls_on: list[str] = []
     job_queue_on = SimpleNamespace(run_repeating=lambda fn, **_kw: calls_on.append(fn.__name__))
-    register_jobs(SimpleNamespace(job_queue=job_queue_on), settings_on, i18n)
+    register_jobs(SimpleNamespace(job_queue=job_queue_on), settings_on)
     assert "check_oauth_expiry_job" in calls_on
 
 
@@ -199,8 +199,10 @@ async def test_oauth_expiry_alert_flag_controls_registration_and_execution(tmp_p
 async def test_user_media_dir_and_retry_invalid_key_message(tmp_path: Path) -> None:
     """Verify per-user media directory creation/cleanup and RetryQueue INVALID_API_KEY message."""
     cache_root = tmp_path / "media_cache"
-    u1_dir = user_media_dir(cache_root, 100)
-    u2_dir = user_media_dir(cache_root, 202)
+    u1_dir = cache_root / "100"
+    u2_dir = cache_root / "202"
+    u1_dir.mkdir(parents=True, exist_ok=True)
+    u2_dir.mkdir(parents=True, exist_ok=True)
     (u1_dir / "meal1.jpg").write_bytes(b"1")
     (u2_dir / "meal2.jpg").write_bytes(b"2")
 
@@ -279,8 +281,8 @@ async def test_weekly_summary_terminal_outcomes_and_active_retry_dedup(
             raise Forbidden("bot was blocked by the user")
         return SimpleNamespace(message_id=10)
 
-    monkeypatch.setattr("app.telegram.jobs.get_health_range_summary", fake_range)
-    monkeypatch.setattr("app.telegram.jobs.generate_weekly_summary_text", fake_generate)
+    monkeypatch.setattr("app.telegram.features.coach.get_health_range_summary", fake_range)
+    monkeypatch.setattr("app.telegram.features.coach.generate_weekly_summary_text", fake_generate)
 
     bot = SimpleNamespace(
         send_message=AsyncMock(side_effect=fake_send),
@@ -325,12 +327,12 @@ async def test_cleanup_stale_media_job_protects_inflight_and_isolates_errors(
     tmp_path: Path,
 ) -> None:
     """cleanup_stale_media_job protects in-flight drafts, isolates errors, and purges TTL state."""
-    from app.telegram.callbacks import (
+    from app.telegram.jobs import cleanup_stale_media_job
+    from app.telegram.retry_queue import RetryTask, RetryTaskStatus
+    from app.telegram.state import (
         IN_FLIGHT_DRAFT_IDS_KEY,
         WEEKLY_TIME_STATES_KEY,
     )
-    from app.telegram.jobs import cleanup_stale_media_job
-    from app.telegram.retry_queue import RetryTask, RetryTaskStatus
 
     settings = _make_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)

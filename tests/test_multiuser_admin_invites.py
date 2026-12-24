@@ -14,15 +14,14 @@ from app.config import Settings
 from app.db import Database
 from app.i18n.invite_guide import InviteGuideService
 from app.i18n.service import I18nService
-from app.telegram.admin import (
+from app.telegram.auth import extract_invite_token, sync_user_commands
+from app.telegram.features.account import cmd_start
+from app.telegram.features.admin import (
     cmd_invite,
     cmd_revoke,
     cmd_users,
-    extract_invite_token,
-    sync_user_commands,
 )
-from app.telegram.handlers import cmd_start
-from app.telegram.onboarding import handle_onboarding_message
+from app.telegram.features.onboarding import handle_onboarding_message
 from app.telegram.retry_queue import RetryQueueService
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
@@ -574,7 +573,7 @@ async def test_cmd_users_chunks_long_output_and_revoke_clears_synced_hashes(
     tmp_path: Path,
 ) -> None:
     """cmd_users splits output exceeding 4096 chars; cmd_revoke drops synced_command_hashes."""
-    from app.telegram.admin import cmd_revoke, cmd_users
+    from app.telegram.features.admin import cmd_revoke, cmd_users
 
     settings = _make_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
@@ -601,7 +600,9 @@ async def test_cmd_users_chunks_long_output_and_revoke_clears_synced_hashes(
     assert reply_html.await_count >= 2
     assert all(len(call.args[0]) <= 4096 for call in reply_html.await_args_list)
 
-    monkeypatch.setattr("app.telegram.admin.revoke_google_token", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        "app.telegram.features.account.revoke_google_token", AsyncMock(return_value=True)
+    )
     await cmd_revoke(
         SimpleNamespace(
             effective_user=SimpleNamespace(id=100),

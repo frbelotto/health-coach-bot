@@ -1,34 +1,12 @@
+"""Legacy media cache cleanup helpers with strict path-traversal guards."""
+
 from __future__ import annotations
 
 import logging
 import shutil
 from pathlib import Path
 
-from app.fs_utils import restrict_path_permissions
-
 logger = logging.getLogger(__name__)
-
-
-def user_media_dir(media_cache_dir: Path, telegram_user_id: int) -> Path:
-    """Return a validated per-user subdirectory inside media_cache_dir."""
-    if (
-        isinstance(telegram_user_id, bool)
-        or not isinstance(telegram_user_id, int)
-        or telegram_user_id <= 0
-    ):
-        raise ValueError("telegram_user_id must be a positive integer.")
-
-    resolved_root = media_cache_dir.resolve()
-    resolved_root.mkdir(parents=True, exist_ok=True)
-    restrict_path_permissions(resolved_root, 0o700)
-
-    target = (resolved_root / str(telegram_user_id)).resolve()
-    if target == resolved_root or not target.is_relative_to(resolved_root):
-        raise ValueError("Resolved user media directory escapes media_cache_dir.")
-
-    target.mkdir(parents=True, exist_ok=True)
-    restrict_path_permissions(target, 0o700)
-    return target
 
 
 def cleanup_user_media_dir(media_cache_dir: Path, telegram_user_id: int) -> None:

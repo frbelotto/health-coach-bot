@@ -13,7 +13,6 @@ from telegram.error import Forbidden, NetworkError, RetryAfter
 from app.config import Settings
 from app.db import Database
 from app.i18n.service import I18nService
-from app.telegram.admin import build_announce_preview_and_keyboard, cmd_announce
 from app.telegram.announcements import (
     broadcast_admin_announcement,
     dispatch_due_pending_announcements,
@@ -22,6 +21,7 @@ from app.telegram.announcements import (
     next_business_window_utc,
 )
 from app.telegram.callbacks import handle_callback_query
+from app.telegram.features.admin import build_announce_preview_and_keyboard, cmd_announce
 from app.telegram.handlers import handle_text
 from app.telegram.jobs import pending_announcement_dispatcher_job
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
@@ -403,8 +403,8 @@ async def test_announce_length_cap_bad_request_invalid_tz_and_extended_retry_aft
     """Enforce <=3500 cap, delete BadRequest/invalid-tz rows, and keep extended RetryAfter rows."""
     from telegram.error import BadRequest, RetryAfter
 
-    from app.telegram.admin import build_announce_preview_and_keyboard
     from app.telegram.announcements import ADMIN_ANNOUNCE_MAX_LENGTH
+    from app.telegram.features.admin import build_announce_preview_and_keyboard
 
     settings = _make_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)

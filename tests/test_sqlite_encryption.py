@@ -17,8 +17,8 @@ from app.config import Settings
 from app.db import Database, hash_oauth_state
 from app.i18n.service import I18nService
 from app.main import _handle_telegram_error
-from app.telegram.admin import cmd_invite, cmd_revoke, cmd_users
 from app.telegram.callbacks import handle_callback_query
+from app.telegram.features.admin import cmd_invite, cmd_revoke, cmd_users
 from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -776,7 +776,7 @@ async def test_end_to_end_features_and_log_hygiene_with_encrypted_db(
         message=SimpleNamespace(reply_html=invite_reply),
     )
     caplog.clear()
-    caplog.set_level(logging.INFO, logger="app.telegram.admin")
+    caplog.set_level(logging.INFO, logger="app.telegram.features.admin")
     await cmd_invite(invite_update, invite_ctx)
     assert "Sensitive Friend Label" not in caplog.text
     assert "has_label=True" in caplog.text

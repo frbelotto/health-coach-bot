@@ -108,7 +108,7 @@ def build_coach_deps(
     context: ContextTypes.DEFAULT_TYPE,
     user: UserRecord,
     llm_config: UserLLMConfig,
-    user_i18n: UserI18nView,
+    user_i18n: I18nLike,
     *,
     gh_client: GoogleHealthClient | ScopedGoogleHealthClient | None = None,
 ) -> CoachDeps:

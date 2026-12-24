@@ -14,7 +14,7 @@ from app.google_health.client import GoogleHealthAccountNotLinkedError, GoogleHe
 from app.i18n.service import I18nService
 from app.oauth_server import create_oauth_app, exchange_code_for_tokens
 from app.telegram.callbacks import handle_callback_query
-from app.telegram.handlers import cmd_auth, cmd_delete_data, cmd_disconnect
+from app.telegram.features.account import cmd_auth, cmd_delete_data, cmd_disconnect
 from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
 
@@ -202,7 +202,7 @@ async def test_privacy_consent_gate_and_disconnect(
         scope="scope1",
     )
     revoke_mock = AsyncMock(return_value=True)
-    monkeypatch.setattr("app.telegram.handlers.revoke_google_token", revoke_mock)
+    monkeypatch.setattr("app.telegram.features.account.revoke_google_token", revoke_mock)
     disc_reply = AsyncMock()
     await cmd_disconnect(
         SimpleNamespace(
@@ -239,7 +239,7 @@ async def test_delete_data_member_vs_admin(
         )
 
     revoke_mock = AsyncMock(return_value=True)
-    monkeypatch.setattr("app.telegram.callbacks.revoke_google_token", revoke_mock)
+    monkeypatch.setattr("app.telegram.features.account.revoke_google_token", revoke_mock)
     retry_queue = SimpleNamespace(cancel_all_for_user=lambda uid: 1)
     bot = SimpleNamespace(delete_my_commands=AsyncMock())
     i18n = I18nService(settings.i18n_locales_dir)

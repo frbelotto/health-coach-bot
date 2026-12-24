@@ -28,12 +28,14 @@ from app.i18n.translator import (
 )
 from app.oauth_server import create_oauth_app
 from app.telegram.callbacks import handle_callback_query
-from app.telegram.handlers import cmd_profile, cmd_today, handle_text
-from app.telegram.onboarding import (
-    get_user_onboarding_state,
+from app.telegram.features.coach import cmd_today
+from app.telegram.features.onboarding import (
     handle_onboarding_callback,
     handle_onboarding_message,
 )
+from app.telegram.features.profile import cmd_profile
+from app.telegram.handlers import handle_text
+from app.telegram.state import get_or_create_onboarding_state as get_user_onboarding_state
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 
@@ -66,7 +68,7 @@ async def test_3_step_onboarding_flow_and_unauthorized_gate(
     i18n = I18nService(settings.i18n_locales_dir)
 
     parse_mock = AsyncMock()
-    monkeypatch.setattr("app.telegram.onboarding.parse_onboarding_input", parse_mock)
+    monkeypatch.setattr("app.telegram.features.onboarding.parse_onboarding_input", parse_mock)
 
     # 1. Stranger is silently stopped
     unauth_reply = AsyncMock()
@@ -107,7 +109,7 @@ async def test_3_step_onboarding_flow_and_unauthorized_gate(
         missing_language=False,
         missing_timezone=False,
     )
-    state = get_user_onboarding_state(ctx, 555)
+    state = get_user_onboarding_state(ctx.bot_data, 555)
     state.stage = "awaiting_input"
     confirm_reply = AsyncMock()
     with pytest.raises(ApplicationHandlerStop):
@@ -488,7 +490,9 @@ async def test_today_deterministic_and_oauth_callback_localized(
     )
 
     sample = DailyHealthSummary(day=date(2026, 12, 6), calories_consumed_kcal=1800)
-    monkeypatch.setattr("app.telegram.handlers.get_daily_summary", AsyncMock(return_value=sample))
+    monkeypatch.setattr(
+        "app.telegram.features.coach.get_daily_summary", AsyncMock(return_value=sample)
+    )
     reply_html = AsyncMock()
     await cmd_today(
         SimpleNamespace(

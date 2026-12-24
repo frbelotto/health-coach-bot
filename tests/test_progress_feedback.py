@@ -18,9 +18,10 @@ from app.db import Database
 from app.google_health.models import DailyHealthSummary, WeeklyHealthSummary
 from app.i18n.service import I18nService
 from app.telegram.callbacks import handle_callback_query
-from app.telegram.handlers import _process_barcode_photo, cmd_today
+from app.telegram.features.coach import cmd_today
+from app.telegram.features.meals import _process_barcode_photo
+from app.telegram.features.onboarding import resolve_user_i18n
 from app.telegram.messaging import delete_message_safe
-from app.telegram.onboarding import resolve_user_i18n
 from app.telegram.progress import ProgressTracker, keep_typing
 from app.telegram.retry_queue import RetryQueueService
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
@@ -211,7 +212,7 @@ async def test_today_and_pure_barcode_use_typing_without_progress_bubble(
         await asyncio.sleep(0.01)
         return DailyHealthSummary(day=date(2026, 12, 15))
 
-    monkeypatch.setattr("app.telegram.handlers.get_daily_summary", slow_summary)
+    monkeypatch.setattr("app.telegram.features.coach.get_daily_summary", slow_summary)
     today_msg = SimpleNamespace(
         chat=SimpleNamespace(send_action=AsyncMock()),
         reply_html=AsyncMock(),
@@ -234,10 +235,10 @@ async def test_today_and_pure_barcode_use_typing_without_progress_bubble(
 
     bot.chat_actions.clear()
     monkeypatch.setattr(
-        "app.telegram.handlers.decode_barcode_async", AsyncMock(return_value="7891000100103")
+        "app.telegram.features.meals.decode_barcode_async", AsyncMock(return_value="7891000100103")
     )
     monkeypatch.setattr(
-        "app.telegram.handlers.fetch_openfoodfacts_product",
+        "app.telegram.features.meals.fetch_openfoodfacts_product",
         AsyncMock(
             return_value=BarcodeLookupResult(
                 status=BarcodeLookupStatus.FOUND,
@@ -338,7 +339,7 @@ async def test_prof_strategy_uses_progress_bubble_and_hands_off_on_503(
     retry_queue = RetryQueueService()
 
     monkeypatch.setattr(
-        "app.ai.coach.get_health_range_summary",
+        "app.telegram.features.coach.get_health_range_summary",
         AsyncMock(
             return_value=WeeklyHealthSummary(
                 start_date=date(2026, 11, 15), end_date=date(2026, 12, 15)
@@ -346,7 +347,7 @@ async def test_prof_strategy_uses_progress_bubble_and_hands_off_on_503(
         ),
     )
     monkeypatch.setattr(
-        "app.ai.coach.run_strategy_reality_check",
+        "app.telegram.features.coach.run_strategy_reality_check",
         AsyncMock(side_effect=ModelUnavailableError("m", "503")),
     )
 
@@ -449,14 +450,14 @@ async def test_retry_queue_forbidden_purges_and_ephemeral_ttl_helpers(tmp_path: 
     from pydantic_ai.exceptions import ModelUnavailableError
     from telegram.error import Forbidden
 
-    from app.telegram.callbacks import (
+    from app.telegram.media import cleanup_media_files
+    from app.telegram.retry_queue import RetryQueueService
+    from app.telegram.state import (
         WEEKLY_TIME_STATES_KEY,
         get_ephemeral_state,
         purge_expired_ephemeral_states,
         set_ephemeral_state,
     )
-    from app.telegram.media import cleanup_media_files
-    from app.telegram.retry_queue import RetryQueueService
 
     terminal_reasons: list[str] = []
 

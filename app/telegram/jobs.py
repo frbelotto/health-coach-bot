@@ -5,25 +5,22 @@ import html
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from telegram.error import Forbidden, RetryAfter, TelegramError
 from telegram.ext import ContextTypes
 
-from app.ai.coach import CoachDeps, generate_weekly_summary_text
 from app.ai.errors import AIErrorAction, classify_ai_error
-from app.ai.personas import CoachBehaviorConfig
 from app.config import Settings
 from app.db import Database, UserRecord
-from app.google_health.client import GoogleHealthAuthError, GoogleHealthClient
-from app.google_health.queries import get_health_range_summary
+from app.google_health.client import GoogleHealthClient
 from app.i18n.service import I18nService
 from app.oauth_server import build_authorization_url
 from app.telegram.announcements import (
     ANNOUNCEMENT_DISPATCH_INTERVAL_SECONDS,
     dispatch_due_pending_announcements,
 )
-from app.telegram.callbacks import IN_FLIGHT_DRAFT_IDS_KEY, purge_expired_ephemeral_states
+from app.telegram.features.coach import fetch_and_generate_weekly_summary
 from app.telegram.media import cleanup_media_files as _cleanup_media_files
 from app.telegram.messaging import (
     edit_message_safe,
@@ -31,6 +28,7 @@ from app.telegram.messaging import (
     send_message_safe,
 )
 from app.telegram.retry_queue import RetryQueueService
+from app.telegram.state import IN_FLIGHT_DRAFT_IDS_KEY, purge_expired_ephemeral_states
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +120,8 @@ async def check_oauth_expiry_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             google_url = await build_authorization_url(
                 settings, db, user.telegram_user_id, ttl_minutes=24 * 60
             )
-            await context.bot.send_message(
+            await send_message_safe(
+                context.bot,
                 chat_id=user.telegram_user_id,
                 text=user_i18n.msg(
                     "jobs.oauth_expiry_alert",
@@ -131,13 +130,14 @@ async def check_oauth_expiry_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 parse_mode="HTML",
                 disable_web_page_preview=True,
             )
-            await db.mark_oauth_expiry_alert_sent(user.telegram_user_id)
         except Forbidden:
             logger.info(
                 "Skipping OAuth expiry alert for blocked user %s; marking alert sent.",
                 user.telegram_user_id,
             )
             await db.mark_oauth_expiry_alert_sent(user.telegram_user_id)
+            await asyncio.sleep(0.05)
+            continue
         except RetryAfter as exc:
             seconds = parse_retry_after_seconds(exc.retry_after)
             logger.warning(
@@ -146,9 +146,20 @@ async def check_oauth_expiry_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 seconds,
             )
             await asyncio.sleep(min(max(seconds, 0.1), 30.0))
-        except Exception as exc:
+            continue
+        except TelegramError as exc:
             logger.warning(
                 "Failed to send OAuth expiry alert to user %s: %s",
+                user.telegram_user_id,
+                exc.__class__.__name__,
+            )
+            await asyncio.sleep(0.05)
+            continue
+        try:
+            await db.mark_oauth_expiry_alert_sent(user.telegram_user_id)
+        except Exception as exc:
+            logger.warning(
+                "Failed to persist OAuth expiry alert flag for user %s: %s",
                 user.telegram_user_id,
                 exc.__class__.__name__,
             )
@@ -181,32 +192,13 @@ async def _dispatch_weekly_summary_for_user(
             language_name=user.language_name,
             iana_timezone=user.iana_timezone,
         )
-        scoped_gh = (
-            gh_client.for_user(user.telegram_user_id, user_i18n.language_code)
-            if hasattr(gh_client, "for_user")
-            else gh_client
-        )
-        deps = CoachDeps(
-            settings=settings,
-            llm_config=llm_config,
-            db=db,
-            gh_client=scoped_gh,
-            telegram_user_id=user.telegram_user_id,
-            language=user_i18n.language_code,
-            tz=user_i18n.tz,
-            coach_config=CoachBehaviorConfig.from_user(user),
-        )
 
         async def _mark_done() -> None:
             await db.mark_weekly_summary_sent(user.telegram_user_id, week_key)
 
         async def _send_error_safe(text: str) -> None:
             try:
-                await send_message_safe(
-                    context.bot,
-                    chat_id=user.telegram_user_id,
-                    text=text,
-                )
+                await send_message_safe(context.bot, chat_id=user.telegram_user_id, text=text)
             except Forbidden:
                 logger.info(
                     "Bot blocked by user=%s while sending weekly summary notice.",
@@ -229,25 +221,18 @@ async def _dispatch_weekly_summary_for_user(
             await _mark_done()
 
         async def _run_weekly_summary(_is_retry: bool) -> None:
-            end_d = datetime.now(user_i18n.tz).date()
-            start_d = end_d - timedelta(days=6)
-            try:
-                weekly_summary = await get_health_range_summary(
-                    scoped_gh,
-                    start_date=start_d,
-                    end_date=end_d,
-                    tz=user_i18n.tz,
-                    include_meal_details=False,
-                    include_body_lookback=True,
-                )
-            except GoogleHealthAuthError as exc:
-                await _send_error_safe(f"🔐 {user_i18n.msg(f'auth_errors.{exc.error_key}')}")
+            summary_text, auth_exc = await fetch_and_generate_weekly_summary(
+                context=context,
+                user=user,
+                user_i18n=user_i18n,
+                llm_config=llm_config,
+                gh_client=gh_client,
+            )
+            if auth_exc is not None:
+                await _send_error_safe(f"🔐 {user_i18n.msg(f'auth_errors.{auth_exc.error_key}')}")
                 await _mark_done()
                 return
-
-            summary_text = await generate_weekly_summary_text(
-                deps, preloaded_summary=weekly_summary
-            )
+            assert summary_text is not None
             try:
                 sent = await send_message_safe(
                     context.bot,
@@ -315,7 +300,7 @@ async def weekly_summary_dispatcher_job(
             continue
         try:
             user_tz = ZoneInfo(user.iana_timezone)
-        except Exception:
+        except ZoneInfoNotFoundError, ValueError:
             logger.warning(
                 "Skipping weekly summary for user=%s: invalid timezone %r",
                 user.telegram_user_id,
@@ -390,7 +375,7 @@ async def pending_announcement_dispatcher_job(
     )
 
 
-def register_jobs(application, settings: Settings, i18n: I18nService) -> None:
+def register_jobs(application, settings: Settings) -> None:
     """Schedule media cleanup, multi-user weekly summary dispatcher, and optional OAuth expiry check."""
     job_queue = application.job_queue
     if not job_queue:

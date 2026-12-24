@@ -19,10 +19,12 @@ from app.google_health.client import GoogleHealthClient
 from app.google_health.models import DailyHealthSummary
 from app.i18n.service import I18nService
 from app.main import build_telegram_application
-from app.telegram.admin import cmd_revoke
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.concurrency import TELEGRAM_CONCURRENT_UPDATES, USER_LOCKS_KEY, UserLockManager
-from app.telegram.handlers import cmd_today, handle_photo, handle_text
+from app.telegram.features.admin import cmd_revoke
+from app.telegram.features.coach import cmd_today
+from app.telegram.features.meals import handle_photo
+from app.telegram.handlers import handle_text
 from app.telegram.retry_queue import RetryQueueService
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
@@ -154,10 +156,10 @@ async def test_cross_user_non_blocking_during_slow_llm(
     async def fake_coach(_deps: Any, *, text: str = "", **_kwargs: Any) -> str:
         return f"reply:{text}"
 
-    monkeypatch.setattr("app.telegram.handlers.classify_intent", fake_classify)
-    monkeypatch.setattr("app.telegram.handlers.run_coach_chat", fake_coach)
+    monkeypatch.setattr("app.telegram.features.meals.classify_intent", fake_classify)
+    monkeypatch.setattr("app.telegram.features.meals.run_coach_chat", fake_coach)
     monkeypatch.setattr(
-        "app.telegram.handlers.get_daily_summary",
+        "app.telegram.features.coach.get_daily_summary",
         AsyncMock(return_value=DailyHealthSummary(day=date(2026, 12, 15))),
     )
 
@@ -265,7 +267,7 @@ async def test_same_user_serialization_and_photo_lock_before_download(
         events.append(f"analyze_end:{caption_or_text}")
         return _sample_meal(caption_or_text or "meal"), "[]"
 
-    monkeypatch.setattr("app.telegram.handlers.analyze_new_meal", fake_analyze)
+    monkeypatch.setattr("app.telegram.features.meals.analyze_new_meal", fake_analyze)
 
     async def get_file_1() -> SimpleNamespace:
         events.append("download_1")

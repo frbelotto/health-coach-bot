@@ -18,12 +18,16 @@ from app.ai.providers import AllowedProvider, KeyValidationStatus, UserLLMConfig
 from app.config import Settings
 from app.db import Database, hash_invite_token
 from app.i18n.service import I18nService, normalize_language_code
-from app.telegram.admin import cmd_invite, cmd_revoke, cmd_users
 from app.telegram.callbacks import handle_callback_query
+from app.telegram.features.account import cmd_start
+from app.telegram.features.admin import cmd_invite, cmd_revoke, cmd_users
+from app.telegram.features.coach import cmd_today
+from app.telegram.features.llm_setup import handle_llm_callback, handle_llm_text_input
+from app.telegram.features.onboarding import handle_onboarding_message
+from app.telegram.features.profile import cmd_profile
 from app.telegram.formatters import format_profile
-from app.telegram.handlers import cmd_profile, cmd_start, cmd_today, handle_text
-from app.telegram.llm_setup import handle_llm_callback, handle_llm_text_input
-from app.telegram.onboarding import get_user_onboarding_state, handle_onboarding_message
+from app.telegram.handlers import handle_text
+from app.telegram.state import get_or_create_onboarding_state as get_user_onboarding_state
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 
@@ -644,7 +648,7 @@ async def test_byok_key_encrypted_at_rest_deleted_from_chat_and_never_logged(
     bad_key = "AIzaInvalidSecretKey9999"
     bad_del = AsyncMock()
     monkeypatch.setattr(
-        "app.telegram.llm_setup.validate_provider_api_key",
+        "app.telegram.features.llm_setup.validate_provider_api_key",
         AsyncMock(
             return_value=SimpleNamespace(status=KeyValidationStatus.INVALID_KEY, detail="401")
         ),
@@ -669,7 +673,7 @@ async def test_byok_key_encrypted_at_rest_deleted_from_chat_and_never_logged(
     good_key = "AIzaValidSecretKey888877"
     good_del = AsyncMock()
     monkeypatch.setattr(
-        "app.telegram.llm_setup.validate_provider_api_key",
+        "app.telegram.features.llm_setup.validate_provider_api_key",
         AsyncMock(return_value=SimpleNamespace(status=KeyValidationStatus.VALID, detail="")),
     )
     await handle_llm_text_input(
@@ -812,8 +816,8 @@ async def test_cross_user_profile_and_onboarding_callbacks_are_isolated(tmp_path
     assert user_202.weekly_summary_hour == 11
 
     # User 202's onboarding state is isolated from User 100
-    state_100 = get_user_onboarding_state(ctx, 100)
-    state_202 = get_user_onboarding_state(ctx, 202)
+    state_100 = get_user_onboarding_state(ctx.bot_data, 100)
+    state_202 = get_user_onboarding_state(ctx.bot_data, 202)
     state_100.stage = "awaiting_confirmation"
     state_100.language_code = "pt-BR"
     assert state_202.stage == "idle"
@@ -924,7 +928,7 @@ async def test_revoke_triggers_google_token_revocation(
     tmp_path: Path,
 ) -> None:
     """Verify admin /revoke revokes the target member's Google OAuth token before DB purge."""
-    from app.telegram.admin import cmd_revoke
+    from app.telegram.features.admin import cmd_revoke
 
     settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
@@ -943,7 +947,7 @@ async def test_revoke_triggers_google_token_revocation(
     )
 
     revoke_mock = AsyncMock(return_value=True)
-    monkeypatch.setattr("app.telegram.admin.revoke_google_token", revoke_mock)
+    monkeypatch.setattr("app.telegram.features.account.revoke_google_token", revoke_mock)
 
     reply_html = AsyncMock()
     ctx = SimpleNamespace(
@@ -968,21 +972,24 @@ async def test_revoke_triggers_google_token_revocation(
 # ---------------------------------------------------------------------------
 
 
-def test_user_media_dir_rejects_invalid_ids_and_preserves_siblings(tmp_path: Path) -> None:
-    """Verify user_media_dir rejects invalid IDs and cleanup_user_media_dir never touches siblings."""
-    from app.telegram.media import cleanup_user_media_dir, user_media_dir
+def test_cleanup_user_media_dir_rejects_invalid_ids_and_preserves_siblings(tmp_path: Path) -> None:
+    """Verify cleanup_user_media_dir ignores invalid IDs and never touches siblings."""
+    from app.telegram.media import cleanup_user_media_dir
 
     cache_root = tmp_path / "media_cache"
-    for bad_id in (0, -1, -999, True, "../etc"):
-        with pytest.raises(ValueError):
-            user_media_dir(cache_root, bad_id)  # type: ignore[arg-type]
-
-    u100 = user_media_dir(cache_root, 100)
-    u202 = user_media_dir(cache_root, 202)
+    u100 = cache_root / "100"
+    u202 = cache_root / "202"
+    u100.mkdir(parents=True, exist_ok=True)
+    u202.mkdir(parents=True, exist_ok=True)
     (u100 / "secret.jpg").write_bytes(b"u100")
     (u202 / "secret.jpg").write_bytes(b"u202")
 
-    cleanup_user_media_dir(cache_root, -1)
+    for bad_id in (0, -1, -999, True, "../etc"):
+        cleanup_user_media_dir(cache_root, bad_id)  # type: ignore[arg-type]
+
+    assert (u100 / "secret.jpg").exists()
+    assert (u202 / "secret.jpg").exists()
+
     cleanup_user_media_dir(cache_root, 202)
     assert (u100 / "secret.jpg").exists()
     assert not u202.exists()
@@ -995,8 +1002,7 @@ async def test_revoke_and_delete_data_cancel_only_target_user_retries_and_media(
 ) -> None:
     """Verify /revoke cancels target's retries and wipes their media dir without touching admin."""
     from app.ai.errors import ModelUnavailableError
-    from app.telegram.admin import cmd_revoke
-    from app.telegram.media import user_media_dir
+    from app.telegram.features.admin import cmd_revoke
     from app.telegram.retry_queue import RetryQueueService
 
     settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
@@ -1006,8 +1012,10 @@ async def test_revoke_and_delete_data_cancel_only_target_user_retries_and_media(
     raw_tok, _ = await db.create_invite_token(created_by=100, label="member")
     await db.redeem_invite_token(raw_tok, telegram_user_id=202, username="member")
 
-    u100_dir = user_media_dir(settings.media_cache_dir, 100)
-    u202_dir = user_media_dir(settings.media_cache_dir, 202)
+    u100_dir = settings.media_cache_dir / "100"
+    u202_dir = settings.media_cache_dir / "202"
+    u100_dir.mkdir(parents=True, exist_ok=True)
+    u202_dir.mkdir(parents=True, exist_ok=True)
     (u100_dir / "keep.jpg").write_bytes(b"keep")
     (u202_dir / "wipe.jpg").write_bytes(b"wipe")
 
@@ -1031,7 +1039,9 @@ async def test_revoke_and_delete_data_cancel_only_target_user_retries_and_media(
     assert rq.active_count_for_user(100) == 1
     assert rq.active_count_for_user(202) == 1
 
-    monkeypatch.setattr("app.telegram.admin.revoke_google_token", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        "app.telegram.features.account.revoke_google_token", AsyncMock(return_value=True)
+    )
     await cmd_revoke(
         SimpleNamespace(
             effective_user=SimpleNamespace(id=100),
@@ -1080,7 +1090,7 @@ async def test_llm_setup_rejects_slash_commands_and_warns_on_delete_failure(
     probe_mock = AsyncMock(
         return_value=SimpleNamespace(status=KeyValidationStatus.INVALID_KEY, detail="401")
     )
-    monkeypatch.setattr("app.telegram.llm_setup.validate_provider_api_key", probe_mock)
+    monkeypatch.setattr("app.telegram.features.llm_setup.validate_provider_api_key", probe_mock)
 
     slash_del = AsyncMock()
     slash_reply = AsyncMock()

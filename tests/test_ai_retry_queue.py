@@ -42,7 +42,9 @@ from app.i18n.service import (
     _is_valid_telegram_html,
 )
 from app.telegram.callbacks import handle_callback_query
-from app.telegram.handlers import cmd_summary, handle_photo, handle_text
+from app.telegram.features.coach import cmd_summary
+from app.telegram.features.meals import handle_photo
+from app.telegram.handlers import handle_text
 from app.telegram.jobs import cleanup_stale_media_job, weekly_summary_dispatcher_job
 from app.telegram.retry_queue import RetryQueueService, RetryTaskStatus
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
@@ -232,7 +234,7 @@ async def test_text_auto_retry_backoff_no_spam_and_resolved_reply(
 ) -> None:
     """503 schedules progressive backoff without intermediate spam and replies to original message on recovery."""
     monkeypatch.setattr(
-        "app.telegram.handlers.classify_intent",
+        "app.telegram.features.meals.classify_intent",
         AsyncMock(
             side_effect=[
                 ModelUnavailableError("gemini-3.5-flash-lite", "503"),
@@ -242,7 +244,7 @@ async def test_text_auto_retry_backoff_no_spam_and_resolved_reply(
         ),
     )
     monkeypatch.setattr(
-        "app.telegram.handlers.run_coach_chat", AsyncMock(return_value="Drink more water!")
+        "app.telegram.features.meals.run_coach_chat", AsyncMock(return_value="Drink more water!")
     )
 
     await handle_text(_text_update("How much water?", message_id=77), env_bundle.ctx)
@@ -291,8 +293,8 @@ async def test_two_step_resolved_intent_and_original_timestamp_preserved(
             raise ModelUnavailableError("m", "503")
         return _sample_meal("Oatmeal"), "[]"
 
-    monkeypatch.setattr("app.telegram.handlers.classify_intent", router_spy)
-    monkeypatch.setattr("app.telegram.handlers.analyze_new_meal", fake_analyze)
+    monkeypatch.setattr("app.telegram.features.meals.classify_intent", router_spy)
+    monkeypatch.setattr("app.telegram.features.meals.analyze_new_meal", fake_analyze)
 
     await handle_text(_text_update("I ate oatmeal", message_id=88), env_bundle.ctx)
     await env_bundle.job_queue.jobs[0].callback(env_bundle.ctx)
@@ -319,7 +321,7 @@ async def test_photo_expire_previous_false_and_barcode_scaling_retry(
             (_sample_meal("Scaled Yogurt"), "[]"),
         ]
     )
-    monkeypatch.setattr("app.telegram.handlers.analyze_new_meal", analyze_mock)
+    monkeypatch.setattr("app.telegram.features.meals.analyze_new_meal", analyze_mock)
 
     photo_update = SimpleNamespace(
         effective_user=SimpleNamespace(id=555),
@@ -368,9 +370,9 @@ async def test_photo_expire_previous_false_and_barcode_scaling_retry(
         )
     )
     monkeypatch.setattr(
-        "app.telegram.handlers.decode_barcode_async", AsyncMock(return_value="7891000100103")
+        "app.telegram.features.meals.decode_barcode_async", AsyncMock(return_value="7891000100103")
     )
-    monkeypatch.setattr("app.telegram.handlers.fetch_openfoodfacts_product", off_spy)
+    monkeypatch.setattr("app.telegram.features.meals.fetch_openfoodfacts_product", off_spy)
 
     barcode_update = SimpleNamespace(
         effective_user=SimpleNamespace(id=555),
@@ -405,7 +407,7 @@ async def test_refine_draft_protection_and_inactive_draft_cleanup(
         ttl_minutes=30,
     )
     monkeypatch.setattr(
-        "app.telegram.handlers.refine_meal",
+        "app.telegram.features.meals.refine_meal",
         AsyncMock(side_effect=ModelUnavailableError("m", "503")),
     )
     await handle_text(_text_update("only ate half", message_id=101), env_bundle.ctx)
@@ -434,7 +436,7 @@ async def test_quota_manual_retry_callback_and_exhaustion(
             *[ModelUnavailableError("m", "503")] * 6,
         ]
     )
-    monkeypatch.setattr("app.telegram.handlers.classify_intent", classify_mock)
+    monkeypatch.setattr("app.telegram.features.meals.classify_intent", classify_mock)
 
     await handle_text(_text_update("Analyze my sleep", message_id=201), env_bundle.ctx)
     assert len(env_bundle.job_queue.jobs) == 0
@@ -485,17 +487,19 @@ async def test_multi_user_limits_deduplication_ttl_and_cancel_all(
     """Verify per-user command deduplication, cap eviction, 24h TTL purge, and cancel_all_for_user."""
     sample_weekly = WeeklyHealthSummary(start_date=date(2026, 12, 1), end_date=date(2026, 12, 7))
     monkeypatch.setattr(
-        "app.telegram.handlers.get_health_range_summary", AsyncMock(return_value=sample_weekly)
+        "app.telegram.features.coach.get_health_range_summary",
+        AsyncMock(return_value=sample_weekly),
     )
     monkeypatch.setattr(
-        "app.telegram.jobs.get_health_range_summary", AsyncMock(return_value=sample_weekly)
+        "app.telegram.features.coach.get_health_range_summary",
+        AsyncMock(return_value=sample_weekly),
     )
     monkeypatch.setattr(
-        "app.telegram.handlers.generate_weekly_summary_text",
+        "app.telegram.features.coach.generate_weekly_summary_text",
         AsyncMock(side_effect=ModelUnavailableError("m", "503")),
     )
     monkeypatch.setattr(
-        "app.telegram.jobs.generate_weekly_summary_text",
+        "app.telegram.features.coach.generate_weekly_summary_text",
         AsyncMock(side_effect=ModelUnavailableError("m", "503")),
     )
 

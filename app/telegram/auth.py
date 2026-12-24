@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import logging
 import re
 from typing import TYPE_CHECKING, Any
@@ -125,3 +126,93 @@ async def sync_user_commands(
             exc,
         )
         return False
+
+
+def format_tg_identity(
+    *,
+    telegram_user_id: int,
+    display_name: str | None,
+    username: str | None,
+) -> str:
+    """Format an escaped Telegram user identity string for HTML admin messages."""
+    parts: list[str] = []
+    if display_name:
+        parts.append(f"<b>{html.escape(display_name)}</b>")
+    if username:
+        parts.append(f"@{html.escape(username)}")
+    parts.append(f"(<code>{telegram_user_id}</code>)")
+    return " ".join(parts)
+
+
+async def handle_invite_redemption(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    raw_token: str,
+) -> bool:
+    """Redeem an invite deep-link token. Returns True if the update was handled as an invite."""
+    tg_user = update.effective_user
+    if not tg_user or not update.message:
+        return False
+
+    settings: Settings = context.bot_data["settings"]
+    db: Database = context.bot_data["db"]
+    i18n: I18nService = context.bot_data["i18n"]
+
+    display_name = extract_display_name(tg_user)
+    username = getattr(tg_user, "username", None)
+    status, invite = await db.redeem_invite_token(
+        raw_token,
+        telegram_user_id=tg_user.id,
+        username=username,
+        display_name=display_name,
+        max_users=settings.max_users,
+    )
+    if status == "already_member":
+        return False
+
+    if status == "ok":
+        bot = getattr(context, "bot", None)
+        if bot is not None:
+            await sync_user_commands(bot, tg_user.id, is_admin_user=False, i18n=i18n)
+            if settings.admin_telegram_user_id > 0:
+                total_users = await db.count_users()
+                identity = format_tg_identity(
+                    telegram_user_id=tg_user.id,
+                    display_name=display_name,
+                    username=username,
+                )
+                label_line = (
+                    f"\n🏷️ <b>Label:</b> {html.escape(invite.label)}"
+                    if invite and invite.label
+                    else ""
+                )
+                try:
+                    await bot.send_message(
+                        chat_id=settings.admin_telegram_user_id,
+                        text=(
+                            "🎉 <b>New user joined via invite</b>\n"
+                            f"👤 {identity}{label_line}\n"
+                            f"👥 <b>Capacity:</b> {total_users}/{settings.max_users}"
+                        ),
+                        parse_mode="HTML",
+                    )
+                except TelegramError as exc:
+                    logger.warning("Failed to notify admin about invite redemption: %s", exc)
+
+        await update.message.reply_html(
+            "✅ <b>Invite accepted!</b> Welcome to Mini Health Coach.\n\n"
+            "Send any message or command to continue setup."
+        )
+        return True
+
+    if status == "limit_reached":
+        await update.message.reply_text(
+            "⚠️ User capacity has been reached. Please contact the administrator."
+        )
+        return True
+
+    await update.message.reply_text(
+        "⚠️ This invite link is invalid, expired, or has already been used. "
+        "Please request a new invite from the administrator."
+    )
+    return True

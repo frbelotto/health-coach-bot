@@ -17,9 +17,10 @@ from app.google_health.client import GoogleHealthClient
 from app.i18n.service import I18nService
 from app.main import _handle_telegram_error, build_telegram_application
 from app.telegram.callbacks import handle_callback_query
+from app.telegram.features.onboarding import handle_onboarding_callback
 from app.telegram.handlers import handle_text
-from app.telegram.onboarding import get_user_onboarding_state, handle_onboarding_callback
 from app.telegram.retry_queue import RetryQueueService
+from app.telegram.state import get_or_create_onboarding_state as get_user_onboarding_state
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 
@@ -89,11 +90,11 @@ async def test_handle_text_continues_when_typing_action_raises_network_error(
     i18n = I18nService(settings.i18n_locales_dir)
 
     monkeypatch.setattr(
-        "app.telegram.handlers.classify_intent",
+        "app.telegram.features.meals.classify_intent",
         AsyncMock(return_value=IntentRoute(intent=IntentKind.COACH_CHAT)),
     )
     monkeypatch.setattr(
-        "app.telegram.handlers.run_coach_chat",
+        "app.telegram.features.meals.run_coach_chat",
         AsyncMock(return_value="ok"),
     )
 
@@ -191,7 +192,7 @@ async def test_onboarding_callback_continues_when_query_answer_expired(tmp_path:
     )
     update = SimpleNamespace(effective_user=SimpleNamespace(id=555), callback_query=query)
     context = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
-    state = get_user_onboarding_state(context, 555)
+    state = get_user_onboarding_state(context.bot_data, 555)
     state.stage = "awaiting_confirmation"
     state.language_code = "pt-BR"
     state.language_name = "Portuguese (Brazil)"

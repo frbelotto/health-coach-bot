@@ -36,8 +36,9 @@ from app.google_health.models import (
 )
 from app.i18n.service import I18nService
 from app.oauth_server import create_oauth_app
-from app.telegram.callbacks import _cleanup_media_files, handle_callback_query
+from app.telegram.callbacks import handle_callback_query
 from app.telegram.formatters import format_daily_summary
+from app.telegram.media import cleanup_media_files as _cleanup_media_files
 from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
 
@@ -405,7 +406,7 @@ async def test_save_callback_appends_post_save_daily_totals_and_ignores_fetch_er
         ttl_minutes=30,
     )
     monkeypatch.setattr(
-        "app.telegram.callbacks.get_today_meal_context",
+        "app.telegram.features.meals.get_today_meal_context",
         AsyncMock(
             return_value=DailyHealthSummary(
                 day=date(2026, 12, 7),
@@ -446,7 +447,7 @@ async def test_save_callback_appends_post_save_daily_totals_and_ignores_fetch_er
         ttl_minutes=30,
     )
     monkeypatch.setattr(
-        "app.telegram.callbacks.get_today_meal_context",
+        "app.telegram.features.meals.get_today_meal_context",
         AsyncMock(side_effect=RuntimeError("transient failure")),
     )
     edit2 = AsyncMock()
