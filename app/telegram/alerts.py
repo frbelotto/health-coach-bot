@@ -12,6 +12,7 @@ from telegram.error import NetworkError, TelegramError, TimedOut
 from app import __version__
 from app.ai.errors import AIErrorAction, classify_ai_error
 from app.config import Settings
+from app.db.migrations import GooglePresetMigrationResult
 from app.observability import redact_excerpt
 from app.telegram.messaging import send_message_safe
 
@@ -68,15 +69,24 @@ class AdminAlertService:
         *,
         db_ok: bool,
         logfire_enabled: bool,
+        google_preset_migration: GooglePresetMigrationResult | None = None,
     ) -> bool:
         """Send a concise startup/restart notification to ``ADMIN_TELEGRAM_USER_ID``."""
         if not self.enabled or self._bot is None:
             return False
         db_label = "OK" if db_ok else "ERROR"
         logfire_label = "ON" if logfire_enabled else "OFF"
+        migration_line = ""
+        if google_preset_migration is not None and google_preset_migration.migrated > 0:
+            migration_line = (
+                "\n🔄 Google LLM preset → <code>gemini-helium</code>: "
+                f"<code>{google_preset_migration.migrated} migrated</code>, "
+                f"<code>{google_preset_migration.custom_kept} custom kept</code>"
+            )
         text = (
             f"🚀 <b>Mini Health Coach v{html.escape(__version__)} started</b>\n"
             f"DB: <code>{db_label}</code> • Logfire: <code>{logfire_label}</code>"
+            f"{migration_line}"
         )
         try:
             await send_message_safe(
