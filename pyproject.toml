@@ -14,6 +14,7 @@ dependencies = [
     "cryptography>=43.0.0",
     "fastapi>=0.168.0",
     "httpx2>=2.7.0",
+    "logfire[fastapi]>=6.3.0",
     "pillow>=10.4.0",
     "pydantic>=2.14.0",
     "pydantic-ai-slim[google,openai,anthropic,openrouter,groq,mistral]>=2.84.0",

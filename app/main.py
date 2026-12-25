@@ -27,6 +27,7 @@ from app.db import Database
 from app.google_health.client import GoogleHealthClient
 from app.i18n.invite_guide import InviteGuideService
 from app.i18n.service import I18nService, i18n_for_user
+from app.logfire_setup import configure_logfire, instrument_fastapi_app
 from app.oauth_server import create_oauth_app
 from app.observability import (
     DiagnosticsService,
@@ -220,6 +221,7 @@ async def run() -> None:
     )
 
     i18n = I18nService(settings.i18n_locales_dir)
+    logfire_enabled = configure_logfire(settings)
 
     try:
         db = Database(settings.database_path, settings.token_encryption_key.get_secret_value())
@@ -246,10 +248,10 @@ async def run() -> None:
             off_http_client=off_http_client,
         )
         tg_bot_data = getattr(tg_app, "bot_data", None)
-        if isinstance(tg_bot_data, dict) and isinstance(
-            tg_bot_data.get("diagnostics"), DiagnosticsService
-        ):
-            _attach_log_buffer_handler(tg_bot_data["diagnostics"])
+        if isinstance(tg_bot_data, dict):
+            tg_bot_data["logfire_enabled"] = logfire_enabled
+            if isinstance(tg_bot_data.get("diagnostics"), DiagnosticsService):
+                _attach_log_buffer_handler(tg_bot_data["diagnostics"])
 
         async def _on_oauth_complete(
             telegram_user_id: int,
@@ -304,6 +306,7 @@ async def run() -> None:
             on_oauth_complete=_on_oauth_complete,
             healthcheck=_healthcheck,
         )
+        instrument_fastapi_app(oauth_app, enabled=logfire_enabled)
 
         uvicorn_config = uvicorn.Config(
             oauth_app,

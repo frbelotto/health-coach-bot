@@ -19,11 +19,8 @@ from app.observability import (
 
 def _extract_token_counts(result: Any) -> tuple[int | None, int | None]:
     """Read input/output token counts from a Pydantic AI RunResult when available."""
-    usage_fn = getattr(result, "usage", None)
-    if not callable(usage_fn):
-        return None, None
-    usage = usage_fn()
-    if usage is None:
+    usage = getattr(result, "usage", None)
+    if usage is None or callable(usage):
         return None, None
     in_tokens = getattr(usage, "input_tokens", None)
     out_tokens = getattr(usage, "output_tokens", None)
