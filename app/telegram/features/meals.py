@@ -823,9 +823,6 @@ async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TY
         if refreshed is None:
             return
         user, i18n = refreshed
-        llm_config = await get_user_llm_config_or_prompt(update, context, user_id, i18n)
-        if llm_config is None:
-            return
         audio_bytes = await _download_media_bytes(
             update=update,
             context=context,
@@ -901,7 +898,6 @@ async def handle_meal_callback(
     action: str,
     target: str,
     active_user: UserRecord,
-    settings: Settings,
     db: Database,
     gh_client: GoogleHealthClient | ScopedGoogleHealthClient,
     i18n: I18nLike,

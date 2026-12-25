@@ -659,7 +659,7 @@ class RetryQueueService:
         exc: BaseException,
         bot: Any,
         job_queue: Any,
-        i18n: I18nService,
+        i18n: I18nLike,
         manual_trigger: bool,
     ) -> None:
         if task.task_id not in self._tasks or task.status != RetryTaskStatus.PROCESSING:

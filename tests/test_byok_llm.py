@@ -162,7 +162,7 @@ async def test_llm_full_chat_flow_customize_reset_and_remove(
         ),
         ctx,
     )
-    await handle_text(
+    await handle_llm_text_input(
         SimpleNamespace(
             effective_user=SimpleNamespace(id=100),
             message=SimpleNamespace(
@@ -252,3 +252,48 @@ def test_sanitize_model_name_openrouter_variant_tags() -> None:
         sanitize_model_name("http://evil/model:free", AllowedProvider.OPENROUTER)
     with pytest.raises(ValueError):
         sanitize_model_name("google/gemini-2.5-flash:", AllowedProvider.OPENROUTER)
+
+
+@pytest.mark.asyncio
+async def test_llm_callback_from_group_minus_one_avoids_redundant_user_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Group -1 should pass the authorized UserRecord into handle_llm_callback to avoid a 3rd DB lookup."""
+    from telegram.constants import ChatType
+    from telegram.ext import ApplicationHandlerStop
+
+    from app.telegram.features.onboarding import handle_onboarding_callback
+
+    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    i18n = I18nService(settings.i18n_locales_dir)
+
+    get_user_calls = 0
+    original_get_user = db.get_user
+
+    async def counting_get_user(user_id: int):
+        nonlocal get_user_calls
+        get_user_calls += 1
+        return await original_get_user(user_id)
+
+    monkeypatch.setattr(db, "get_user", counting_get_user)
+
+    ctx = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=100),
+        effective_chat=SimpleNamespace(type=ChatType.PRIVATE),
+        callback_query=SimpleNamespace(
+            data="llm:back",
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+            message=SimpleNamespace(chat=SimpleNamespace(type=ChatType.PRIVATE)),
+        ),
+    )
+
+    with pytest.raises(ApplicationHandlerStop):
+        await handle_onboarding_callback(update, ctx)
+
+    assert get_user_calls <= 2

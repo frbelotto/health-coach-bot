@@ -55,7 +55,12 @@ async def test_per_user_oauth_isolation_and_funnel_callback(tmp_path: Path) -> N
 
     notifications: list[tuple[int, str, str | None]] = []
 
-    async def on_complete(uid: int, status: str, redirect_uri: str | None) -> None:
+    async def on_complete(
+        uid: int,
+        status: str,
+        redirect_uri: str | None,
+        missing_scopes: list[str] | None = None,
+    ) -> None:
         notifications.append((uid, status, redirect_uri))
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:

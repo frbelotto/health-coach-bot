@@ -53,10 +53,6 @@ class UserLockManager:
         self._waiters.pop(user_id, None)
         self._locks.pop(user_id, None)
 
-    def active_lock_count(self) -> int:
-        """Return the number of currently tracked per-user lock entries."""
-        return len(self._locks)
-
 
 def get_user_locks(bot_data: dict[str, Any] | None) -> UserLockManager:
     """Resolve the shared UserLockManager from bot_data or its RetryQueueService.

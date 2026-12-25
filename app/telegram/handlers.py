@@ -11,7 +11,6 @@ from app.telegram.concurrency import get_user_locks
 from app.telegram.deps import get_authorized_and_i18n, refresh_user_and_i18n
 from app.telegram.features.account import build_start_welcome_html
 from app.telegram.features.admin import handle_announce_text_capture
-from app.telegram.features.llm_setup import handle_llm_text_input
 from app.telegram.features.meals import handle_meal_or_coach_input
 from app.telegram.features.profile import handle_profile_text_capture
 from app.telegram.messaging import reply_html_safe
@@ -62,9 +61,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     text = update.message.text.strip()
     if not text:
-        return
-
-    if await handle_llm_text_input(update, context):
         return
 
     user_id = update.effective_user.id

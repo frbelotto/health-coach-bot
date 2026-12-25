@@ -8,7 +8,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from telegram.error import Forbidden, RetryAfter, TelegramError
-from telegram.ext import ContextTypes
+from telegram.ext import Application, ContextTypes
 
 from app.ai.errors import AIErrorAction, classify_ai_error
 from app.config import Settings
@@ -170,7 +170,6 @@ async def _dispatch_weekly_summary_for_user(
     week_key: str,
     dedup_key: str,
     context: ContextTypes.DEFAULT_TYPE,
-    settings: Settings,
     db: Database,
     gh_client: GoogleHealthClient,
     i18n: I18nService,
@@ -298,7 +297,6 @@ async def weekly_summary_dispatcher_job(
     now_utc: datetime | None = None,
 ) -> None:
     """Poll per-user schedules every minute and dispatch due weekly summaries."""
-    settings: Settings = context.bot_data["settings"]
     db: Database = context.bot_data["db"]
     gh_client: GoogleHealthClient = context.bot_data["gh_client"]
     i18n: I18nService = context.bot_data["i18n"]
@@ -354,7 +352,6 @@ async def weekly_summary_dispatcher_job(
                 week_key=week_key,
                 dedup_key=dedup_key,
                 context=context,
-                settings=settings,
                 db=db,
                 gh_client=gh_client,
                 i18n=i18n,
@@ -395,7 +392,7 @@ async def pending_announcement_dispatcher_job(
     )
 
 
-def register_jobs(application, settings: Settings) -> None:
+def register_jobs(application: Application, settings: Settings) -> None:
     """Schedule periodic cleanup, multi-user weekly summary dispatcher, and optional OAuth expiry check."""
     job_queue = application.job_queue
     if not job_queue:

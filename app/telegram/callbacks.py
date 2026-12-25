@@ -18,7 +18,6 @@ from app.telegram.concurrency import get_user_locks
 from app.telegram.deps import scope_gh_client
 from app.telegram.features.account import handle_deldata_callback, handle_privacy_callback
 from app.telegram.features.admin import handle_announce_callback
-from app.telegram.features.llm_setup import handle_llm_callback
 from app.telegram.features.meals import handle_meal_callback
 from app.telegram.features.profile import handle_profile_callback
 from app.telegram.messaging import answer_callback_safe, edit_query_message_safe
@@ -57,10 +56,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await answer_callback_safe(
             query, i18n_service.msg("callbacks.unauthorized"), show_alert=True
         )
-        return
-
-    if query.data.startswith("llm:"):
-        await handle_llm_callback(update, context)
         return
 
     await answer_callback_safe(query)
@@ -139,7 +134,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 action=action,
                 target=target,
                 active_user=active_user,
-                settings=settings,
                 db=db,
                 gh_client=gh_client,
                 i18n=i18n,

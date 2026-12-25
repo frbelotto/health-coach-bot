@@ -14,8 +14,6 @@ from pathlib import Path
 from string import Formatter
 from typing import Any
 
-from app.fs_utils import restrict_path_permissions as _restrict_path_permissions
-
 logger = logging.getLogger(__name__)
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
@@ -219,13 +217,9 @@ def normalize_translation(candidate: str, base_text: str) -> str:
     return normalized
 
 
-def atomic_write_json(
-    path: Path, data: dict[str, Any], *, restrict_permissions: bool = False
-) -> None:
+def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     """Atomically write a UTF-8 JSON file using a same-directory temp file and os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    if restrict_permissions:
-        _restrict_path_permissions(path.parent, 0o700)
 
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
@@ -233,8 +227,6 @@ def atomic_write_json(
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle, ensure_ascii=False, indent=2)
             handle.write("\n")
-        if restrict_permissions:
-            _restrict_path_permissions(tmp_path, 0o600)
         os.replace(tmp_path, path)
     except Exception:
         tmp_path.unlink(missing_ok=True)

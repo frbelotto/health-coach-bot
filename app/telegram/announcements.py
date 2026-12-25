@@ -195,16 +195,6 @@ async def classify_announce_recipients(
     )
 
 
-async def _send_with_retry_after(
-    bot: Any,
-    *,
-    chat_id: int,
-    text: str,
-) -> Any:
-    """Send a Telegram message, respecting ``RetryAfter`` backoff once when ``<= 30s``."""
-    return await send_with_retry_after(bot, chat_id=chat_id, text=text, max_wait_seconds=30.0)
-
-
 def _get_broadcast_lock(bot_data: dict[str, Any] | None) -> asyncio.Lock:
     if isinstance(bot_data, dict):
         lock = bot_data.get(_BROADCAST_LOCK_KEY)
@@ -318,7 +308,7 @@ async def broadcast_admin_announcement(
                 async with rate_lock:
                     await asyncio.sleep(ANNOUNCEMENT_THROTTLE_SECONDS)
                 try:
-                    await _send_with_retry_after(
+                    await send_with_retry_after(
                         bot,
                         chat_id=recipient.telegram_user_id,
                         text=_text_for(recipient),
@@ -435,7 +425,7 @@ async def dispatch_due_pending_announcements(
                 async with rate_lock:
                     await asyncio.sleep(ANNOUNCEMENT_THROTTLE_SECONDS)
                 try:
-                    await _send_with_retry_after(bot, chat_id=user_id, text=text)
+                    await send_with_retry_after(bot, chat_id=user_id, text=text)
                     await db.delete_pending_announcement(rec_id)
                     await db.mark_user_announced(user_id, announced_at=ref_utc)
                     return "sent"

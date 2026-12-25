@@ -18,7 +18,7 @@ from app.ai.providers import (
     KeyValidationStatus,
     UserLLMConfig,
 )
-from app.db import Database
+from app.db import Database, UserRecord
 from app.telegram.auth import get_authorized_user
 from app.telegram.concurrency import get_user_locks
 from app.telegram.messaging import answer_callback_safe, edit_query_message_safe
@@ -202,14 +202,19 @@ async def cmd_llm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_html(panel_html, reply_markup=keyboard)
 
 
-async def handle_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+async def handle_llm_callback(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    active_user: UserRecord | None = None,
+) -> bool:
     """Handle 'llm:*' inline button callbacks for the authenticated user."""
     query = update.callback_query
     if not query or not query.data or not query.data.startswith("llm:"):
         return False
 
     db: Database = context.bot_data["db"]
-    user = await get_authorized_user(update, db)
+    user = active_user if active_user is not None else await get_authorized_user(update, db)
     if user is None:
         await answer_callback_safe(query, "Unauthorized access.", show_alert=True)
         return True

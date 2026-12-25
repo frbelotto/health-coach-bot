@@ -404,7 +404,7 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
     uid = user.telegram_user_id
 
     if query.data.startswith("llm:"):
-        await handle_llm_callback(update, context)
+        await handle_llm_callback(update, context, active_user=user)
         raise ApplicationHandlerStop
 
     if not user.language_code or not user.iana_timezone:

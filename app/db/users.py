@@ -389,7 +389,6 @@ class UsersMixin(DatabaseBase):
         day_of_week: int | None = None,
         hour: int | None = None,
         minute: int | None = None,
-        reset_schedule: bool = False,
     ) -> UserRecord:
         """Update per-user weekly summary toggle and/or custom local day and time."""
         fields: list[str] = ["updated_at = ?"]
@@ -398,31 +397,21 @@ class UsersMixin(DatabaseBase):
         if enabled is not None:
             fields.append("weekly_summary_enabled = ?")
             values.append(1 if enabled else 0)
-        if reset_schedule:
-            fields.extend(
-                [
-                    "weekly_summary_enabled = 0",
-                    "weekly_summary_day_of_week = NULL",
-                    "weekly_summary_hour = NULL",
-                    "weekly_summary_minute = NULL",
-                ]
-            )
-        else:
-            if day_of_week is not None:
-                if not 0 <= day_of_week <= 6:
-                    raise ValueError("day_of_week must be between 0 and 6.")
-                fields.append("weekly_summary_day_of_week = ?")
-                values.append(day_of_week)
-            if hour is not None:
-                if not 0 <= hour <= 23:
-                    raise ValueError("hour must be between 0 and 23.")
-                fields.append("weekly_summary_hour = ?")
-                values.append(hour)
-            if minute is not None:
-                if not 0 <= minute <= 59:
-                    raise ValueError("minute must be between 0 and 59.")
-                fields.append("weekly_summary_minute = ?")
-                values.append(minute)
+        if day_of_week is not None:
+            if not 0 <= day_of_week <= 6:
+                raise ValueError("day_of_week must be between 0 and 6.")
+            fields.append("weekly_summary_day_of_week = ?")
+            values.append(day_of_week)
+        if hour is not None:
+            if not 0 <= hour <= 23:
+                raise ValueError("hour must be between 0 and 23.")
+            fields.append("weekly_summary_hour = ?")
+            values.append(hour)
+        if minute is not None:
+            if not 0 <= minute <= 59:
+                raise ValueError("minute must be between 0 and 59.")
+            fields.append("weekly_summary_minute = ?")
+            values.append(minute)
 
         values.append(telegram_user_id)
         sql = f"UPDATE users SET {', '.join(fields)} WHERE telegram_user_id = ?"

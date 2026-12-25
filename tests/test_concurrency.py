@@ -195,7 +195,7 @@ async def test_cross_user_non_blocking_during_slow_llm(
     release_user_a.set()
     await task_a
     msg_a.reply_text.assert_awaited_once_with("reply:slow query")
-    assert user_locks.active_lock_count() == 0
+    assert len(user_locks._locks) == 0
 
 
 @pytest.mark.asyncio
@@ -293,7 +293,7 @@ async def test_same_user_serialization_and_photo_lock_before_download(
         "analyze_start:p2",
         "analyze_end:p2",
     ]
-    assert user_locks.active_lock_count() == 0
+    assert len(user_locks._locks) == 0
 
 
 @pytest.mark.asyncio
@@ -408,7 +408,7 @@ async def test_retry_and_callback_deadlock_safety_and_double_tap_consistency(
     final_user = await db.get_user(100)
     assert final_user is not None
     assert final_user.coach_history_feedback_enabled is False
-    assert user_locks.active_lock_count() == 0
+    assert len(user_locks._locks) == 0
     monkeypatch.undo()
 
 
@@ -436,7 +436,7 @@ async def test_lock_cleanup_and_offboarding_hygiene(tmp_path: Path) -> None:
     t_waiter = asyncio.create_task(waiter())
     await asyncio.sleep(0.01)
     locks.discard(1)
-    assert locks.active_lock_count() == 1
+    assert len(locks._locks) == 1
 
     t_waiter.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -444,7 +444,7 @@ async def test_lock_cleanup_and_offboarding_hygiene(tmp_path: Path) -> None:
 
     release_holder.set()
     await t_holder
-    assert locks.active_lock_count() == 0
+    assert len(locks._locks) == 0
 
     # /revoke clears barcode_pending and discards idle lock
     settings = make_test_settings(
@@ -468,7 +468,7 @@ async def test_lock_cleanup_and_offboarding_hygiene(tmp_path: Path) -> None:
         SimpleNamespace(args=["300"], bot=StubBot(), bot_data=bot_data),
     )
     assert 300 not in bot_data["barcode_pending"]
-    assert locks.active_lock_count() == 0
+    assert len(locks._locks) == 0
 
 
 @pytest.mark.asyncio

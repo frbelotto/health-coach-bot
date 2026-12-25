@@ -37,7 +37,6 @@ from app.telegram.concurrency import get_user_locks
 from app.telegram.deps import I18nLike
 from app.telegram.features.account import offboard_user
 from app.telegram.messaging import (
-    answer_callback_safe,
     edit_query_message_safe,
     reply_html_safe,
 )
@@ -50,7 +49,6 @@ from app.telegram.state import (
 )
 
 logger = logging.getLogger(__name__)
-_PROCESSING_ANNOUNCE_SENTINEL = object()
 
 
 def _parse_invite_args(args: list[str] | None) -> tuple[str, str | None, bool]:
@@ -483,10 +481,6 @@ async def handle_announce_callback(
     user_id = active_user.telegram_user_id
     sub_action, _, draft_id = target.partition(":")
     drafts: dict[str, Any] = context.bot_data.setdefault(ADMIN_ANNOUNCE_DRAFTS_KEY, {})
-    existing_draft = drafts.get(draft_id)
-    if existing_draft is _PROCESSING_ANNOUNCE_SENTINEL:
-        await answer_callback_safe(query)
-        return
     draft: AdminAnnouncementDraft | None = drafts.pop(draft_id, None)
     if sub_action == "cancel":
         await edit_query_message_safe(
@@ -502,23 +496,18 @@ async def handle_announce_callback(
             reply_markup=None,
         )
         return
-    drafts[draft_id] = _PROCESSING_ANNOUNCE_SENTINEL
-    try:
-        await edit_query_message_safe(
-            query,
-            text="⏳ Translating and delivering announcement...",
-            reply_markup=None,
-        )
-        stats = await broadcast_admin_announcement(
-            context.bot,
-            db,
-            admin_user_id=user_id,
-            raw_text=draft.raw_text,
-            bot_data=context.bot_data,
-        )
-    finally:
-        if drafts.get(draft_id) is _PROCESSING_ANNOUNCE_SENTINEL:
-            drafts.pop(draft_id, None)
+    await edit_query_message_safe(
+        query,
+        text="⏳ Translating and delivering announcement...",
+        reply_markup=None,
+    )
+    stats = await broadcast_admin_announcement(
+        context.bot,
+        db,
+        admin_user_id=user_id,
+        raw_text=draft.raw_text,
+        bot_data=context.bot_data,
+    )
     loc_info = ""
     if stats.translated_locales:
         loc_info += "\n🌐 <b>Translated:</b> " + ", ".join(

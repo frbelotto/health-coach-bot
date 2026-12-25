@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import contextlib
 import html
-import inspect
 import logging
 import re
 import secrets
@@ -67,23 +66,6 @@ def _sanitize_oauth_error_code(raw_error: str) -> str:
     if _SAFE_OAUTH_ERROR_RE.fullmatch(cleaned):
         return cleaned
     return "authorization_denied"
-
-
-async def _invoke_oauth_complete(
-    callback: Callable[..., Awaitable[None]],
-    telegram_user_id: int,
-    status: str,
-    redirect_uri: str | None,
-    missing_scopes: list[str] | None,
-) -> None:
-    """Invoke ``on_oauth_complete`` passing ``missing_scopes`` when the callback accepts 4 args."""
-    sig = inspect.signature(callback)
-    params = list(sig.parameters.values())
-    accepts_varargs = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
-    if accepts_varargs or len(params) >= 4:
-        await callback(telegram_user_id, status, redirect_uri, missing_scopes)
-    else:
-        await callback(telegram_user_id, status, redirect_uri)
 
 
 async def build_authorization_url(
@@ -239,7 +221,8 @@ def create_oauth_app(
     db: Database,
     i18n: I18nService | None = None,
     gh_client: GoogleHealthClient | None = None,
-    on_oauth_complete: Callable[..., Awaitable[None]] | None = None,
+    on_oauth_complete: Callable[[int, str, str | None, list[str] | None], Awaitable[None]]
+    | None = None,
     healthcheck: Callable[[], Awaitable[bool]] | None = None,
 ) -> FastAPI:
     """Create local FastAPI OAuth app (exposed via Tailscale Funnel on /oauth/callback)."""
@@ -332,8 +315,7 @@ def create_oauth_app(
             )
             if on_oauth_complete is not None:
                 try:
-                    await _invoke_oauth_complete(
-                        on_oauth_complete,
+                    await on_oauth_complete(
                         telegram_user_id,
                         "account_not_linked",
                         exc.redirect_uri,
@@ -388,8 +370,7 @@ def create_oauth_app(
 
         if on_oauth_complete is not None:
             try:
-                await _invoke_oauth_complete(
-                    on_oauth_complete,
+                await on_oauth_complete(
                     telegram_user_id,
                     "connected",
                     None,
