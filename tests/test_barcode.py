@@ -16,17 +16,21 @@ from telegram.error import BadRequest
 
 from app.ai.models import MealAnalysisResult
 from app.ai.prompts import build_analyzer_system_prompt
-from app.barcode import (
+from app.barcode.adapter import (
+    build_meal_analysis_from_product,
+    format_product_context_for_llm,
+    infer_meal_type,
+)
+from app.barcode.client import (
     BarcodeLookupResult,
     BarcodeLookupStatus,
     BarcodeProduct,
     _parse_openfoodfacts_product,
-    build_meal_analysis_from_product,
+    fetch_openfoodfacts_product,
+)
+from app.barcode.decoder import (
     decode_barcode_async,
     decode_barcode_from_image,
-    fetch_openfoodfacts_product,
-    format_product_context_for_llm,
-    infer_meal_type,
 )
 from app.db import Database
 from app.google_health.models import MealType
@@ -107,7 +111,7 @@ def test_decode_barcode_fallback_autocontrast_and_length_filter(
         # Second pass (grayscale autocontrast) succeeds with valid EAN-13
         return [SimpleNamespace(text="7891000100103")]
 
-    monkeypatch.setattr("app.barcode.zxingcpp.read_barcodes", fake_read_barcodes)
+    monkeypatch.setattr("app.barcode.decoder.zxingcpp.read_barcodes", fake_read_barcodes)
     result = decode_barcode_from_image(_make_blank_png_bytes())
     assert result == "7891000100103"
     assert calls == ["RGB", "L"]
@@ -203,7 +207,9 @@ async def test_fetch_openfoodfacts_product_http_outcomes(
         called = True
         return httpx2.Response(200, json={})
 
-    monkeypatch.setattr("app.barcode.httpx2.AsyncClient", make_client_factory(fail_if_called))
+    monkeypatch.setattr(
+        "app.barcode.client.httpx2.AsyncClient", make_client_factory(fail_if_called)
+    )
     bad_res = await fetch_openfoodfacts_product("abc-12", user_agent="TestAgent/1.0")
     assert bad_res.status == BarcodeLookupStatus.NOT_FOUND
     assert called is False
@@ -228,7 +234,7 @@ async def test_fetch_openfoodfacts_product_http_outcomes(
             },
         )
 
-    monkeypatch.setattr("app.barcode.httpx2.AsyncClient", make_client_factory(ok_handler))
+    monkeypatch.setattr("app.barcode.client.httpx2.AsyncClient", make_client_factory(ok_handler))
     ok_res = await fetch_openfoodfacts_product("7891000100103", user_agent="TestCoach/1.0")
     assert ok_res.status == BarcodeLookupStatus.FOUND
     assert ok_res.product is not None
@@ -238,7 +244,7 @@ async def test_fetch_openfoodfacts_product_http_outcomes(
 
     # 3. 404 -> NOT_FOUND
     monkeypatch.setattr(
-        "app.barcode.httpx2.AsyncClient",
+        "app.barcode.client.httpx2.AsyncClient",
         make_client_factory(lambda _req: httpx2.Response(404)),
     )
     res_404 = await fetch_openfoodfacts_product("7891000100103", user_agent="TestCoach/1.0")
@@ -246,7 +252,7 @@ async def test_fetch_openfoodfacts_product_http_outcomes(
 
     # 4. 500 -> API_ERROR
     monkeypatch.setattr(
-        "app.barcode.httpx2.AsyncClient",
+        "app.barcode.client.httpx2.AsyncClient",
         make_client_factory(lambda _req: httpx2.Response(500)),
     )
     res_500 = await fetch_openfoodfacts_product("7891000100103", user_agent="TestCoach/1.0")
@@ -254,7 +260,7 @@ async def test_fetch_openfoodfacts_product_http_outcomes(
 
     # 5. Malformed JSON -> API_ERROR
     monkeypatch.setattr(
-        "app.barcode.httpx2.AsyncClient",
+        "app.barcode.client.httpx2.AsyncClient",
         make_client_factory(lambda _req: httpx2.Response(200, text="not-json")),
     )
     res_bad_json = await fetch_openfoodfacts_product("7891000100103", user_agent="TestCoach/1.0")
@@ -264,13 +270,13 @@ async def test_fetch_openfoodfacts_product_http_outcomes(
     def raise_connect(request: httpx2.Request) -> httpx2.Response:
         raise httpx2.ConnectError("network down", request=request)
 
-    monkeypatch.setattr("app.barcode.httpx2.AsyncClient", make_client_factory(raise_connect))
+    monkeypatch.setattr("app.barcode.client.httpx2.AsyncClient", make_client_factory(raise_connect))
     res_net = await fetch_openfoodfacts_product("7891000100103", user_agent="TestCoach/1.0")
     assert res_net.status == BarcodeLookupStatus.API_ERROR
 
     # 7. Non-dict JSON (e.g., list or null) -> API_ERROR (no AttributeError)
     monkeypatch.setattr(
-        "app.barcode.httpx2.AsyncClient",
+        "app.barcode.client.httpx2.AsyncClient",
         make_client_factory(lambda _req: httpx2.Response(200, json=["not", "an", "object"])),
     )
     res_list_json = await fetch_openfoodfacts_product("7891000100103", user_agent="TestCoach/1.0")
@@ -278,11 +284,55 @@ async def test_fetch_openfoodfacts_product_http_outcomes(
 
     # 8. Redirect 302 without following -> API_ERROR (and verify follow_redirects=True passed)
     monkeypatch.setattr(
-        "app.barcode.httpx2.AsyncClient",
+        "app.barcode.client.httpx2.AsyncClient",
         make_client_factory(lambda _req: httpx2.Response(302, headers={"Location": "https://x"})),
     )
     res_redirect = await fetch_openfoodfacts_product("7891000100103", user_agent="TestCoach/1.0")
     assert res_redirect.status == BarcodeLookupStatus.API_ERROR
+
+
+@pytest.mark.asyncio
+async def test_fetch_openfoodfacts_reuses_shared_http_client() -> None:
+    """Passing http_client reuses the shared httpx2.AsyncClient across calls without closing it."""
+    seen_requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen_requests.append(request)
+        return httpx2.Response(
+            200,
+            json={
+                "status": 1,
+                "product": {
+                    "product_name": "Shared Client Yogurt",
+                    "nutriments": {
+                        "energy-kcal_100g": 60,
+                        "proteins_100g": 4,
+                        "carbohydrates_100g": 5,
+                        "fat_100g": 2.5,
+                    },
+                },
+            },
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as shared:
+        first = await fetch_openfoodfacts_product(
+            "7891000100103",
+            user_agent="SharedCoach/1.0",
+            http_client=shared,
+        )
+        assert not shared.is_closed
+        second = await fetch_openfoodfacts_product(
+            "7891000100103",
+            user_agent="SharedCoach/2.0",
+            http_client=shared,
+        )
+        assert not shared.is_closed
+
+    assert first.status == BarcodeLookupStatus.FOUND
+    assert second.status == BarcodeLookupStatus.FOUND
+    assert len(seen_requests) == 2
+    assert seen_requests[0].headers["user-agent"] == "SharedCoach/1.0"
+    assert seen_requests[1].headers["user-agent"] == "SharedCoach/2.0"
 
 
 # ---------------------------------------------------------------------------
@@ -336,7 +386,7 @@ def test_infer_meal_type_and_deterministic_builder() -> None:
 
 def test_barcode_to_float_rejects_non_finite_and_oversized_image() -> None:
     """_to_float rejects inf/NaN and decode_barcode_from_image skips >25MP images cleanly."""
-    from app.barcode import _to_float, decode_barcode_from_image
+    from app.barcode.client import _to_float
 
     assert _to_float("inf") is None
     assert _to_float("Infinity") is None
@@ -909,3 +959,130 @@ async def test_cancel_clears_barcode_pending(tmp_path: Path) -> None:
     assert 555 not in bot_data["barcode_pending"]
     cancel_reply.assert_awaited_once()
     assert "cancel" in cancel_reply.await_args.args[0].lower()
+
+
+@pytest.mark.asyncio
+async def test_barcode_photo_forwards_shared_off_http_client_and_main_closes_it(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """meals.py forwards bot_data['off_http_client'] and main.run() closes it on shutdown."""
+    import app.main as main_module
+
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(555)
+    i18n = I18nService(settings.i18n_locales_dir)
+
+    shared_client = SimpleNamespace(aclose=AsyncMock())
+    fetch_spy = AsyncMock(
+        return_value=BarcodeLookupResult(
+            status=BarcodeLookupStatus.NOT_FOUND,
+            barcode="7891000100103",
+            product_url="https://world.openfoodfacts.org/product/7891000100103",
+        )
+    )
+    monkeypatch.setattr("app.telegram.features.meals.fetch_openfoodfacts_product", fetch_spy)
+
+    tg_file = SimpleNamespace(
+        download_as_bytearray=AsyncMock(
+            return_value=bytearray(_make_ean13_png_bytes("7891000100103"))
+        )
+    )
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=555),
+        effective_chat=SimpleNamespace(id=555),
+        message=SimpleNamespace(
+            photo=[SimpleNamespace(get_file=AsyncMock(return_value=tg_file))],
+            caption="/barcode",
+            chat=SimpleNamespace(send_action=AsyncMock()),
+            reply_html=AsyncMock(),
+            reply_text=AsyncMock(),
+        ),
+    )
+    ctx = SimpleNamespace(
+        bot_data={
+            "settings": settings,
+            "db": db,
+            "i18n": i18n,
+            "off_http_client": shared_client,
+        }
+    )
+    await handle_photo(update, ctx)
+    assert fetch_spy.await_args.kwargs["http_client"] is shared_client
+
+    # Verify build_telegram_application stores off_http_client and run() closes it on shutdown
+    gh_client = SimpleNamespace(close=AsyncMock())
+    async with httpx2.AsyncClient() as direct_off_client:
+        real_app = main_module.build_telegram_application(
+            settings,
+            db,
+            gh_client,
+            i18n,
+            off_http_client=direct_off_client,
+        )
+        assert real_app.bot_data["off_http_client"] is direct_off_client
+
+    gh_close = AsyncMock()
+    created_clients: list[Any] = []
+    real_async_client = httpx2.AsyncClient
+
+    def _capture_client(*args: Any, **kwargs: Any) -> httpx2.AsyncClient:
+        client = real_async_client(*args, **kwargs)
+        created_clients.append(client)
+        return client
+
+    fake_updater = SimpleNamespace(
+        running=False,
+        start_polling=AsyncMock(),
+        stop=AsyncMock(),
+    )
+
+    class _FakeApp:
+        def __init__(self) -> None:
+            self.updater = fake_updater
+            self.bot_data: dict[str, Any] = {}
+            self.running = False
+            self.start = AsyncMock()
+            self.stop = AsyncMock()
+
+        async def __aenter__(self) -> _FakeApp:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+    fake_app = _FakeApp()
+    fake_server = SimpleNamespace(serve=AsyncMock(), should_exit=False)
+
+    monkeypatch.setattr(main_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(main_module, "I18nService", lambda *_a, **_kw: i18n)
+    monkeypatch.setattr(
+        main_module,
+        "Database",
+        lambda *_a, **_kw: SimpleNamespace(init=AsyncMock(), ensure_admin_user=AsyncMock()),
+    )
+    monkeypatch.setattr(
+        main_module,
+        "GoogleHealthClient",
+        lambda *_a, **_kw: SimpleNamespace(close=gh_close),
+    )
+    monkeypatch.setattr(main_module.httpx2, "AsyncClient", _capture_client)
+    monkeypatch.setattr(main_module, "create_oauth_app", lambda *_a, **_kw: object())
+    captured_build_kwargs: dict[str, Any] = {}
+
+    def _fake_build(*_a: Any, **kw: Any) -> Any:
+        captured_build_kwargs.update(kw)
+        return fake_app
+
+    monkeypatch.setattr(main_module, "build_telegram_application", _fake_build)
+    monkeypatch.setattr(main_module, "_NoSignalUvicornServer", lambda *_a, **_kw: fake_server)
+
+    await main_module.run()
+
+    assert len(created_clients) == 1
+    off_client = created_clients[0]
+    assert captured_build_kwargs["off_http_client"] is off_client
+    assert off_client.is_closed
+    gh_close.assert_awaited_once()

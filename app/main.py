@@ -10,6 +10,7 @@ from collections.abc import Iterator
 
 os.environ.setdefault("PTB_TIMEDELTA", "1")
 
+import httpx2
 import uvicorn
 from telegram.error import NetworkError, TimedOut
 from telegram.ext import (
@@ -109,6 +110,7 @@ def build_telegram_application(
     db: Database,
     gh_client: GoogleHealthClient,
     i18n: I18nService,
+    off_http_client: httpx2.AsyncClient | None = None,
 ) -> Application:
     """Build and configure the python-telegram-bot Application with onboarding gate, handlers, and jobs."""
     app = (
@@ -121,6 +123,8 @@ def build_telegram_application(
     app.bot_data["settings"] = settings
     app.bot_data["db"] = db
     app.bot_data["gh_client"] = gh_client
+    if off_http_client is not None:
+        app.bot_data["off_http_client"] = off_http_client
     app.bot_data["i18n"] = i18n
     app.bot_data["invite_guide"] = InviteGuideService(settings.i18n_locales_dir)
     app.bot_data[USER_LOCKS_KEY] = user_locks
@@ -170,7 +174,19 @@ async def run() -> None:
     await db.ensure_admin_user(settings.admin_telegram_user_id)
 
     gh_client = GoogleHealthClient(settings, db)
-    tg_app = build_telegram_application(settings, db, gh_client, i18n)
+    off_http_client = httpx2.AsyncClient(
+        timeout=10.0,
+        headers={"User-Agent": settings.openfoodfacts_user_agent},
+        follow_redirects=True,
+        max_redirects=3,
+    )
+    tg_app = build_telegram_application(
+        settings,
+        db,
+        gh_client,
+        i18n,
+        off_http_client=off_http_client,
+    )
 
     async def _on_oauth_complete(
         telegram_user_id: int,
@@ -211,6 +227,7 @@ async def run() -> None:
     updater = tg_app.updater
     if updater is None:
         await gh_client.close()
+        await off_http_client.aclose()
         raise RuntimeError("Telegram updater is not initialized.")
 
     async def _healthcheck() -> bool:
@@ -290,6 +307,10 @@ async def run() -> None:
             await gh_client.close()
         except Exception:
             logger.exception("Error while closing GoogleHealthClient")
+        try:
+            await off_http_client.aclose()
+        except Exception:
+            logger.exception("Error while closing Open Food Facts HTTP client")
 
 
 def main() -> None:

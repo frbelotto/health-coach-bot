@@ -24,13 +24,12 @@ from app.ai.context import compact_7d_nutrition_history, format_meal_coach_conte
 from app.ai.models import IntentKind, MealAnalysisResult
 from app.ai.personas import CoachBehaviorConfig
 from app.ai.router import classify_intent
-from app.barcode import (
-    BarcodeLookupStatus,
+from app.barcode.adapter import (
     build_meal_analysis_from_product,
-    decode_barcode_async,
-    fetch_openfoodfacts_product,
     format_product_context_for_llm,
 )
+from app.barcode.client import BarcodeLookupStatus, fetch_openfoodfacts_product
+from app.barcode.decoder import decode_barcode_async
 from app.config import Settings
 from app.db import Database, MealDraftRecord, UserRecord
 from app.google_health.client import GoogleHealthClient
@@ -485,6 +484,7 @@ async def _process_barcode_photo(
             user_agent=settings.openfoodfacts_user_agent,
             language=i18n.language_code,
             fallback_product_name=i18n.msg("barcode.unknown_product", barcode=barcode),
+            http_client=context.bot_data.get("off_http_client"),
         )
     if lookup.status == BarcodeLookupStatus.NOT_FOUND:
         await reply_html_safe(
