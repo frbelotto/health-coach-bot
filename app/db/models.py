@@ -146,3 +146,4 @@ class CleanupStats:
     deleted_logged_entries: int
     deleted_invite_tokens: int
     deleted_oauth_states: int
+    deleted_pending_announcements: int = 0

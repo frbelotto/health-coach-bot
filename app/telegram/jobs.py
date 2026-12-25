@@ -86,13 +86,15 @@ async def cleanup_stale_media_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         or stats.deleted_logged_entries
         or stats.deleted_invite_tokens
         or stats.deleted_oauth_states
+        or stats.deleted_pending_announcements
     ):
         logger.info(
-            "Periodic cleanup purged drafts=%s logged_entries=%s invite_tokens=%s oauth_states=%s legacy_media=%s",
+            "Periodic cleanup purged drafts=%s logged_entries=%s invite_tokens=%s oauth_states=%s pending_announcements=%s legacy_media=%s",
             stats.deleted_drafts,
             stats.deleted_logged_entries,
             stats.deleted_invite_tokens,
             stats.deleted_oauth_states,
+            stats.deleted_pending_announcements,
             len(stats.stale_media_paths),
         )
 
@@ -220,29 +222,51 @@ async def _dispatch_weekly_summary_for_user(
             )
             await _mark_done()
 
-        async def _run_weekly_summary(_is_retry: bool) -> None:
+        async def _run_weekly_summary(is_retry: bool) -> None:
+            active_user = user
+            active_i18n = user_i18n
+            active_llm = llm_config
+            if is_retry:
+                uid = user.telegram_user_id
+                refreshed_user = await db.get_user(uid)
+                if refreshed_user is None or not refreshed_user.weekly_summary_enabled:
+                    await _mark_done()
+                    return
+                active_user = refreshed_user
+                active_i18n = i18n.for_user(
+                    active_user.language_code,
+                    language_name=active_user.language_name,
+                    iana_timezone=active_user.iana_timezone,
+                )
+                refreshed_llm = await db.get_user_llm_config(uid)
+                refreshed_tokens = await db.get_oauth_tokens(uid)
+                if refreshed_llm is None or refreshed_tokens is None:
+                    await _mark_done()
+                    return
+                active_llm = refreshed_llm
+
             summary_text, auth_exc = await fetch_and_generate_weekly_summary(
                 context=context,
-                user=user,
-                user_i18n=user_i18n,
-                llm_config=llm_config,
+                user=active_user,
+                user_i18n=active_i18n,
+                llm_config=active_llm,
                 gh_client=gh_client,
             )
             if auth_exc is not None:
-                await _send_error_safe(f"🔐 {user_i18n.msg(f'auth_errors.{auth_exc.error_key}')}")
+                await _send_error_safe(f"🔐 {active_i18n.msg(f'auth_errors.{auth_exc.error_key}')}")
                 await _mark_done()
                 return
             assert summary_text is not None
             try:
                 sent = await send_message_safe(
                     context.bot,
-                    chat_id=user.telegram_user_id,
-                    text=user_i18n.msg("jobs.weekly_summary_header", summary=summary_text),
+                    chat_id=active_user.telegram_user_id,
+                    text=active_i18n.msg("jobs.weekly_summary_header", summary=summary_text),
                 )
             except Forbidden:
                 logger.info(
                     "Bot blocked by user=%s while delivering weekly summary; marking week complete.",
-                    user.telegram_user_id,
+                    active_user.telegram_user_id,
                 )
                 await _mark_done()
                 return

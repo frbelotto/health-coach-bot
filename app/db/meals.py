@@ -255,10 +255,11 @@ class MealsMixin(DatabaseBase):
                 now_iso=now_iso,
             )
             stale_announce_cutoff = _iso(now_dt - timedelta(days=7))
-            await conn.execute(
+            cur = await conn.execute(
                 "DELETE FROM pending_announcements WHERE created_at <= ?",
                 (stale_announce_cutoff,),
             )
+            deleted_pending_announcements = cur.rowcount
             await conn.commit()
         return CleanupStats(
             stale_media_paths=stale_paths,
@@ -266,6 +267,7 @@ class MealsMixin(DatabaseBase):
             deleted_logged_entries=deleted_logged,
             deleted_invite_tokens=deleted_invites,
             deleted_oauth_states=deleted_states,
+            deleted_pending_announcements=deleted_pending_announcements,
         )
 
     async def create_logged_entry(

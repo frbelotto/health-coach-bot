@@ -402,3 +402,145 @@ async def test_cleanup_stale_media_job_protects_inflight_and_isolates_errors(
     on_terminal.assert_awaited_once_with("expired")
     assert await db.get_meal_draft(draft.id) is not None
     assert 100 not in bot_data[WEEKLY_TIME_STATES_KEY]
+
+
+@pytest.mark.asyncio
+async def test_weekly_summary_queue_full_marks_week_complete(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """When retry_queue rejects a weekly summary as queue_full, the week is marked complete."""
+    settings = make_test_settings(
+        tmp_path,
+        google_client_id="cid",
+        google_client_secret="csec",
+        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
+        oauth_testing_expiry_alert=False,
+        database_path=tmp_path / "test.db",
+    )
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    await db.update_user_locale(
+        100, language_code="en-US", language_name="English", iana_timezone="UTC"
+    )
+    await db.update_user_weekly_summary(100, enabled=True, day_of_week=0, hour=9, minute=0)
+    await db.save_user_llm_config(100, _llm_cfg())
+    await db.save_oauth_tokens(
+        100, access_token="a100", refresh_token="r100", expires_in_seconds=3600, scope="s"
+    )
+
+    bot = SimpleNamespace(send_message=AsyncMock(), edit_message_text=AsyncMock())
+    job_queue = SimpleNamespace(
+        run_once=lambda *a, **kw: SimpleNamespace(schedule_removal=lambda: None)
+    )
+    i18n = I18nService(settings.i18n_locales_dir)
+    gh_client = GoogleHealthClient(settings, db)
+    rq = RetryQueueService(max_pending_per_user=1, retry_delays=(60,))
+    await rq.run_with_retry(
+        operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
+        bot=bot,
+        job_queue=job_queue,
+        i18n=i18n,
+        telegram_user_id=100,
+        chat_id=100,
+        task_label="filler",
+    )
+
+    fetch_spy = AsyncMock(side_effect=ModelUnavailableError("m", "503"))
+    monkeypatch.setattr("app.telegram.jobs.fetch_and_generate_weekly_summary", fetch_spy)
+
+    ctx = SimpleNamespace(
+        bot=bot,
+        job_queue=job_queue,
+        bot_data={
+            "settings": settings,
+            "db": db,
+            "gh_client": gh_client,
+            "i18n": i18n,
+            "retry_queue": rq,
+        },
+    )
+    due_utc = datetime(2026, 12, 7, 9, 5, tzinfo=UTC)
+    await weekly_summary_dispatcher_job(ctx, now_utc=due_utc)
+    assert (await db.get_user(100)).last_weekly_summary_key == "2026-W50"
+
+    fetch_spy.reset_mock()
+    await weekly_summary_dispatcher_job(ctx, now_utc=due_utc + timedelta(minutes=1))
+    fetch_spy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_weekly_summary_retry_refreshes_state_and_aborts_if_disabled_or_unconfigured(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Weekly summary retry re-checks DB state and skips LLM if disabled or LLM config deleted."""
+    settings = make_test_settings(
+        tmp_path,
+        google_client_id="cid",
+        google_client_secret="csec",
+        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
+        oauth_testing_expiry_alert=False,
+        database_path=tmp_path / "test.db",
+    )
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    for uid, is_admin_u in ((100, True), (202, False)):
+        if is_admin_u:
+            await db.ensure_admin_user(uid)
+        else:
+            tok, _ = await db.create_invite_token(created_by=100, label=f"u{uid}")
+            await db.redeem_invite_token(tok, telegram_user_id=uid)
+        await db.update_user_locale(
+            uid, language_code="en-US", language_name="English", iana_timezone="UTC"
+        )
+        await db.update_user_weekly_summary(uid, enabled=True, day_of_week=0, hour=9, minute=0)
+        await db.save_user_llm_config(uid, _llm_cfg())
+        await db.save_oauth_tokens(
+            uid, access_token=f"a{uid}", refresh_token=f"r{uid}", expires_in_seconds=3600, scope="s"
+        )
+
+    fetch_spy = AsyncMock(side_effect=ModelUnavailableError("m", "503"))
+    monkeypatch.setattr("app.telegram.jobs.fetch_and_generate_weekly_summary", fetch_spy)
+
+    bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=10)),
+        edit_message_text=AsyncMock(),
+    )
+    job_queue = SimpleNamespace(
+        run_once=lambda *a, **kw: SimpleNamespace(schedule_removal=lambda: None)
+    )
+    i18n = I18nService(settings.i18n_locales_dir)
+    gh_client = GoogleHealthClient(settings, db)
+    rq = RetryQueueService(retry_delays=(60,))
+    ctx = SimpleNamespace(
+        bot=bot,
+        job_queue=job_queue,
+        bot_data={
+            "settings": settings,
+            "db": db,
+            "gh_client": gh_client,
+            "i18n": i18n,
+            "retry_queue": rq,
+        },
+    )
+
+    due_utc = datetime(2026, 12, 7, 9, 5, tzinfo=UTC)
+    await weekly_summary_dispatcher_job(ctx, now_utc=due_utc)
+    assert rq.active_count_for_user(100) == 1
+    assert rq.active_count_for_user(202) == 1
+
+    # Disable weekly summary for user 100 and delete /llm config for user 202
+    await db.update_user_weekly_summary(100, enabled=False)
+    await db.delete_user_llm_config(202)
+    fetch_spy.reset_mock()
+
+    task_100 = next(t.task_id for t in rq._tasks.values() if t.telegram_user_id == 100)  # noqa: SLF001
+    task_202 = next(t.task_id for t in rq._tasks.values() if t.telegram_user_id == 202)  # noqa: SLF001
+    await rq.execute_task(task_100, bot=bot, job_queue=job_queue, i18n=i18n)
+    await rq.execute_task(task_202, bot=bot, job_queue=job_queue, i18n=i18n)
+
+    fetch_spy.assert_not_awaited()
+    assert (await db.get_user(100)).last_weekly_summary_key == "2026-W50"
+    assert (await db.get_user(202)).last_weekly_summary_key == "2026-W50"

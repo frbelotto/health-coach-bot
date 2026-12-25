@@ -728,3 +728,289 @@ async def test_retry_now_blocks_idor_and_ignores_in_progress_double_tap(
     )
     await handle_callback_query(owner_update, ctx)
     owner_edit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_queue_full_invokes_on_terminal(env_bundle: SimpleNamespace) -> None:
+    """Rejecting a retry task due to user or global queue capacity invokes on_terminal('queue_full')."""
+    rq_user = RetryQueueService(max_pending_per_user=1, retry_delays=(60,))
+    await rq_user.run_with_retry(
+        operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
+        bot=env_bundle.bot,
+        job_queue=env_bundle.job_queue,
+        i18n=env_bundle.i18n,
+        telegram_user_id=555,
+        chat_id=555,
+        task_label="fill_user",
+    )
+    user_on_terminal = AsyncMock()
+    accepted = await rq_user.run_with_retry(
+        operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
+        bot=env_bundle.bot,
+        job_queue=env_bundle.job_queue,
+        i18n=env_bundle.i18n,
+        telegram_user_id=555,
+        chat_id=555,
+        task_label="overflow_user",
+        on_terminal=user_on_terminal,
+    )
+    assert accepted is False
+    user_on_terminal.assert_awaited_once_with("queue_full")
+
+    rq_global = RetryQueueService(
+        max_pending_per_user=5,
+        max_global_pending=1,
+        retry_delays=(60,),
+    )
+    await rq_global.run_with_retry(
+        operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
+        bot=env_bundle.bot,
+        job_queue=env_bundle.job_queue,
+        i18n=env_bundle.i18n,
+        telegram_user_id=555,
+        chat_id=555,
+        task_label="fill_global",
+    )
+    global_on_terminal = AsyncMock()
+    accepted_global = await rq_global.run_with_retry(
+        operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
+        bot=env_bundle.bot,
+        job_queue=env_bundle.job_queue,
+        i18n=env_bundle.i18n,
+        telegram_user_id=777,
+        chat_id=777,
+        task_label="overflow_global",
+        on_terminal=global_on_terminal,
+    )
+    assert accepted_global is False
+    global_on_terminal.assert_awaited_once_with("queue_full")
+
+
+@pytest.mark.asyncio
+async def test_execute_task_acquires_user_lock_before_semaphore(
+    env_bundle: SimpleNamespace,
+) -> None:
+    """User A waiting on its own lock must not exhaust global semaphore slots for User B."""
+    import asyncio
+
+    rq = RetryQueueService(max_concurrency=3, retry_delays=(60,))
+    user_a_ids: list[str] = []
+    for idx in range(3):
+        await rq.run_with_retry(
+            operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
+            bot=env_bundle.bot,
+            job_queue=env_bundle.job_queue,
+            i18n=env_bundle.i18n,
+            telegram_user_id=100,
+            chat_id=100,
+            task_label=f"user_a_{idx}",
+        )
+        user_a_ids = [t.task_id for t in rq._tasks.values() if t.telegram_user_id == 100]  # noqa: SLF001
+
+    b_done = asyncio.Event()
+
+    async def user_b_op(is_retry: bool) -> None:
+        if not is_retry:
+            raise ModelUnavailableError("m", "503")
+        b_done.set()
+
+    await rq.run_with_retry(
+        operation=user_b_op,
+        bot=env_bundle.bot,
+        job_queue=env_bundle.job_queue,
+        i18n=env_bundle.i18n,
+        telegram_user_id=200,
+        chat_id=200,
+        task_label="user_b_task",
+    )
+    user_b_id = next(t.task_id for t in rq._tasks.values() if t.telegram_user_id == 200)  # noqa: SLF001
+
+    async with rq.user_locks.acquire(100):
+        a_runners = [
+            asyncio.create_task(
+                rq.execute_task(
+                    tid,
+                    bot=env_bundle.bot,
+                    job_queue=env_bundle.job_queue,
+                    i18n=env_bundle.i18n,
+                )
+            )
+            for tid in user_a_ids
+        ]
+        while rq.user_locks._waiters.get(100, 0) < 4:  # noqa: SLF001
+            await asyncio.sleep(0)
+
+        result_b = await asyncio.wait_for(
+            rq.execute_task(
+                user_b_id,
+                bot=env_bundle.bot,
+                job_queue=env_bundle.job_queue,
+                i18n=env_bundle.i18n,
+            ),
+            timeout=0.5,
+        )
+        assert result_b == "started"
+        assert b_done.is_set()
+
+    await asyncio.gather(*a_runners)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_and_cancel_all_for_user_cancel_running_task(
+    env_bundle: SimpleNamespace,
+) -> None:
+    """Both cancel_all_for_user() and shutdown() cancel slow in-flight running tasks."""
+    import asyncio
+
+    rq = RetryQueueService(retry_delays=(60,))
+    cancel_all_started = asyncio.Event()
+    cancel_all_gate = asyncio.Event()
+
+    async def slow_op_1(is_retry: bool) -> None:
+        if not is_retry:
+            raise ModelUnavailableError("m", "503")
+        cancel_all_started.set()
+        await cancel_all_gate.wait()
+
+    await rq.run_with_retry(
+        operation=slow_op_1,
+        bot=env_bundle.bot,
+        job_queue=env_bundle.job_queue,
+        i18n=env_bundle.i18n,
+        telegram_user_id=555,
+        chat_id=555,
+        task_label="slow_cancel_all",
+    )
+    tid1 = next(iter(rq._tasks))  # noqa: SLF001
+    runner1 = asyncio.create_task(
+        rq.execute_task(
+            tid1,
+            bot=env_bundle.bot,
+            job_queue=env_bundle.job_queue,
+            i18n=env_bundle.i18n,
+        )
+    )
+    await asyncio.wait_for(cancel_all_started.wait(), timeout=1.0)
+    assert rq.cancel_all_for_user(555) == 1
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(runner1, timeout=0.5)
+
+    shutdown_started = asyncio.Event()
+    shutdown_gate = asyncio.Event()
+
+    async def slow_op_2(is_retry: bool) -> None:
+        if not is_retry:
+            raise ModelUnavailableError("m", "503")
+        shutdown_started.set()
+        await shutdown_gate.wait()
+
+    await rq.run_with_retry(
+        operation=slow_op_2,
+        bot=env_bundle.bot,
+        job_queue=env_bundle.job_queue,
+        i18n=env_bundle.i18n,
+        telegram_user_id=777,
+        chat_id=777,
+        task_label="slow_shutdown",
+    )
+    tid2 = next(iter(rq._tasks))  # noqa: SLF001
+    runner2 = asyncio.create_task(
+        rq.execute_task(
+            tid2,
+            bot=env_bundle.bot,
+            job_queue=env_bundle.job_queue,
+            i18n=env_bundle.i18n,
+        )
+    )
+    await asyncio.wait_for(shutdown_started.wait(), timeout=1.0)
+    await rq.shutdown()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(runner2, timeout=0.5)
+
+
+@pytest.mark.asyncio
+async def test_job_queue_none_sends_manual_notice_not_scheduled(
+    env_bundle: SimpleNamespace,
+) -> None:
+    """When job_queue is None during AUTO_RETRY handling, task stays manual with exhausted_manual text."""
+    rq = RetryQueueService(retry_delays=(120, 300))
+    expected_manual = env_bundle.i18n.msg("ai_retry.exhausted_manual", max_attempts=2)
+
+    await rq.run_with_retry(
+        operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
+        bot=env_bundle.bot,
+        job_queue=env_bundle.job_queue,
+        i18n=env_bundle.i18n,
+        telegram_user_id=555,
+        chat_id=555,
+        task_label="auto_no_jq",
+    )
+    task_id = next(iter(rq._tasks))  # noqa: SLF001
+    task = rq.get_task(task_id)
+    assert task is not None
+
+    await rq.execute_task(
+        task_id,
+        bot=env_bundle.bot,
+        job_queue=None,
+        i18n=env_bundle.i18n,
+        manual_trigger=False,
+    )
+    assert task.status == RetryTaskStatus.AWAITING_MANUAL
+    assert env_bundle.bot.edited_messages[-1]["text"] == expected_manual
+
+    await rq.execute_task(
+        task_id,
+        bot=env_bundle.bot,
+        job_queue=None,
+        i18n=env_bundle.i18n,
+        manual_trigger=True,
+    )
+    assert task.status == RetryTaskStatus.AWAITING_MANUAL
+    assert env_bundle.bot.edited_messages[-1]["text"] == expected_manual
+
+
+@pytest.mark.asyncio
+async def test_handle_retry_exception_scheduler_error_falls_back_to_manual(
+    env_bundle: SimpleNamespace,
+) -> None:
+    """Scheduler RuntimeError inside _handle_retry_exception falls back cleanly to AWAITING_MANUAL."""
+    rq = RetryQueueService(retry_delays=(120, 300))
+    expected_manual = env_bundle.i18n.msg("ai_retry.exhausted_manual", max_attempts=2)
+
+    await rq.run_with_retry(
+        operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
+        bot=env_bundle.bot,
+        job_queue=env_bundle.job_queue,
+        i18n=env_bundle.i18n,
+        telegram_user_id=555,
+        chat_id=555,
+        task_label="sched_fail",
+    )
+    task_id = next(iter(rq._tasks))  # noqa: SLF001
+    task = rq.get_task(task_id)
+    assert task is not None
+
+    class BrokenJobQueue:
+        def run_once(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("scheduler down")
+
+    await rq.execute_task(
+        task_id,
+        bot=env_bundle.bot,
+        job_queue=BrokenJobQueue(),
+        i18n=env_bundle.i18n,
+        manual_trigger=False,
+    )
+    assert task.status == RetryTaskStatus.AWAITING_MANUAL
+    assert env_bundle.bot.edited_messages[-1]["text"] == expected_manual
+
+    await rq.execute_task(
+        task_id,
+        bot=env_bundle.bot,
+        job_queue=BrokenJobQueue(),
+        i18n=env_bundle.i18n,
+        manual_trigger=True,
+    )
+    assert task.status == RetryTaskStatus.AWAITING_MANUAL
+    assert env_bundle.bot.edited_messages[-1]["text"] == expected_manual

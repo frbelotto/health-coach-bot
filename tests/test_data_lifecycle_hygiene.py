@@ -713,3 +713,28 @@ async def test_database_check_health_returns_true(tmp_path: Path) -> None:
     db = Database(tmp_path / "health.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
     assert await db.check_health() is True
+
+
+@pytest.mark.asyncio
+async def test_cleanup_stats_counts_deleted_pending_announcements(tmp_path: Path) -> None:
+    """run_periodic_cleanup() reports the count of purged stale pending_announcements rows."""
+    db = Database(tmp_path / "pending_cleanup.db", encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+
+    now = datetime.now(UTC)
+    stale_ts = (now - timedelta(days=8)).isoformat()
+    fresh_ts = (now - timedelta(days=1)).isoformat()
+    async with db._connect() as conn:  # noqa: SLF001
+        await conn.execute(
+            """
+            INSERT INTO pending_announcements (telegram_user_id, message_text, deliver_after, created_at)
+            VALUES (?, ?, ?, ?), (?, ?, ?, ?)
+            """,
+            (100, "stale", stale_ts, stale_ts, 100, "fresh", fresh_ts, fresh_ts),
+        )
+        await conn.commit()
+
+    stats = await db.run_periodic_cleanup()
+    assert stats.deleted_pending_announcements == 1
+    assert await db.count_pending_announcements() == 1
