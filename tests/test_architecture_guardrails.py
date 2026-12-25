@@ -136,6 +136,19 @@ def _matches_prefix(module: str, prefix: str) -> bool:
 def test_six_layer_import_boundaries() -> None:
     """Enforce the 6-layer DAG import boundaries across `app/`."""
     rules: list[tuple[tuple[str, ...], set[str]]] = [
+        (
+            ("app.observability",),
+            {
+                "pydantic_ai",
+                "logfire",
+                "app.db",
+                "app.google_health",
+                "app.ai",
+                "app.i18n",
+                "app.barcode",
+                "app.telegram",
+            },
+        ),
         (("app.db",), {"pydantic_ai", "app.ai", "app.i18n", "app.barcode", "app.telegram"}),
         (("app.google_health",), {"app.ai", "app.i18n", "app.barcode", "app.telegram"}),
         (("app.ai",), {"app.i18n", "app.barcode", "app.telegram"}),
