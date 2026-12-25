@@ -108,7 +108,6 @@ class Settings(BaseSettings):
         description="Mandatory Fernet key to encrypt OAuth tokens and BYOK API keys at rest in SQLite",
     )
     database_path: Path = Field(default=Path("data/health_coach.db"))
-    media_cache_dir: Path = Field(default=Path("data/media_cache"))
     i18n_locales_dir: Path = Field(default=Path("locales"))
 
     # Local OAuth Server

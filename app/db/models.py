@@ -1,26 +1,23 @@
 """Dataclasses, constants, and UTC timestamp helpers for SQLite persistence."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 INVITE_TOKEN_PURGE_DAYS = 30
 SQLITE_BUSY_TIMEOUT_MS = 5000
-MAX_CUSTOM_PERSONA_CHARS = 300
 _SQLITE_DELETE_CHUNK_SIZE = 500
-_UNSET = object()
+UNSET = object()
 
 
-def _utc_now() -> datetime:
+def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-def _iso(dt: datetime) -> str:
+def iso(dt: datetime) -> str:
     return dt.astimezone(UTC).isoformat()
 
 
-def _parse_iso(value: str | None) -> datetime | None:
+def parse_iso(value: str | None) -> datetime | None:
     if not value:
         return None
     dt = datetime.fromisoformat(value)
@@ -85,7 +82,6 @@ class MealDraftRecord:
     granularity_mode: str
     draft_json: str
     message_history_json: str | None
-    media_paths: list[str]
     created_at: datetime
     updated_at: datetime
     expires_at: datetime
@@ -139,10 +135,10 @@ class UserProfileRecord:
 
 @dataclass(slots=True)
 class CleanupStats:
-    """Summary of rows and legacy media paths purged by periodic maintenance."""
+    """Summary of rows purged by periodic maintenance."""
 
-    stale_media_paths: list[str]
     deleted_drafts: int
     deleted_logged_entries: int
     deleted_invite_tokens: int
     deleted_oauth_states: int
+    deleted_pending_announcements: int = 0

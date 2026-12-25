@@ -31,8 +31,8 @@ Modes:
                ADMIN_TELEGRAM_USER_ID (/llm, /auth, /profile) with
                weekly_summary_enabled=0, purge queues/drafts/history, VACUUM,
                and swap cleanly into the staging volume.
-  --reset      Wipe health_coach.db* and media_cache/ in the staging volume so
-               the next startup initializes an empty database.
+  --reset      Wipe health_coach.db* (and any legacy media_cache/) in the staging
+               volume so the next startup initializes an empty database.
 
 Running staging container behavior:
   (default)    Refuse to modify the staging volume while the staging container
@@ -293,10 +293,8 @@ if media_dir.exists() or media_dir.is_symlink():
     else:
         media_dir.unlink()
 
-media_dir.mkdir(parents=True, exist_ok=True)
-for path in (data_dir, media_dir):
-    os.chown(path, 10001, 10001)
-    os.chmod(path, 0o700)
+os.chown(data_dir, 10001, 10001)
+os.chmod(data_dir, 0o700)
 ' "${DB_FILENAME}"
 
   restart_staging_if_requested
@@ -409,7 +407,7 @@ from pathlib import Path
 os.umask(0o077)
 db_name = sys.argv[1]
 data_dir = Path("/data")
-media_dir = data_dir / "media_cache"
+legacy_media_dir = data_dir / "media_cache"
 target_db = data_dir / db_name
 tmp_db = data_dir / f".{db_name}.tmp"
 
@@ -421,12 +419,11 @@ for suffix in ("", "-wal", "-shm", "-journal"):
     if candidate.exists() or candidate.is_symlink():
         candidate.unlink()
 
-if media_dir.exists() or media_dir.is_symlink():
-    if media_dir.is_dir() and not media_dir.is_symlink():
-        shutil.rmtree(media_dir)
+if legacy_media_dir.exists() or legacy_media_dir.is_symlink():
+    if legacy_media_dir.is_dir() and not legacy_media_dir.is_symlink():
+        shutil.rmtree(legacy_media_dir)
     else:
-        media_dir.unlink()
-media_dir.mkdir(parents=True, exist_ok=True)
+        legacy_media_dir.unlink()
 
 with Path("/in/snapshot.db").open("rb") as src, tmp_db.open("wb") as dst:
     shutil.copyfileobj(src, dst, length=65536)
@@ -437,9 +434,8 @@ os.chown(tmp_db, 10001, 10001)
 os.chmod(tmp_db, 0o600)
 os.replace(tmp_db, target_db)
 
-for path in (data_dir, media_dir):
-    os.chown(path, 10001, 10001)
-    os.chmod(path, 0o700)
+os.chown(data_dir, 10001, 10001)
+os.chmod(data_dir, 0o700)
 ' "${DB_FILENAME}"
 
 restart_staging_if_requested

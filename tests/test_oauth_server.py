@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -8,17 +9,27 @@ import httpx2
 import pytest
 from fastapi.testclient import TestClient
 
-from app.db import Database
-from app.google_health.client import GoogleHealthAccountNotLinkedError, GoogleHealthClient
+from app.google_health.client import GoogleHealthClient
+from app.google_health.scoped import GoogleHealthAccountNotLinkedError
 from app.i18n.service import I18nService
-from app.oauth_server import create_oauth_app, exchange_code_for_tokens
+from app.oauth_server import GOOGLE_HEALTH_SCOPES, create_oauth_app, exchange_code_for_tokens
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.features.account import cmd_auth, cmd_delete_data, cmd_disconnect
-from tests.conftest import TEST_FERNET_KEY, make_test_settings
+from tests.conftest import (
+    RecordingBot,
+    make_callback_update,
+    make_context,
+    make_db,
+    make_test_settings,
+    make_update,
+)
 
 
 @pytest.mark.asyncio
-async def test_per_user_oauth_isolation_and_funnel_callback(tmp_path: Path) -> None:
+async def test_per_user_oauth_isolation_and_funnel_callback(
+    tmp_path: Path,
+    i18n: I18nService,
+) -> None:
     """Verify /oauth/start is removed and /oauth/callback isolates tokens per user."""
     settings = make_test_settings(
         tmp_path,
@@ -26,10 +37,8 @@ async def test_per_user_oauth_isolation_and_funnel_callback(tmp_path: Path) -> N
         google_client_id="client-id",
         google_client_secret="client-secret",
         google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
-        database_path=tmp_path / "test.db",
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
+    db = await make_db(tmp_path, admin_id=None)
     await db.ensure_admin_user(111, username="admin")
     raw_tok, _ = await db.create_invite_token(created_by=111, label="member")
     await db.redeem_invite_token(
@@ -55,7 +64,12 @@ async def test_per_user_oauth_isolation_and_funnel_callback(tmp_path: Path) -> N
 
     notifications: list[tuple[int, str, str | None]] = []
 
-    async def on_complete(uid: int, status: str, redirect_uri: str | None) -> None:
+    async def on_complete(
+        uid: int,
+        status: str,
+        redirect_uri: str | None,
+        missing_scopes: list[str] | None = None,
+    ) -> None:
         notifications.append((uid, status, redirect_uri))
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
@@ -63,7 +77,7 @@ async def test_per_user_oauth_isolation_and_funnel_callback(tmp_path: Path) -> N
         app = create_oauth_app(
             settings,
             db,
-            i18n=I18nService(settings.i18n_locales_dir),
+            i18n=i18n,
             gh_client=gh_client,
             on_oauth_complete=on_complete,
         )
@@ -90,11 +104,8 @@ async def test_users_get_identity_account_not_linked_revokes_and_skips_db(tmp_pa
         google_client_id="client-id",
         google_client_secret="client-secret",
         google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
-        database_path=tmp_path / "test.db",
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(111)
+    db = await make_db(tmp_path, admin_id=111)
 
     revoked_tokens: list[str] = []
 
@@ -151,6 +162,7 @@ async def test_users_get_identity_account_not_linked_revokes_and_skips_db(tmp_pa
 async def test_privacy_consent_gate_and_disconnect(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    i18n: I18nService,
 ) -> None:
     """Verify /auth requires privacy acceptance first and /disconnect revokes & deletes tokens."""
     settings = make_test_settings(
@@ -159,48 +171,28 @@ async def test_privacy_consent_gate_and_disconnect(
         google_client_id="client-id",
         google_client_secret="client-secret",
         google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
-        database_path=tmp_path / "test.db",
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(111)
+    db = await make_db(tmp_path, admin_id=111)
     await db.update_user_locale(
         111,
         language_code="en-US",
         language_name="English",
         iana_timezone="UTC",
     )
-    i18n = I18nService(settings.i18n_locales_dir)
-    ctx = SimpleNamespace(
-        bot=SimpleNamespace(),
-        bot_data={"settings": settings, "db": db, "i18n": i18n},
-    )
+    ctx = make_context(bot=SimpleNamespace(), settings=settings, db=db, i18n=i18n)
 
-    reply_html = AsyncMock()
-    await cmd_auth(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=111),
-            message=SimpleNamespace(reply_html=reply_html),
-        ),
-        ctx,
-    )
-    assert "Privacy" in reply_html.await_args.args[0]
+    auth_upd = make_update(user_id=111)
+    await cmd_auth(auth_upd, ctx)
+    assert "Privacy" in auth_upd.message.reply_html.await_args.args[0]
     assert (await db.get_user(111)).privacy_accepted_at is None
 
-    edit_mock = AsyncMock()
-    await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=111),
-            callback_query=SimpleNamespace(
-                data="privacy:accept",
-                answer=AsyncMock(),
-                edit_message_text=edit_mock,
-            ),
-        ),
-        ctx,
-    )
+    accept_cb = make_callback_update("privacy:accept", user_id=111)
+    await handle_callback_query(accept_cb, ctx)
     assert (await db.get_user(111)).privacy_accepted_at is not None
-    assert "accounts.google.com/o/oauth2/v2/auth" in edit_mock.await_args.kwargs["text"]
+    assert (
+        "accounts.google.com/o/oauth2/v2/auth"
+        in accept_cb.callback_query.edit_message_text.await_args.kwargs["text"]
+    )
 
     # Connect then /disconnect
     await db.save_oauth_tokens(
@@ -212,14 +204,7 @@ async def test_privacy_consent_gate_and_disconnect(
     )
     revoke_mock = AsyncMock(return_value=True)
     monkeypatch.setattr("app.telegram.features.account.revoke_google_token", revoke_mock)
-    disc_reply = AsyncMock()
-    await cmd_disconnect(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=111),
-            message=SimpleNamespace(reply_html=disc_reply, reply_text=AsyncMock()),
-        ),
-        ctx,
-    )
+    await cmd_disconnect(make_update(user_id=111), ctx)
     revoke_mock.assert_awaited_once_with("ref-111")
     assert await db.get_oauth_tokens(111) is None
 
@@ -228,6 +213,8 @@ async def test_privacy_consent_gate_and_disconnect(
 async def test_delete_data_member_vs_admin(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    i18n: I18nService,
+    bot: RecordingBot,
 ) -> None:
     """Verify member /delete_data offboards completely while admin /delete_data preserves role."""
     settings = make_test_settings(
@@ -236,11 +223,8 @@ async def test_delete_data_member_vs_admin(
         google_client_id="client-id",
         google_client_secret="client-secret",
         google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
-        database_path=tmp_path / "test.db",
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(111)
+    db = await make_db(tmp_path, admin_id=111)
     raw_tok, _ = await db.create_invite_token(created_by=111, label="member")
     await db.redeem_invite_token(
         raw_tok, telegram_user_id=222, username="member", display_name="Member"
@@ -257,53 +241,20 @@ async def test_delete_data_member_vs_admin(
     revoke_mock = AsyncMock(return_value=True)
     monkeypatch.setattr("app.telegram.features.account.revoke_google_token", revoke_mock)
     retry_queue = SimpleNamespace(cancel_all_for_user=lambda uid: 1)
-    bot = SimpleNamespace(delete_my_commands=AsyncMock())
-    i18n = I18nService(settings.i18n_locales_dir)
-    ctx = SimpleNamespace(
-        bot=bot,
-        bot_data={"settings": settings, "db": db, "i18n": i18n, "retry_queue": retry_queue},
-    )
+    ctx = make_context(bot=bot, settings=settings, db=db, i18n=i18n, retry_queue=retry_queue)
 
     # Member confirmation prompt & deletion
-    member_prompt = AsyncMock()
-    await cmd_delete_data(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=222),
-            message=SimpleNamespace(reply_html=member_prompt),
-        ),
-        ctx,
-    )
-    assert "need a new invite" in member_prompt.await_args.args[0]
+    member_upd = make_update(user_id=222)
+    await cmd_delete_data(member_upd, ctx)
+    assert "need a new invite" in member_upd.message.reply_html.await_args.args[0]
 
-    member_edit = AsyncMock()
-    await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=222),
-            callback_query=SimpleNamespace(
-                data="deldata:confirm",
-                answer=AsyncMock(),
-                edit_message_text=member_edit,
-            ),
-        ),
-        ctx,
-    )
+    await handle_callback_query(make_callback_update("deldata:confirm", user_id=222), ctx)
     assert await db.get_user(222) is None
     assert await db.get_oauth_tokens(222) is None
     bot.delete_my_commands.assert_awaited_once()
 
     # Admin deletion preserves admin row & role
-    admin_edit = AsyncMock()
-    await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=111),
-            callback_query=SimpleNamespace(
-                data="deldata:confirm",
-                answer=AsyncMock(),
-                edit_message_text=admin_edit,
-            ),
-        ),
-        ctx,
-    )
+    await handle_callback_query(make_callback_update("deldata:confirm", user_id=111), ctx)
     admin_user = await db.get_user(111)
     assert admin_user is not None and admin_user.role == "admin"
     assert await db.get_oauth_tokens(111) is None
@@ -312,25 +263,23 @@ async def test_delete_data_member_vs_admin(
 @pytest.mark.asyncio
 async def test_oauth_app_security_headers_healthz_error_state_and_xss_escape(
     tmp_path: Path,
+    i18n: I18nService,
 ) -> None:
-    """Verify CSP/X-Frame-Options, openapi disabled, /healthz 503, error state consumption, and XSS escape."""
+    """Verify strict security headers, openapi disabled, /healthz 503, error state consumption, and XSS escape."""
     settings = make_test_settings(
         tmp_path,
         admin_telegram_user_id=111,
         google_client_id="client-id",
         google_client_secret="client-secret",
         google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
-        database_path=tmp_path / "test.db",
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(111)
+    db = await make_db(tmp_path, admin_id=111)
     await db.save_oauth_state("state-to-consume-on-error", 111, ttl_minutes=15)
 
     unhealthy_app = create_oauth_app(
         settings,
         db,
-        i18n=I18nService(settings.i18n_locales_dir),
+        i18n=i18n,
         healthcheck=AsyncMock(return_value=False),
     )
     with TestClient(unhealthy_app) as client:
@@ -343,9 +292,13 @@ async def test_oauth_app_security_headers_healthz_error_state_and_xss_escape(
         )
         assert resp.status_code == 400
         assert "<script>" not in resp.text
-        assert "authorization_denied" in resp.text
-        assert resp.headers["X-Frame-Options"] == "DENY"
-        assert "frame-ancestors 'none'" in resp.headers["Content-Security-Policy"]
+        assert "alert(1)" not in resp.text
+        assert "<code>authorization_denied</code>" in resp.text
+        assert resp.headers.get("cache-control") == "no-store"
+        assert resp.headers.get("x-content-type-options") == "nosniff"
+        assert resp.headers.get("referrer-policy") == "no-referrer"
+        assert resp.headers.get("x-frame-options") == "DENY"
+        assert "frame-ancestors 'none'" in resp.headers.get("content-security-policy", "")
 
     assert await db.consume_oauth_state("state-to-consume-on-error") is None
 
@@ -355,21 +308,14 @@ async def test_exchange_code_partial_scopes_and_preserves_refresh_issued_at(
     tmp_path: Path,
 ) -> None:
     """Partial scopes are accepted with missing_scopes returned; reused refresh keeps refresh_issued_at."""
-    from datetime import UTC, datetime, timedelta
-
-    from app.oauth_server import GOOGLE_HEALTH_SCOPES
-
     settings = make_test_settings(
         tmp_path,
         admin_telegram_user_id=111,
         google_client_id="client-id",
         google_client_secret="client-secret",
         google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
-        database_path=tmp_path / "test.db",
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(111)
+    db = await make_db(tmp_path, admin_id=111)
     await db.save_oauth_tokens(
         111,
         access_token="old-acc",
@@ -425,11 +371,8 @@ async def test_exchange_code_does_not_revoke_existing_refresh_token_on_unlinked_
         google_client_id="client-id",
         google_client_secret="client-secret",
         google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
-        database_path=tmp_path / "test.db",
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(111)
+    db = await make_db(tmp_path, admin_id=111)
     await db.save_oauth_tokens(
         111,
         access_token="old-acc",
@@ -469,3 +412,64 @@ async def test_exchange_code_does_not_revoke_existing_refresh_token_on_unlinked_
     assert len(revoked_bodies) == 1
     assert "brand-new-unlinked-acc" in revoked_bodies[0]
     assert "existing-ref-do-not-revoke" not in revoked_bodies[0]
+
+
+@pytest.mark.asyncio
+async def test_oauth_state_cross_user_hijack_and_revoked_user_rejected(tmp_path: Path) -> None:
+    """Verify OAuth state cannot be replayed or completed for a revoked/deleted user."""
+    settings = make_test_settings(
+        tmp_path,
+        google_client_id="cid",
+        google_client_secret="csec",
+        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
+    )
+    db = await make_db(tmp_path, admin_id=100, db_path=settings.database_path)
+    raw_tok, _ = await db.create_invite_token(created_by=100, label="member")
+    await db.redeem_invite_token(
+        raw_tok, telegram_user_id=202, username="member", display_name="Member"
+    )
+    await db.save_oauth_state("state-202", 202, ttl_minutes=15)
+
+    # Revoke member 202 before callback arrives
+    await db.delete_user_completely(202)
+
+    app = create_oauth_app(settings, db, i18n=I18nService(settings.i18n_locales_dir))
+    with TestClient(app) as client:
+        resp = client.get("/oauth/callback", params={"code": "code-202", "state": "state-202"})
+        assert resp.status_code == 400
+        # Replay attempt also fails
+        replay = client.get("/oauth/callback", params={"code": "code-202", "state": "state-202"})
+        assert replay.status_code == 400
+
+    assert await db.get_oauth_tokens(100) is None
+    assert await db.get_oauth_tokens(202) is None
+
+
+@pytest.mark.asyncio
+async def test_account_not_linked_unsafe_redirect_uri_xss_blocked(tmp_path: Path) -> None:
+    """Verify non-https redirect_uri values from Google error payloads are never rendered as href."""
+    settings = make_test_settings(tmp_path)
+    db = await make_db(tmp_path, admin_id=None, db_path=settings.database_path)
+
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            400,
+            json={
+                "error": {
+                    "code": 400,
+                    "details": [
+                        {
+                            "reason": "ACCOUNT_NOT_LINKED",
+                            "metadata": {"redirect_uri": "javascript:alert(1)"},
+                        }
+                    ],
+                }
+            },
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        gh = GoogleHealthClient(settings, db, http_client=http_client)
+        with pytest.raises(GoogleHealthAccountNotLinkedError) as exc_info:
+            await gh.verify_account_linked("acc-tok")
+
+    assert exc_info.value.redirect_uri is None

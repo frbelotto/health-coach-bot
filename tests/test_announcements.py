@@ -10,20 +10,29 @@ from unittest.mock import AsyncMock
 import pytest
 from telegram.error import Forbidden, NetworkError, RetryAfter
 
+from app.config import Settings
 from app.db import Database
 from app.i18n.service import I18nService
-from app.telegram.announcements import (
-    broadcast_admin_announcement,
-    dispatch_due_pending_announcements,
+from app.telegram.announcement_schedule import (
     get_announce_queue_status,
     is_within_business_hours,
     next_business_window_utc,
 )
+from app.telegram.announcements import (
+    broadcast_admin_announcement,
+    dispatch_due_pending_announcements,
+)
 from app.telegram.callbacks import handle_callback_query
-from app.telegram.features.admin import build_announce_preview_and_keyboard, cmd_announce
+from app.telegram.features.admin_announce import build_announce_preview_and_keyboard, cmd_announce
 from app.telegram.handlers import handle_text
 from app.telegram.jobs import pending_announcement_dispatcher_job
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
+from tests.conftest import (
+    RecordingBot,
+    make_callback_update,
+    make_context,
+    make_db,
+    make_update,
+)
 
 
 def test_business_hours_and_next_window_calculation() -> None:
@@ -47,24 +56,11 @@ def test_business_hours_and_next_window_calculation() -> None:
     assert not is_within_business_hours("Invalid/Timezone")
 
 
-@pytest.mark.asyncio
-async def test_manual_announce_business_hours_queue_cooldown_and_per_locale_translation(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Verify immediate send in 09:00-18:00, queueing off-hours, 1x translation, and 24h anti-spam."""
-    settings = make_test_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-    await db.save_user_llm_config(100, TEST_LLM_CONFIG)
+async def _seed_announce_members(tmp_path: Path, ref_utc: datetime) -> Database:
+    db = await make_db(tmp_path, with_llm=True)
     await db.update_user_locale(
         100, language_code="pt-BR", language_name="Português (Brasil)", iana_timezone="UTC"
     )
-
-    # 201: UTC (14:00 at ref_utc -> business hours!)
-    # 202: America/Los_Angeles (06:00 at ref_utc -> off-hours, queued for 09:00 PST = 17:00 UTC)
-    # 203: UTC, already announced 2 hours ago -> skipped by 24h anti-spam cooldown
     for uid, loc, name, tz_name in (
         (201, "pt-BR", "Português (Brasil)", "UTC"),
         (202, "es-ES", "Español", "America/Los_Angeles"),
@@ -75,10 +71,19 @@ async def test_manual_announce_business_hours_queue_cooldown_and_per_locale_tran
         await db.update_user_locale(
             uid, language_code=loc, language_name=name, iana_timezone=tz_name
         )
-
-    ref_utc = datetime(2026, 12, 14, 14, 0, tzinfo=UTC)
     await db.mark_user_announced(203, announced_at=ref_utc - timedelta(hours=2))
+    return db
 
+
+@pytest.mark.asyncio
+async def test_manual_announce_respects_business_hours_cooldown_and_translates_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    bot: RecordingBot,
+) -> None:
+    """Verify immediate send in 09:00-18:00, queueing off-hours, 1x translation, and 24h cooldown."""
+    ref_utc = datetime(2026, 12, 14, 14, 0, tzinfo=UTC)
+    db = await _seed_announce_members(tmp_path, ref_utc)
     translated_calls: list[str] = []
 
     async def fake_translate(_cfg, *, text: str, language_code: str, **_kwargs) -> str:
@@ -95,7 +100,6 @@ async def test_manual_announce_business_hours_queue_cooldown_and_per_locale_tran
     monkeypatch.setattr("app.telegram.messaging.send_message_safe", fake_send)
     monkeypatch.setattr("app.telegram.announcements.asyncio.sleep", AsyncMock())
 
-    bot = SimpleNamespace(send_message=AsyncMock())
     stats = await broadcast_admin_announcement(
         bot,
         db,
@@ -107,14 +111,45 @@ async def test_manual_announce_business_hours_queue_cooldown_and_per_locale_tran
     )
 
     assert sorted(translated_calls) == ["es-ES", "pt-BR"]
-    assert stats.sent == 1
-    assert stats.queued == 1
-    assert stats.skipped_cooldown == 1
+    assert (stats.sent, stats.queued, stats.skipped_cooldown) == (1, 1, 1)
     assert stats.translated_locales == ["pt-BR"]
     assert stats.fallback_locales == ["es-ES"]
     assert sent_payloads == [(201, "[pt-BR] New Coach styles are available!")]
 
-    # Re-running immediately must skip ALL 3 users (201 & 203 cooldown, 202 already queued)
+
+@pytest.mark.asyncio
+async def test_manual_announce_repeat_blocked_and_off_hours_dispatches_at_9am(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings: Settings,
+    i18n: I18nService,
+    bot: RecordingBot,
+) -> None:
+    """Repeat blast and preview are blocked by cooldown; queued row delivers at 09:00 local."""
+    ref_utc = datetime(2026, 12, 14, 14, 0, tzinfo=UTC)
+    db = await _seed_announce_members(tmp_path, ref_utc)
+    sent_payloads: list[tuple[int, str]] = []
+
+    async def fake_translate(_cfg, *, text: str, language_code: str, **_kwargs) -> str:
+        if language_code == "es-ES":
+            raise RuntimeError("transient error")
+        return f"[{language_code}] {text}"
+
+    async def fake_send(_bot, *, chat_id: int, text: str, **_kwargs) -> None:
+        sent_payloads.append((chat_id, text))
+
+    monkeypatch.setattr("app.telegram.messaging.send_message_safe", fake_send)
+    monkeypatch.setattr("app.telegram.announcements.asyncio.sleep", AsyncMock())
+
+    await broadcast_admin_announcement(
+        bot,
+        db,
+        admin_user_id=100,
+        raw_text="New Coach styles are available!",
+        bot_data={},
+        now_utc=ref_utc,
+        translator=fake_translate,
+    )
     stats_repeat = await broadcast_admin_announcement(
         bot,
         db,
@@ -127,9 +162,7 @@ async def test_manual_announce_business_hours_queue_cooldown_and_per_locale_tran
     assert stats_repeat.total_eligible == 0
     assert stats_repeat.skipped_cooldown == 3
 
-    # Preview also blocks sending when all recipients are in 24h cooldown
-    i18n = I18nService(settings.i18n_locales_dir)
-    ctx = SimpleNamespace(bot=bot, bot_data={"settings": settings, "db": db, "i18n": i18n})
+    ctx = make_context(bot=bot, settings=settings, db=db, i18n=i18n)
     preview_html, preview_kb = await build_announce_preview_and_keyboard(
         context=ctx,
         db=db,
@@ -140,7 +173,6 @@ async def test_manual_announce_business_hours_queue_cooldown_and_per_locale_tran
     assert "Anti-spam cooldown active" in preview_html
     assert preview_kb is None
 
-    # Before 09:00 PST (16:00 UTC = 08:00 PST), queued row for 202 is NOT sent yet
     sent_payloads.clear()
     await pending_announcement_dispatcher_job(
         ctx, now_utc=datetime(2026, 12, 14, 16, 0, tzinfo=UTC)
@@ -148,7 +180,6 @@ async def test_manual_announce_business_hours_queue_cooldown_and_per_locale_tran
     assert sent_payloads == []
     assert await db.count_pending_announcements() == 1
 
-    # At 09:00 PST (17:00 UTC), queued row for 202 IS delivered and deleted from SQLite
     await pending_announcement_dispatcher_job(
         ctx, now_utc=datetime(2026, 12, 14, 17, 0, tzinfo=UTC)
     )
@@ -161,13 +192,10 @@ async def test_manual_announce_business_hours_queue_cooldown_and_per_locale_tran
 @pytest.mark.asyncio
 async def test_pending_queue_resilience_forbidden_retryafter_network_error(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    db: Database,
+    bot: RecordingBot,
 ) -> None:
     """Queued dispatcher deletes row on Forbidden, retries RetryAfter, and retains row on NetworkError."""
-    settings = make_test_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
     tok, _ = await db.create_invite_token(created_by=100, label="m1")
     await db.redeem_invite_token(tok, telegram_user_id=200)
     await db.update_user_locale(
@@ -180,7 +208,6 @@ async def test_pending_queue_resilience_forbidden_retryafter_network_error(
         message_text="Hello!",
         deliver_after=due_at,
     )
-    bot = SimpleNamespace(send_message=AsyncMock())
     monkeypatch.setattr("app.telegram.announcements.asyncio.sleep", AsyncMock())
 
     # 1. NetworkError -> retains row for next cycle
@@ -227,13 +254,12 @@ async def test_pending_queue_resilience_forbidden_retryafter_network_error(
 async def test_admin_announce_commands_callbacks_and_non_admin_guard(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    settings: Settings,
+    i18n: I18nService,
+    bot: RecordingBot,
 ) -> None:
     """Verify /announce interactive preview, confirm callback, /announce status, and non-admin guard."""
-    settings = make_test_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-    await db.save_user_llm_config(100, TEST_LLM_CONFIG)
+    db = await make_db(tmp_path, with_llm=True)
     await db.update_user_locale(
         100, language_code="en-US", language_name="English", iana_timezone="UTC"
     )
@@ -243,56 +269,24 @@ async def test_admin_announce_commands_callbacks_and_non_admin_guard(
         201, language_code="pt-BR", language_name="Português (Brasil)", iana_timezone="UTC"
     )
 
-    i18n = I18nService(settings.i18n_locales_dir)
-    bot = SimpleNamespace(send_message=AsyncMock())
-    ctx = SimpleNamespace(bot=bot, bot_data={"settings": settings, "db": db, "i18n": i18n})
+    ctx = make_context(bot=bot, settings=settings, db=db, i18n=i18n)
 
     # Non-admin rejected
     non_admin_reply = AsyncMock()
-    await cmd_announce(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=201),
-            message=SimpleNamespace(text="/announce hi", reply_html=non_admin_reply),
-        ),
-        ctx,
-    )
+    await cmd_announce(make_update("/announce hi", user_id=201, reply_html=non_admin_reply), ctx)
     non_admin_reply.assert_not_awaited()
 
     non_admin_edit = AsyncMock()
     await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=201),
-            callback_query=SimpleNamespace(
-                data="ann:confirm:fake",
-                answer=AsyncMock(),
-                edit_message_text=non_admin_edit,
-            ),
-        ),
+        make_callback_update("ann:confirm:fake", user_id=201, edit_message_text=non_admin_edit),
         ctx,
     )
     assert "Unauthorized" in non_admin_edit.await_args.kwargs["text"]
 
     # Admin interactive /announce -> text -> preview -> confirm
-    await cmd_announce(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(text="/announce", reply_html=AsyncMock()),
-        ),
-        ctx,
-    )
+    await cmd_announce(make_update("/announce"), ctx)
     preview_reply = AsyncMock()
-    await handle_text(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(
-                text="Bot update completed.",
-                reply_html=preview_reply,
-                reply_text=AsyncMock(),
-                chat=SimpleNamespace(send_action=AsyncMock()),
-            ),
-        ),
-        ctx,
-    )
+    await handle_text(make_update("Bot update completed.", reply_html=preview_reply), ctx)
     markup = preview_reply.await_args.kwargs["reply_markup"]
     confirm_cb = markup.inline_keyboard[0][0].callback_data
 
@@ -305,14 +299,7 @@ async def test_admin_announce_commands_callbacks_and_non_admin_guard(
 
     confirm_edit = AsyncMock()
     await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            callback_query=SimpleNamespace(
-                data=confirm_cb,
-                answer=AsyncMock(),
-                edit_message_text=confirm_edit,
-            ),
-        ),
+        make_callback_update(confirm_cb, edit_message_text=confirm_edit),
         ctx,
     )
     assert "Admin Broadcast Processed" in confirm_edit.await_args.kwargs["text"]
@@ -320,26 +307,13 @@ async def test_admin_announce_commands_callbacks_and_non_admin_guard(
     # Re-clicking expired/single-use draft fails safely
     reuse_edit = AsyncMock()
     await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            callback_query=SimpleNamespace(
-                data=confirm_cb,
-                answer=AsyncMock(),
-                edit_message_text=reuse_edit,
-            ),
-        ),
+        make_callback_update(confirm_cb, edit_message_text=reuse_edit),
         ctx,
     )
     assert "expired" in reuse_edit.await_args.kwargs["text"].lower()
 
     status_reply = AsyncMock()
-    await cmd_announce(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(text="/announce status", reply_html=status_reply),
-        ),
-        ctx,
-    )
+    await cmd_announce(make_update("/announce status", reply_html=status_reply), ctx)
     assert "Admin /announce Status" in status_reply.await_args.args[0]
     q_status = await get_announce_queue_status(db, admin_user_id=100)
     assert q_status.total_other_onboarded == 1
@@ -348,15 +322,14 @@ async def test_admin_announce_commands_callbacks_and_non_admin_guard(
 @pytest.mark.asyncio
 async def test_announce_status_off_hours_count_and_shared_broadcast_lock(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
+    bot: RecordingBot,
 ) -> None:
     """Verify off_hours_eligible in /announce status and shared lock reuse in queued dispatcher."""
     from app.telegram.announcements import _BROADCAST_LOCK_KEY
 
-    settings = make_test_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
     await db.update_user_locale(
         100, language_code="en-US", language_name="English", iana_timezone="UTC"
     )
@@ -371,17 +344,9 @@ async def test_announce_status_off_hours_count_and_shared_broadcast_lock(
     assert q_status.in_business_hours_now == 0
     assert q_status.off_hours_eligible == 1
 
-    i18n = I18nService(settings.i18n_locales_dir)
-    bot = SimpleNamespace(send_message=AsyncMock())
-    ctx = SimpleNamespace(bot=bot, bot_data={"settings": settings, "db": db, "i18n": i18n})
+    ctx = make_context(bot=bot, settings=settings, db=db, i18n=i18n)
     status_reply = AsyncMock()
-    await cmd_announce(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(text="/announce status", reply_html=status_reply),
-        ),
-        ctx,
-    )
+    await cmd_announce(make_update("/announce status", reply_html=status_reply), ctx)
     assert "Eligible off-hours" in status_reply.await_args.args[0]
 
     monkeypatch.setattr("app.telegram.messaging.send_message_safe", AsyncMock())
@@ -393,23 +358,21 @@ async def test_announce_status_off_hours_count_and_shared_broadcast_lock(
 @pytest.mark.asyncio
 async def test_announce_length_cap_bad_request_invalid_tz_and_extended_retry_after(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
+    bot: RecordingBot,
 ) -> None:
     """Enforce <=3500 cap, delete BadRequest/invalid-tz rows, and keep extended RetryAfter rows."""
     from telegram.error import BadRequest, RetryAfter
 
     from app.telegram.announcements import ADMIN_ANNOUNCE_MAX_LENGTH
-    from app.telegram.features.admin import build_announce_preview_and_keyboard
+    from app.telegram.features.admin_announce import build_announce_preview_and_keyboard
 
-    settings = make_test_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
     await db.update_user_locale(
         100, language_code="en-US", language_name="English", iana_timezone="UTC"
     )
-    i18n = I18nService(settings.i18n_locales_dir)
-    ctx = SimpleNamespace(bot=None, bot_data={"settings": settings, "db": db, "i18n": i18n})
+    ctx = make_context(bot=None, settings=settings, db=db, i18n=i18n)
 
     too_long = "A" * (ADMIN_ANNOUNCE_MAX_LENGTH + 1)
     preview, kb = await build_announce_preview_and_keyboard(
@@ -425,7 +388,7 @@ async def test_announce_length_cap_bad_request_invalid_tz_and_extended_retry_aft
         await db.update_user_locale(
             uid, language_code="en-US", language_name="English", iana_timezone="UTC"
         )
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         await conn.execute(
             "UPDATE users SET iana_timezone = ? WHERE telegram_user_id = ?",
             ("Mars/Phobos", 302),
@@ -448,7 +411,6 @@ async def test_announce_length_cap_bad_request_invalid_tz_and_extended_retry_aft
 
     monkeypatch.setattr("app.telegram.messaging.send_message_safe", fake_send_safe)
     monkeypatch.setattr("app.telegram.announcements.asyncio.sleep", AsyncMock())
-    bot = SimpleNamespace(send_message=AsyncMock())
 
     sent, blocked, failed = await dispatch_due_pending_announcements(
         bot, db, bot_data=ctx.bot_data, now_utc=ref_utc
@@ -456,3 +418,14 @@ async def test_announce_length_cap_bad_request_invalid_tz_and_extended_retry_aft
     assert (sent, blocked, failed) == (0, 0, 2)
     remaining_uids = await db.list_pending_announcement_user_ids()
     assert remaining_uids == {303}
+
+
+def test_announcements_handle_value_error_from_invalid_zoneinfo() -> None:
+    """Timezones triggering ValueError in ZoneInfo return safe defaults instead of raising."""
+    from app.telegram.announcement_schedule import has_valid_timezone
+
+    ref_utc = datetime(2026, 12, 14, 14, 0, tzinfo=UTC)
+    for bad_tz in ("../UTC", "America/../New_York", "/UTC"):
+        assert is_within_business_hours(bad_tz, now_utc=ref_utc) is False
+        assert next_business_window_utc(bad_tz, now_utc=ref_utc) == ref_utc
+        assert has_valid_timezone(bad_tz) is False

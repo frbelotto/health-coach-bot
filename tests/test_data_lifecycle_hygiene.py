@@ -12,36 +12,34 @@ from pydantic_ai import BinaryContent
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 
 from app.ai.models import MealAnalysisResult
+from app.config import Settings
 from app.db import Database, hash_oauth_state
-from app.google_health.client import GoogleHealthAPIError
+from app.google_health.scoped import GoogleHealthAPIError
 from app.i18n.service import TEMPLATES_DIR, I18nService
 from app.telegram.callbacks import handle_callback_query
-from app.telegram.features.admin import cmd_revoke
-from app.telegram.features.meals import handle_photo
-from app.telegram.handlers import handle_text
-from app.telegram.jobs import cleanup_stale_media_job
-from app.telegram.retry_queue import RetryQueueService, RetryTask, RetryTaskStatus
+from app.telegram.handlers import handle_photo, handle_text
+from app.telegram.jobs import periodic_cleanup_job
+from app.telegram.retry import RetryQueueService, RetryTask, RetryTaskStatus
 from tests.conftest import (
-    TEST_FERNET_KEY,
-    TEST_LLM_CONFIG,
+    make_callback_update,
+    make_context,
+    make_db,
     make_test_settings,
+    make_update,
 )
 from tests.conftest import make_sample_meal as _sample_meal
 from tests.conftest import make_test_jpeg_bytes as _make_jpeg_bytes
 
 
 @pytest.mark.asyncio
-async def test_handle_photo_writes_zero_media_cache_files_and_preserves_refine_image_context(
+async def test_handle_photo_preserves_refine_image_context_in_memory(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    settings: Settings,
+    i18n: I18nService,
 ) -> None:
-    """handle_photo() writes 0 files to media_cache_dir while refine_meal() keeps BinaryContent."""
-    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-    await db.save_user_llm_config(100, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_locales_dir)
+    """handle_photo() keeps image context in memory so refine_meal() keeps BinaryContent."""
+    db = await make_db(tmp_path, with_llm=True)
 
     jpeg_bytes = _make_jpeg_bytes()
     serialized_history = ModelMessagesTypeAdapter.dump_json(
@@ -77,49 +75,27 @@ async def test_handle_photo_writes_zero_media_cache_files_and_preserves_refine_i
     )
 
     tg_file = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(jpeg_bytes)))
-    photo_update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=100),
-        effective_chat=SimpleNamespace(id=100),
-        message=SimpleNamespace(
-            photo=[SimpleNamespace(get_file=AsyncMock(return_value=tg_file))],
-            caption="Lunch",
-            message_id=11,
-            chat=SimpleNamespace(send_action=AsyncMock()),
-            reply_text=AsyncMock(),
-            reply_html=AsyncMock(return_value=SimpleNamespace(message_id=501)),
-        ),
+    photo_update = make_update(
+        user_id=100,
+        photo=[SimpleNamespace(get_file=AsyncMock(return_value=tg_file))],
+        caption="Lunch",
+        message_id=11,
+        reply_html=AsyncMock(return_value=SimpleNamespace(message_id=501)),
     )
-    bot = SimpleNamespace(edit_message_text=AsyncMock())
-    ctx = SimpleNamespace(
-        bot=bot,
-        job_queue=None,
-        bot_data={
-            "settings": settings,
-            "db": db,
-            "gh_client": SimpleNamespace(),
-            "i18n": i18n,
-        },
+    ctx = make_context(
+        bot=SimpleNamespace(edit_message_text=AsyncMock()),
+        settings=settings,
+        db=db,
+        gh_client=SimpleNamespace(),
+        i18n=i18n,
     )
 
     await handle_photo(photo_update, ctx)
-    assert not settings.media_cache_dir.exists()
 
     active_draft = await db.get_active_meal_draft(100)
     assert active_draft is not None
-    assert active_draft.media_paths == []
 
-    refine_update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=100),
-        effective_chat=SimpleNamespace(id=100),
-        message=SimpleNamespace(
-            text="only ate half",
-            message_id=12,
-            chat=SimpleNamespace(send_action=AsyncMock()),
-            reply_text=AsyncMock(),
-            reply_html=AsyncMock(),
-        ),
-    )
-    await handle_text(refine_update, ctx)
+    await handle_text(make_update("only ate half", user_id=100, message_id=12), ctx)
 
     assert len(captured_previous_history) == 1
     assert captured_previous_history[0] is not None
@@ -129,102 +105,16 @@ async def test_handle_photo_writes_zero_media_cache_files_and_preserves_refine_i
     first_part = first_req.parts[0]
     assert isinstance(first_part, UserPromptPart)
     assert any(isinstance(item, BinaryContent) for item in first_part.content)
-    assert not settings.media_cache_dir.exists()
-
-
-@pytest.mark.asyncio
-async def test_legacy_media_cleanup_preserved_on_job_delete_data_and_revoke(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Residual legacy files in media_cache/ are still cleaned up by job, /delete_data, and /revoke."""
-    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-
-    t1, _ = await db.create_invite_token(created_by=100)
-    await db.redeem_invite_token(t1, telegram_user_id=201)
-    t2, _ = await db.create_invite_token(created_by=100)
-    await db.redeem_invite_token(t2, telegram_user_id=202)
-    i18n = I18nService(settings.i18n_locales_dir)
-
-    # 1. Periodic job cleans legacy file referenced in an expired draft
-    u100_dir = settings.media_cache_dir / "100"
-    u100_dir.mkdir(parents=True, exist_ok=True)
-    legacy_job_file = u100_dir / "legacy_job.jpg"
-    legacy_job_file.write_bytes(b"legacy1")
-    d_exp = await db.create_meal_draft(
-        telegram_user_id=100,
-        chat_id=100,
-        granularity_mode="grouped",
-        draft_json="{}",
-        message_history_json="[]",
-        media_paths=[str(legacy_job_file)],
-    )
-    await db.update_meal_draft(d_exp.id, ttl_minutes=-1)
-    await cleanup_stale_media_job(
-        SimpleNamespace(
-            bot=SimpleNamespace(),
-            bot_data={"settings": settings, "db": db, "i18n": i18n},
-        )
-    )
-    assert not legacy_job_file.exists()
-    assert await db.get_meal_draft(d_exp.id) is None
-
-    # 2. /delete_data wipes user's media_cache/<uid>/
-    u201_dir = settings.media_cache_dir / "201"
-    u201_dir.mkdir(parents=True, exist_ok=True)
-    (u201_dir / "legacy_deldata.jpg").write_bytes(b"legacy2")
-    monkeypatch.setattr(
-        "app.telegram.features.account.revoke_google_token", AsyncMock(return_value=True)
-    )
-    await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=201),
-            callback_query=SimpleNamespace(
-                data="deldata:confirm",
-                answer=AsyncMock(),
-                edit_message_text=AsyncMock(),
-            ),
-        ),
-        SimpleNamespace(
-            bot=SimpleNamespace(delete_my_commands=AsyncMock()),
-            bot_data={"settings": settings, "db": db, "i18n": i18n},
-        ),
-    )
-    assert not u201_dir.exists()
-
-    # 3. /revoke wipes target member's media_cache/<uid>/
-    u202_dir = settings.media_cache_dir / "202"
-    u202_dir.mkdir(parents=True, exist_ok=True)
-    (u202_dir / "legacy_revoke.jpg").write_bytes(b"legacy3")
-    await cmd_revoke(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(reply_html=AsyncMock(), reply_text=AsyncMock()),
-        ),
-        SimpleNamespace(
-            bot=SimpleNamespace(delete_my_commands=AsyncMock()),
-            bot_data={"settings": settings, "db": db, "i18n": i18n},
-            args=["202"],
-        ),
-    )
-    assert not u202_dir.exists()
 
 
 @pytest.mark.asyncio
 async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserves_undo(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
 ) -> None:
     """save/cancel delete meal_drafts immediately; ON DELETE SET NULL keeps logged_entries undoable."""
-    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-    i18n = I18nService(settings.i18n_locales_dir)
-
     gh_client = SimpleNamespace(
         create_nutrition_log=AsyncMock(
             return_value="users/me/dataTypes/nutrition-log/dataPoints/dp-1"
@@ -235,12 +125,10 @@ async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserv
         batch_delete=AsyncMock(),
     )
     monkeypatch.setattr(
-        "app.telegram.features.meals.get_today_meal_context",
+        "app.telegram.features.meal_callbacks.get_today_meal_context",
         AsyncMock(return_value=None),
     )
-    ctx = SimpleNamespace(
-        bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n}
-    )
+    ctx = make_context(settings=settings, db=db, gh_client=gh_client, i18n=i18n)
 
     # Cancel immediately deletes the draft row
     d_cancel = await db.create_meal_draft(
@@ -249,20 +137,8 @@ async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserv
         granularity_mode="grouped",
         draft_json=_sample_meal("To Cancel").model_dump_json(),
         message_history_json="[]",
-        media_paths=[],
     )
-    await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            callback_query=SimpleNamespace(
-                data=f"cancel:{d_cancel.id}",
-                answer=AsyncMock(),
-                edit_message_text=AsyncMock(),
-                message=SimpleNamespace(reply_text=AsyncMock()),
-            ),
-        ),
-        ctx,
-    )
+    await handle_callback_query(make_callback_update(f"cancel:{d_cancel.id}", user_id=100), ctx)
     assert await db.get_meal_draft(d_cancel.id) is None
 
     # Save immediately deletes the draft row and leaves logged_entries with draft_id=NULL
@@ -272,19 +148,10 @@ async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserv
         granularity_mode="grouped",
         draft_json=_sample_meal("To Save", with_hydration=True).model_dump_json(),
         message_history_json="[]",
-        media_paths=[],
     )
     save_edit = AsyncMock()
     await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            callback_query=SimpleNamespace(
-                data=f"save:{d_save.id}",
-                answer=AsyncMock(),
-                edit_message_text=save_edit,
-                message=SimpleNamespace(reply_text=AsyncMock()),
-            ),
-        ),
+        make_callback_update(f"save:{d_save.id}", user_id=100, edit_message_text=save_edit),
         ctx,
     )
     assert await db.get_meal_draft(d_save.id) is None
@@ -300,15 +167,7 @@ async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserv
     # Undo deletes Google Health entries and deletes logged_entries rows immediately
     undo_edit = AsyncMock()
     await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            callback_query=SimpleNamespace(
-                data=undo_cb,
-                answer=AsyncMock(),
-                edit_message_text=undo_edit,
-                message=SimpleNamespace(reply_text=AsyncMock()),
-            ),
-        ),
+        make_callback_update(undo_cb, user_id=100, edit_message_text=undo_edit),
         ctx,
     )
     assert gh_client.batch_delete.await_count == 2
@@ -317,82 +176,78 @@ async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserv
     undo_edit.assert_awaited_once_with(text=i18n.msg("callbacks.undo_success"))
 
 
-@pytest.mark.asyncio
-async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_states(
-    tmp_path: Path,
-) -> None:
-    """cleanup_stale_media_job purges expired/legacy rows while respecting protected drafts and valid data."""
-    settings = make_test_settings(
-        tmp_path, database_path=tmp_path / "test.db", undo_retention_days=7
+async def _create_draft(
+    db: Database,
+    *,
+    message_history_json: str = "[]",
+    expire_previous: bool = False,
+    ttl_minutes: int | None = None,
+    status: str | None = None,
+) -> int:
+    draft = await db.create_meal_draft(
+        telegram_user_id=100,
+        chat_id=100,
+        granularity_mode="grouped",
+        draft_json="{}",
+        message_history_json=message_history_json,
+        expire_previous=expire_previous,
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-    i18n = I18nService(settings.i18n_locales_dir)
+    if ttl_minutes is not None or status is not None:
+        await db.update_meal_draft(draft.id, ttl_minutes=ttl_minutes, status=status)
+    return draft.id
 
+
+@pytest.mark.asyncio
+async def test_periodic_cleanup_purges_expired_and_legacy_drafts_respecting_protection(
+    tmp_path: Path,
+    i18n: I18nService,
+) -> None:
+    """periodic_cleanup_job purges expired/legacy drafts while keeping active and protected rows."""
+    settings = make_test_settings(tmp_path, undo_retention_days=7)
+    db = await make_db(tmp_path)
     now = datetime.now(UTC)
 
-    # Drafts
-    d_exp = await db.create_meal_draft(
-        telegram_user_id=100,
-        chat_id=100,
-        granularity_mode="grouped",
-        draft_json="{}",
-        message_history_json="[]",
-        media_paths=[],
-    )
-    d_prot = await db.create_meal_draft(
-        telegram_user_id=100,
-        chat_id=100,
-        granularity_mode="grouped",
-        draft_json="{}",
-        message_history_json="[]",
-        media_paths=[],
-        expire_previous=False,
-    )
-    d_active = await db.create_meal_draft(
-        telegram_user_id=100,
-        chat_id=100,
-        granularity_mode="grouped",
-        draft_json="{}",
-        message_history_json="[]",
-        media_paths=[],
-        expire_previous=False,
-    )
-    d_leg_saved = await db.create_meal_draft(
-        telegram_user_id=100,
-        chat_id=100,
-        granularity_mode="grouped",
-        draft_json="{}",
-        message_history_json="",
-        media_paths=[],
-        expire_previous=False,
-    )
-    d_leg_cancelled = await db.create_meal_draft(
-        telegram_user_id=100,
-        chat_id=100,
-        granularity_mode="grouped",
-        draft_json="{}",
-        message_history_json="",
-        media_paths=[],
-        expire_previous=False,
-    )
-    d_leg_expired = await db.create_meal_draft(
-        telegram_user_id=100,
-        chat_id=100,
-        granularity_mode="grouped",
-        draft_json="{}",
-        message_history_json="",
-        media_paths=[],
-        expire_previous=False,
-    )
-    await db.update_meal_draft(d_exp.id, ttl_minutes=-1)
-    await db.update_meal_draft(d_prot.id, ttl_minutes=-1)
-    await db.update_meal_draft(d_leg_saved.id, status="saved")
-    await db.update_meal_draft(d_leg_cancelled.id, status="cancelled")
-    await db.update_meal_draft(d_leg_expired.id, status="expired")
+    d_exp = await _create_draft(db, expire_previous=True, ttl_minutes=-1)
+    d_prot = await _create_draft(db, ttl_minutes=-1)
+    d_active = await _create_draft(db)
+    d_leg_saved = await _create_draft(db, message_history_json="", status="saved")
+    d_leg_cancelled = await _create_draft(db, message_history_json="", status="cancelled")
+    d_leg_expired = await _create_draft(db, message_history_json="", status="expired")
 
-    # Logged entries
+    retry_queue = RetryQueueService()
+    retry_queue._tasks["t-prot"] = RetryTask(
+        task_id="t-prot",
+        telegram_user_id=100,
+        chat_id=100,
+        task_label="meal_refine",
+        original_message_id=None,
+        operation=None,
+        draft_id=d_prot,
+        status=RetryTaskStatus.AWAITING_MANUAL,
+        updated_at=now,
+    )
+    await periodic_cleanup_job(
+        make_context(
+            bot=SimpleNamespace(), settings=settings, db=db, i18n=i18n, retry_queue=retry_queue
+        )
+    )
+
+    for purged_id in (d_exp, d_leg_saved, d_leg_cancelled, d_leg_expired):
+        assert await db.get_meal_draft(purged_id) is None
+    assert await db.get_meal_draft(d_prot) is not None
+    assert await db.get_meal_draft(d_active) is not None
+
+
+@pytest.mark.asyncio
+async def test_periodic_cleanup_purges_aged_logged_entries_and_drops_undone_column(
+    tmp_path: Path,
+    i18n: I18nService,
+) -> None:
+    """periodic_cleanup_job purges logged_entries older than retention and omits legacy undone col."""
+    settings = make_test_settings(tmp_path, undo_retention_days=7)
+    db = await make_db(tmp_path)
+    now = datetime.now(UTC)
+
     e_fresh = await db.create_logged_entry(
         draft_id=None,
         telegram_user_id=100,
@@ -407,21 +262,7 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
         resource_names=["r-old"],
         summary_text="Old",
     )
-
-    # Invite tokens
-    _, inv_valid = await db.create_invite_token(created_by=100, label="valid", ttl_days=7)
-    _, inv_exp_recent = await db.create_invite_token(created_by=100, label="exp-recent", ttl_days=7)
-    _, inv_exp_old = await db.create_invite_token(created_by=100, label="exp-old", ttl_days=7)
-    _, inv_used_recent = await db.create_invite_token(
-        created_by=100, label="used-recent", ttl_days=7
-    )
-    _, inv_used_old = await db.create_invite_token(created_by=100, label="used-old", ttl_days=7)
-
-    # OAuth states
-    await db.save_oauth_state("state-valid", 100, ttl_minutes=15)
-    await db.save_oauth_state("state-expired", 100, ttl_minutes=15)
-
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         await conn.execute(
             "UPDATE logged_entries SET created_at = ? WHERE id = ?",
             ((now - timedelta(days=2)).isoformat(), e_fresh.id),
@@ -430,72 +271,74 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
             "UPDATE logged_entries SET created_at = ? WHERE id = ?",
             ((now - timedelta(days=8)).isoformat(), e_old.id),
         )
-        await conn.execute(
-            "UPDATE invite_tokens SET expires_at = ? WHERE token_hash = ?",
-            ((now - timedelta(days=10)).isoformat(), inv_exp_recent.token_hash),
+        await conn.commit()
+
+    await periodic_cleanup_job(
+        make_context(
+            bot=SimpleNamespace(),
+            settings=settings,
+            db=db,
+            i18n=i18n,
+            retry_queue=RetryQueueService(),
         )
-        await conn.execute(
-            "UPDATE invite_tokens SET expires_at = ? WHERE token_hash = ?",
-            ((now - timedelta(days=31)).isoformat(), inv_exp_old.token_hash),
-        )
-        await conn.execute(
-            "UPDATE invite_tokens SET used_by = 999, used_at = ? WHERE token_hash = ?",
-            ((now - timedelta(days=10)).isoformat(), inv_used_recent.token_hash),
-        )
-        await conn.execute(
-            "UPDATE invite_tokens SET used_by = 998, used_at = ? WHERE token_hash = ?",
-            ((now - timedelta(days=31)).isoformat(), inv_used_old.token_hash),
-        )
+    )
+    assert await db.get_logged_entry(e_fresh.id) is not None
+    assert await db.get_logged_entry(e_old.id) is None
+    async with db._connect() as conn:
+        logged_cols = {
+            str(r["name"])
+            for r in await (await conn.execute("PRAGMA table_info(logged_entries)")).fetchall()
+        }
+    assert "undone" not in logged_cols
+
+
+@pytest.mark.asyncio
+async def test_periodic_cleanup_purges_aged_invites_and_expired_oauth_states(
+    tmp_path: Path,
+    i18n: I18nService,
+) -> None:
+    """periodic_cleanup_job purges invites older than 30 days and expired oauth_states."""
+    settings = make_test_settings(tmp_path, undo_retention_days=7)
+    db = await make_db(tmp_path)
+    now = datetime.now(UTC)
+
+    _, inv_valid = await db.create_invite_token(created_by=100, label="valid", ttl_days=7)
+    _, inv_exp_recent = await db.create_invite_token(created_by=100, label="exp-recent", ttl_days=7)
+    _, inv_exp_old = await db.create_invite_token(created_by=100, label="exp-old", ttl_days=7)
+    _, inv_used_recent = await db.create_invite_token(
+        created_by=100, label="used-recent", ttl_days=7
+    )
+    _, inv_used_old = await db.create_invite_token(created_by=100, label="used-old", ttl_days=7)
+    await db.save_oauth_state("state-valid", 100, ttl_minutes=15)
+    await db.save_oauth_state("state-expired", 100, ttl_minutes=15)
+
+    async with db._connect() as conn:
+        for inv, days in ((inv_exp_recent, 10), (inv_exp_old, 31)):
+            await conn.execute(
+                "UPDATE invite_tokens SET expires_at = ? WHERE token_hash = ?",
+                ((now - timedelta(days=days)).isoformat(), inv.token_hash),
+            )
+        for inv, uid, days in ((inv_used_recent, 999, 10), (inv_used_old, 998, 31)):
+            await conn.execute(
+                "UPDATE invite_tokens SET used_by = ?, used_at = ? WHERE token_hash = ?",
+                (uid, (now - timedelta(days=days)).isoformat(), inv.token_hash),
+            )
         await conn.execute(
             "UPDATE oauth_states SET expires_at = ? WHERE state = ?",
             ((now - timedelta(minutes=5)).isoformat(), hash_oauth_state("state-expired")),
         )
         await conn.commit()
 
-    # Protect d_prot via RetryQueueService
-    retry_queue = RetryQueueService()
-    retry_queue._tasks["t-prot"] = RetryTask(  # noqa: SLF001
-        task_id="t-prot",
-        telegram_user_id=100,
-        chat_id=100,
-        task_label="meal_refine",
-        original_message_id=None,
-        operation=None,
-        draft_id=d_prot.id,
-        status=RetryTaskStatus.AWAITING_MANUAL,
-        updated_at=now,
-    )
-
-    await cleanup_stale_media_job(
-        SimpleNamespace(
+    await periodic_cleanup_job(
+        make_context(
             bot=SimpleNamespace(),
-            bot_data={
-                "settings": settings,
-                "db": db,
-                "i18n": i18n,
-                "retry_queue": retry_queue,
-            },
+            settings=settings,
+            db=db,
+            i18n=i18n,
+            retry_queue=RetryQueueService(),
         )
     )
-
-    # Draft assertions
-    assert await db.get_meal_draft(d_exp.id) is None
-    assert await db.get_meal_draft(d_leg_saved.id) is None
-    assert await db.get_meal_draft(d_leg_cancelled.id) is None
-    assert await db.get_meal_draft(d_leg_expired.id) is None
-    assert await db.get_meal_draft(d_prot.id) is not None
-    assert await db.get_meal_draft(d_active.id) is not None
-
-    # Logged entries assertions
-    assert await db.get_logged_entry(e_fresh.id) is not None
-    assert await db.get_logged_entry(e_old.id) is None
-
-    # Invite tokens, OAuth states & schema assertions
-    async with db._connect() as conn:  # noqa: SLF001
-        logged_cols = {
-            str(r["name"])
-            for r in await (await conn.execute("PRAGMA table_info(logged_entries)")).fetchall()
-        }
+    async with db._connect() as conn:
         inv_hashes = {
             str(r["token_hash"])
             for r in await (await conn.execute("SELECT token_hash FROM invite_tokens")).fetchall()
@@ -504,9 +347,6 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
             str(r["state"])
             for r in await (await conn.execute("SELECT state FROM oauth_states")).fetchall()
         }
-
-    assert "undone" not in logged_cols
-
     assert inv_hashes == {
         inv_valid.token_hash,
         inv_exp_recent.token_hash,
@@ -516,47 +356,24 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
 
 
 @pytest.mark.asyncio
-async def test_undo_callback_returns_undo_expired_on_missing_undone_or_idor_and_recovers_partial_failure(
-    tmp_path: Path,
+async def test_undo_callback_returns_undo_expired_on_missing_or_idor(
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
 ) -> None:
-    """Undo returns callbacks.undo_expired when 0 entries deleted and recovers cleanly from partial API failure."""
-    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
+    """Undo returns callbacks.undo_expired for missing IDs and cross-user IDOR attempts."""
     tok, _ = await db.create_invite_token(created_by=100)
     await db.redeem_invite_token(tok, telegram_user_id=202)
-    i18n = I18nService(settings.i18n_locales_dir)
+    gh_client = SimpleNamespace(batch_delete=AsyncMock())
+    ctx = make_context(settings=settings, db=db, gh_client=gh_client, i18n=i18n)
 
-    gh_client = SimpleNamespace(
-        batch_delete=AsyncMock(
-            side_effect=[
-                {},  # first entry succeeds
-                GoogleHealthAPIError(500, "temporary error"),  # second entry fails
-                {},  # retry succeeds for second entry
-                {},  # second meal undo succeeds
-            ]
-        )
+    u_missing = make_callback_update("undo:99999", user_id=100)
+    await handle_callback_query(u_missing, ctx)
+    u_missing.callback_query.edit_message_text.assert_awaited_once_with(
+        text=i18n.msg("callbacks.undo_expired")
     )
-    ctx = SimpleNamespace(
-        bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n}
-    )
-
-    # 1. Missing/purged ID -> undo_expired
-    q_missing = SimpleNamespace(
-        data="undo:99999",
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-        message=SimpleNamespace(reply_text=AsyncMock()),
-    )
-    await handle_callback_query(
-        SimpleNamespace(effective_user=SimpleNamespace(id=100), callback_query=q_missing),
-        ctx,
-    )
-    q_missing.edit_message_text.assert_awaited_once_with(text=i18n.msg("callbacks.undo_expired"))
     gh_client.batch_delete.assert_not_awaited()
 
-    # 2. Cross-user IDOR -> undo_expired, victim row untouched
     victim = await db.create_logged_entry(
         draft_id=None,
         telegram_user_id=100,
@@ -564,21 +381,27 @@ async def test_undo_callback_returns_undo_expired_on_missing_undone_or_idor_and_
         resource_names=["r-victim"],
         summary_text="Victim",
     )
-    q_idor = SimpleNamespace(
-        data=f"undo:{victim.id}",
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-        message=SimpleNamespace(reply_text=AsyncMock()),
+    u_idor = make_callback_update(f"undo:{victim.id}", user_id=202)
+    await handle_callback_query(u_idor, ctx)
+    u_idor.callback_query.edit_message_text.assert_awaited_once_with(
+        text=i18n.msg("callbacks.undo_expired")
     )
-    await handle_callback_query(
-        SimpleNamespace(effective_user=SimpleNamespace(id=202), callback_query=q_idor),
-        ctx,
-    )
-    q_idor.edit_message_text.assert_awaited_once_with(text=i18n.msg("callbacks.undo_expired"))
     assert await db.get_logged_entry(victim.id) is not None
     gh_client.batch_delete.assert_not_awaited()
 
-    # 3. Partial failure recovery on multi-entry Undo (nutrition + hydration)
+
+@pytest.mark.asyncio
+async def test_undo_callback_recovers_partial_failure_and_rejects_second_click(
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
+) -> None:
+    """Multi-entry Undo recovers from partial API failure and treats a second click as expired."""
+    gh_client = SimpleNamespace(
+        batch_delete=AsyncMock(side_effect=[{}, GoogleHealthAPIError(500, "temporary error"), {}])
+    )
+    ctx = make_context(settings=settings, db=db, gh_client=gh_client, i18n=i18n)
+
     e_nut = await db.create_logged_entry(
         draft_id=None,
         telegram_user_id=100,
@@ -593,47 +416,27 @@ async def test_undo_callback_returns_undo_expired_on_missing_undone_or_idor_and_
         resource_names=["r-hyd"],
         summary_text="Water",
     )
-    q_partial = SimpleNamespace(
-        data=f"undo:{e_nut.id},{e_hyd.id}",
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-        message=SimpleNamespace(reply_text=AsyncMock()),
+    u_partial = make_callback_update(f"undo:{e_nut.id},{e_hyd.id}", user_id=100)
+    await handle_callback_query(u_partial, ctx)
+    u_partial.callback_query.message.reply_text.assert_awaited_once_with(
+        i18n.msg("callbacks.undo_failed")
     )
-    await handle_callback_query(
-        SimpleNamespace(effective_user=SimpleNamespace(id=100), callback_query=q_partial),
-        ctx,
-    )
-    q_partial.message.reply_text.assert_awaited_once_with(i18n.msg("callbacks.undo_failed"))
     assert await db.get_logged_entry(e_nut.id) is None
     assert await db.get_logged_entry(e_hyd.id) is not None
 
-    # Retry succeeds for remaining e_hyd and reports undo_success
-    q_retry = SimpleNamespace(
-        data=f"undo:{e_nut.id},{e_hyd.id}",
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-        message=SimpleNamespace(reply_text=AsyncMock()),
+    u_retry = make_callback_update(f"undo:{e_nut.id},{e_hyd.id}", user_id=100)
+    await handle_callback_query(u_retry, ctx)
+    u_retry.callback_query.edit_message_text.assert_awaited_once_with(
+        text=i18n.msg("callbacks.undo_success")
     )
-    await handle_callback_query(
-        SimpleNamespace(effective_user=SimpleNamespace(id=100), callback_query=q_retry),
-        ctx,
-    )
-    q_retry.edit_message_text.assert_awaited_once_with(text=i18n.msg("callbacks.undo_success"))
     assert await db.get_logged_entry(e_hyd.id) is None
 
-    # Second click after full undo -> undo_expired, no extra batch_delete call
     calls_before = gh_client.batch_delete.await_count
-    q_again = SimpleNamespace(
-        data=f"undo:{e_nut.id},{e_hyd.id}",
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-        message=SimpleNamespace(reply_text=AsyncMock()),
+    u_again = make_callback_update(f"undo:{e_nut.id},{e_hyd.id}", user_id=100, message_id=21)
+    await handle_callback_query(u_again, ctx)
+    u_again.callback_query.edit_message_text.assert_awaited_once_with(
+        text=i18n.msg("callbacks.undo_expired")
     )
-    await handle_callback_query(
-        SimpleNamespace(effective_user=SimpleNamespace(id=100), callback_query=q_again),
-        ctx,
-    )
-    q_again.edit_message_text.assert_awaited_once_with(text=i18n.msg("callbacks.undo_expired"))
     assert gh_client.batch_delete.await_count == calls_before
 
 
@@ -655,13 +458,10 @@ def test_settings_undo_retention_days_bounds_and_i18n_key() -> None:
 
 
 @pytest.mark.asyncio
-async def test_consume_oauth_state_is_atomic_under_concurrency(tmp_path: Path) -> None:
+async def test_consume_oauth_state_is_atomic_under_concurrency(db: Database) -> None:
     """Only one concurrent consumer succeeds for the same one-time OAuth state."""
     import asyncio
 
-    db = Database(tmp_path / "oauth_atomic.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
     await db.save_oauth_state("one-time-state-token-xyz", 100, ttl_minutes=15)
 
     results = await asyncio.gather(
@@ -674,19 +474,14 @@ async def test_consume_oauth_state_is_atomic_under_concurrency(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_protected_draft_ids_protects_expired_status_drafts(tmp_path: Path) -> None:
+async def test_protected_draft_ids_protects_expired_status_drafts(db: Database) -> None:
     """protected_draft_ids prevents purging drafts even when transitioned to status='expired'."""
-    db = Database(tmp_path / "protect_expired.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-
     first = await db.create_meal_draft(
         telegram_user_id=100,
         chat_id=100,
         granularity_mode="grouped",
         draft_json="{}",
         message_history_json="[]",
-        media_paths=[],
     )
     # Creating a second draft marks the first draft status='expired'.
     second = await db.create_meal_draft(
@@ -695,7 +490,6 @@ async def test_protected_draft_ids_protects_expired_status_drafts(tmp_path: Path
         granularity_mode="grouped",
         draft_json="{}",
         message_history_json="[]",
-        media_paths=[],
     )
     assert (await db.get_meal_draft(first.id)).status == "expired"  # type: ignore[union-attr]
 
@@ -708,8 +502,27 @@ async def test_protected_draft_ids_protects_expired_status_drafts(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_database_check_health_returns_true(tmp_path: Path) -> None:
+async def test_database_check_health_returns_true(db: Database) -> None:
     """check_health() verifies live SQLite connectivity without mutating state."""
-    db = Database(tmp_path / "health.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
     assert await db.check_health() is True
+
+
+@pytest.mark.asyncio
+async def test_cleanup_stats_counts_deleted_pending_announcements(db: Database) -> None:
+    """run_periodic_cleanup() reports the count of purged stale pending_announcements rows."""
+    now = datetime.now(UTC)
+    stale_ts = (now - timedelta(days=8)).isoformat()
+    fresh_ts = (now - timedelta(days=1)).isoformat()
+    async with db._connect() as conn:
+        await conn.execute(
+            """
+            INSERT INTO pending_announcements (telegram_user_id, message_text, deliver_after, created_at)
+            VALUES (?, ?, ?, ?), (?, ?, ?, ?)
+            """,
+            (100, "stale", stale_ts, stale_ts, 100, "fresh", fresh_ts, fresh_ts),
+        )
+        await conn.commit()
+
+    stats = await db.run_periodic_cleanup()
+    assert stats.deleted_pending_announcements == 1
+    assert await db.count_pending_announcements() == 1

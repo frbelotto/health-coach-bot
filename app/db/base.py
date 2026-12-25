@@ -1,7 +1,5 @@
 """Database connection lifecycle, health check, and shared row hydrators."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 from collections.abc import AsyncIterator
@@ -19,10 +17,10 @@ from app.db.models import (
     OAuthTokenRecord,
     UserProfileRecord,
     UserRecord,
-    _parse_iso,
-    _utc_now,
+    parse_iso,
+    utc_now,
 )
-from app.db.schema import init_schema_and_migrate
+from app.db.schema import init_schema_and_verify_key
 from app.fs_utils import restrict_path_permissions
 
 logger = logging.getLogger(__name__)
@@ -62,27 +60,12 @@ class DatabaseBase(FernetCryptoMixin):
             return False
 
     async def init(self) -> None:
-        """Create schema, apply migrations, enforce WAL, and tighten DB file permissions."""
+        """Create schema, enforce WAL, verify encryption key, and tighten DB file permissions."""
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         restrict_path_permissions(self.db_path.parent, 0o700)
         async with self._connect() as conn:
-            await init_schema_and_migrate(conn, encrypt=self._encrypt, decrypt=self._decrypt)
+            await init_schema_and_verify_key(conn, decrypt=self._decrypt)
         self._restrict_db_files()
-
-    async def _collect_user_media_paths(
-        self,
-        conn: aiosqlite.Connection,
-        telegram_user_id: int,
-    ) -> list[str]:
-        """Collect all residual legacy media paths from a user's meal_drafts rows."""
-        cur_media = await conn.execute(
-            "SELECT media_paths_json FROM meal_drafts WHERE telegram_user_id = ?",
-            (telegram_user_id,),
-        )
-        paths: list[str] = []
-        for row in await cur_media.fetchall():
-            paths.extend(self._decrypt_json_list(row["media_paths_json"]))
-        return paths
 
     def _row_to_user(self, row: aiosqlite.Row) -> UserRecord:
         return UserRecord(
@@ -112,12 +95,12 @@ class DatabaseBase(FernetCryptoMixin):
                 if row["last_weekly_summary_key"] is not None
                 else None
             ),
-            privacy_accepted_at=_parse_iso(
+            privacy_accepted_at=parse_iso(
                 str(row["privacy_accepted_at"]) if row["privacy_accepted_at"] else None
             ),
-            created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
-            updated_at=_parse_iso(str(row["updated_at"])) or _utc_now(),
-            last_announced_at=_parse_iso(
+            created_at=parse_iso(str(row["created_at"])) or utc_now(),
+            updated_at=parse_iso(str(row["updated_at"])) or utc_now(),
+            last_announced_at=parse_iso(
                 str(row["last_announced_at"]) if row["last_announced_at"] else None
             ),
             coach_persona=str(row["coach_persona"] or "gentle_nutritionist"),
@@ -131,10 +114,10 @@ class DatabaseBase(FernetCryptoMixin):
             token_hash=str(row["token_hash"]),
             created_by=int(row["created_by"]),
             label=self._decrypt(str(row["label"] or "")),
-            expires_at=_parse_iso(str(row["expires_at"])) or _utc_now(),
+            expires_at=parse_iso(str(row["expires_at"])) or utc_now(),
             used_by=int(row["used_by"]) if row["used_by"] is not None else None,
-            used_at=_parse_iso(str(row["used_at"]) if row["used_at"] else None),
-            created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
+            used_at=parse_iso(str(row["used_at"]) if row["used_at"] else None),
+            created_at=parse_iso(str(row["created_at"])) or utc_now(),
         )
 
     def _row_to_oauth_record(self, row: aiosqlite.Row, *, prefix: str = "") -> OAuthTokenRecord:
@@ -142,8 +125,8 @@ class DatabaseBase(FernetCryptoMixin):
             telegram_user_id=int(row[f"{prefix}telegram_user_id"]),
             access_token=self._decrypt(str(row[f"{prefix}access_token"])),
             refresh_token=self._decrypt(str(row[f"{prefix}refresh_token"])),
-            expires_at=_parse_iso(str(row[f"{prefix}expires_at"])) or _utc_now(),
-            refresh_issued_at=_parse_iso(str(row[f"{prefix}refresh_issued_at"])) or _utc_now(),
+            expires_at=parse_iso(str(row[f"{prefix}expires_at"])) or utc_now(),
+            refresh_issued_at=parse_iso(str(row[f"{prefix}refresh_issued_at"])) or utc_now(),
             scope=str(row[f"{prefix}scope"]),
             expiry_alert_sent=bool(row[f"{prefix}expiry_alert_sent"]),
         )
@@ -164,10 +147,9 @@ class DatabaseBase(FernetCryptoMixin):
                 if row["message_history_json"]
                 else None
             ),
-            media_paths=self._decrypt_json_list(row["media_paths_json"]),
-            created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
-            updated_at=_parse_iso(str(row["updated_at"])) or _utc_now(),
-            expires_at=_parse_iso(str(row["expires_at"])) or _utc_now(),
+            created_at=parse_iso(str(row["created_at"])) or utc_now(),
+            updated_at=parse_iso(str(row["updated_at"])) or utc_now(),
+            expires_at=parse_iso(str(row["expires_at"])) or utc_now(),
         )
 
     def _row_to_logged_entry(self, row: aiosqlite.Row) -> LoggedEntryRecord:
@@ -178,7 +160,7 @@ class DatabaseBase(FernetCryptoMixin):
             data_type=str(row["data_type"]),
             resource_names=self._decrypt_json_list(row["resource_names_json"]),
             summary_text=self._decrypt(str(row["summary_text"] or "")),
-            created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
+            created_at=parse_iso(str(row["created_at"])) or utc_now(),
             coach_tip=self._decrypt(str(row["coach_tip"] or "")),
             meal_type=str(row["meal_type"] or ""),
         )
@@ -190,7 +172,7 @@ class DatabaseBase(FernetCryptoMixin):
             dietary_preferences=self._decrypt(str(row["dietary_preferences"] or "")),
             restrictions=self._decrypt(str(row["restrictions"] or "")),
             notes=self._decrypt(str(row["notes"] or "")),
-            updated_at=_parse_iso(str(row["updated_at"])) or _utc_now(),
+            updated_at=parse_iso(str(row["updated_at"])) or utc_now(),
             routine_and_training=self._decrypt(str(row["routine_and_training"] or "")),
             active_plan=self._decrypt(str(row["active_plan"] or "")),
         )

@@ -10,8 +10,6 @@ Constraints:
     - Leaf module: must not import feature modules, ``handlers``, or ``callbacks``.
 """
 
-from __future__ import annotations
-
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -21,13 +19,11 @@ from typing import TYPE_CHECKING, Any, Literal
 from telegram import BotCommandScopeChat
 from telegram.error import TelegramError
 
-from app.ai.providers import AllowedProvider
-from app.telegram.media import cleanup_media_files, cleanup_user_media_dir
+from app.llm_types import AllowedProvider
 
 if TYPE_CHECKING:
-    from app.config import Settings
     from app.db import Database
-    from app.telegram.retry_queue import RetryQueueService
+    from app.telegram.retry import RetryQueueService
 
 logger = logging.getLogger(__name__)
 
@@ -232,9 +228,12 @@ def cancel_active_user_state(bot_data: dict[str, Any], user_id: int) -> list[tup
             cancelled.append(("custom_persona", ret))
 
     announce_states = bot_data.get(ADMIN_ANNOUNCE_STATES_KEY)
-    if isinstance(announce_states, dict) and user_id in announce_states:
-        if pop_ephemeral_state(announce_states, user_id) is not None:
-            cancelled.append(("admin_announce", True))
+    if (
+        isinstance(announce_states, dict)
+        and user_id in announce_states
+        and pop_ephemeral_state(announce_states, user_id) is not None
+    ):
+        cancelled.append(("admin_announce", True))
 
     time_states = bot_data.get(WEEKLY_TIME_STATES_KEY)
     if isinstance(time_states, dict) and user_id in time_states:
@@ -343,13 +342,12 @@ async def purge_user_runtime_and_external_state(
     *,
     user_id: int,
     db: Database,
-    settings: Settings,
     bot: Any,
     bot_data: dict[str, Any] | None,
     revoke_token_fn: Callable[[str], Awaitable[bool]],
     clear_commands: bool = True,
 ) -> int:
-    """Revoke tokens, cancel retry tasks, clear runtime state, and delete legacy media.
+    """Revoke tokens, cancel retry tasks, and clear runtime state.
 
     Intent:
         Single source of truth for external and in-memory cleanup shared by
@@ -375,7 +373,6 @@ async def purge_user_runtime_and_external_state(
             discard_fn(user_id)
 
     clear_user_runtime_states(bot_data, user_id)
-    cleanup_user_media_dir(settings.media_cache_dir, user_id)
 
     if clear_commands and bot is not None and hasattr(bot, "delete_my_commands"):
         try:
@@ -388,10 +385,3 @@ async def purge_user_runtime_and_external_state(
             )
 
     return cancelled_tasks
-
-
-def cleanup_user_media_paths(media_paths: list[str], settings: Settings, user_id: int) -> None:
-    """Clean up legacy media file paths returned from SQLite delete/reset operations."""
-    if media_paths:
-        cleanup_media_files(media_paths, settings.media_cache_dir)
-    cleanup_user_media_dir(settings.media_cache_dir, user_id)

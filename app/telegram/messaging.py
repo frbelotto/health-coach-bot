@@ -1,90 +1,24 @@
 """Resilient Telegram messaging primitives shared across handlers, jobs, and services."""
 
-from __future__ import annotations
-
 import asyncio
-import html
 import logging
-import re
 from datetime import timedelta
 from typing import Any
 
 from telegram.error import BadRequest, RetryAfter, TelegramError
 
+from app.telegram.chunking import (
+    TELEGRAM_MAX_MESSAGE_LENGTH,
+    html_to_plain_text,
+    resolve_reply_target,
+    split_telegram_text,
+    truncate_telegram_text,
+)
+
 logger = logging.getLogger(__name__)
 
-TELEGRAM_MAX_MESSAGE_LENGTH: int = 4096
 
-_A_TAG_RE = re.compile(
-    r"""<a\s+href=(["'])([^"']+)\1[^>]*>(.*?)</a>""",
-    re.IGNORECASE | re.DOTALL,
-)
-_ANY_TAG_RE = re.compile(r"<[^>]+>")
-
-
-def html_to_plain_text(html_text: str) -> str:
-    """Convert Telegram HTML into readable plain text while preserving link URLs.
-
-    Intent:
-        Provide a deterministic plain-text fallback whenever Telegram rejects
-        malformed HTML entities in outbound or edited messages.
-    """
-    return html.unescape(_ANY_TAG_RE.sub("", _A_TAG_RE.sub(r"\3 (\2)", html_text)))
-
-
-def split_telegram_text(text: str, max_length: int = TELEGRAM_MAX_MESSAGE_LENGTH) -> list[str]:
-    """Split text into chunks that fit within Telegram's 4096-character limit.
-
-    Intent:
-        Prevent ``BadRequest: Message is too long`` on long Coach replies,
-        30-day Strategy plans, weekly summaries, and ``/users`` listings.
-
-    Constraints:
-        - Prefers paragraph (``\\n\\n``), line (``\\n``), and whitespace boundaries.
-        - Always returns at least one chunk and preserves full content for plain text.
-    """
-    if len(text) <= max_length:
-        return [text]
-
-    chunks: list[str] = []
-    remaining = text
-    while remaining:
-        if len(remaining) <= max_length:
-            chunks.append(remaining)
-            break
-        window = remaining[:max_length]
-        split_at = window.rfind("\n\n")
-        if split_at <= 0:
-            split_at = window.rfind("\n")
-        if split_at <= 0:
-            split_at = window.rfind(" ")
-        if split_at <= 0:
-            split_at = max_length
-        chunk = remaining[:split_at].rstrip()
-        if not chunk:
-            chunk = remaining[:max_length]
-            split_at = max_length
-        chunks.append(chunk)
-        remaining = remaining[split_at:].lstrip()
-    return chunks or [text[:max_length]]
-
-
-def truncate_telegram_text(
-    text: str,
-    *,
-    max_length: int = TELEGRAM_MAX_MESSAGE_LENGTH,
-    parse_mode: str | None = None,
-) -> tuple[str, str | None]:
-    """Truncate text for in-place message edits, degrading HTML to plain text if oversized."""
-    if len(text) <= max_length:
-        return text, parse_mode
-    plain = html_to_plain_text(text) if parse_mode == "HTML" else text
-    if len(plain) <= max_length:
-        return plain, None
-    return plain[: max(max_length - 1, 0)].rstrip() + "…", None
-
-
-def parse_retry_after_seconds(retry_after: timedelta | float | int) -> float:
+def parse_retry_after_seconds(retry_after: timedelta | float) -> float:
     """Normalize Telegram ``RetryAfter.retry_after`` (``timedelta`` or number) to seconds."""
     if isinstance(retry_after, timedelta):
         return retry_after.total_seconds()
@@ -102,16 +36,16 @@ def _is_reply_target_error(exc: BadRequest) -> bool:
 
 def _is_html_parse_error(exc: BadRequest) -> bool:
     err = str(exc).lower()
-    if _is_not_modified_error(exc) or _is_reply_target_error(exc):
-        return False
-    if (
-        "message is too long" in err
-        or "chat not found" in err
-        or "message to edit not found" in err
-        or "message can't be edited" in err
-    ):
-        return False
-    return True
+    return any(
+        marker in err
+        for marker in (
+            "can't parse entities",
+            "cant parse entities",
+            "unsupported start tag",
+            "can't find end tag",
+            "unexpected end of name token",
+        )
+    )
 
 
 async def _send_single_message_safe(
@@ -431,13 +365,15 @@ async def reply_html_safe(message: Any, html_text: str, **kwargs: Any) -> Any:
         last_sent = None
         chunks = split_telegram_text(plain, TELEGRAM_MAX_MESSAGE_LENGTH)
         for idx, chunk in enumerate(chunks):
-            chunk_kwargs = dict(kwargs) if idx == len(chunks) - 1 else {}
+            chunk_kwargs = dict(kwargs)
+            if idx < len(chunks) - 1:
+                chunk_kwargs.pop("reply_markup", None)
             last_sent = await message.reply_text(chunk, **chunk_kwargs)
         return last_sent
     try:
         return await message.reply_html(html_text, **kwargs)
     except BadRequest as exc:
-        if _is_reply_target_error(exc):
+        if not _is_html_parse_error(exc):
             raise
         logger.warning("Telegram rejected HTML reply (%s); falling back to plain text.", exc)
         return await message.reply_text(html_to_plain_text(html_text), **kwargs)
@@ -451,10 +387,7 @@ async def reply_text_for_flow(
     is_retry: bool,
 ) -> None:
     """Reply safely with chunking (>4096 chars) and fallback when the reply target is deleted."""
-    target_msg = getattr(update, "message", None)
-    if target_msg is None:
-        query = getattr(update, "callback_query", None)
-        target_msg = getattr(query, "message", None) if query is not None else None
+    target_msg = resolve_reply_target(update)
     bot = getattr(context, "bot", None)
     chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
     if is_retry and bot is not None and chat_id is not None:

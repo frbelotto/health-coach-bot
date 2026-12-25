@@ -1,56 +1,27 @@
-"""Admin commands and callbacks: /invite, /users, /revoke, and /announce."""
-
-from __future__ import annotations
+"""Admin user-management commands: /invite, /users, and /revoke."""
 
 import html
 import logging
-import re
-import uuid
-from datetime import datetime
 from typing import Any
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import Update
 from telegram.constants import ChatAction
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from app.config import Settings
-from app.db import Database, UserRecord
 from app.i18n.invite_guide import InviteGuideService
 from app.i18n.service import normalize_language_code
-from app.telegram.announcements import (
-    ADMIN_ANNOUNCE_DRAFTS_KEY,
-    ADMIN_ANNOUNCE_MAX_LENGTH,
-    ADMIN_ANNOUNCE_STATES_KEY,
-    AdminAnnouncementDraft,
-    broadcast_admin_announcement,
-    classify_announce_recipients,
-    get_announce_queue_status,
-)
 from app.telegram.auth import (
     INVITE_START_PREFIX,
     format_tg_identity,
-    is_admin,
     require_admin_message,
 )
 from app.telegram.concurrency import get_user_locks
-from app.telegram.deps import I18nLike
 from app.telegram.features.account import offboard_user
-from app.telegram.messaging import (
-    answer_callback_safe,
-    edit_query_message_safe,
-    reply_html_safe,
-)
-from app.telegram.state import (
-    ANNOUNCE_STATE_TTL,
-    clear_conflicting_text_states,
-    get_ephemeral_state,
-    pop_ephemeral_state,
-    set_ephemeral_state,
-)
+from app.telegram.messaging import reply_html_safe
 
 logger = logging.getLogger(__name__)
-_PROCESSING_ANNOUNCE_SENTINEL = object()
 
 
 def _parse_invite_args(args: list[str] | None) -> tuple[str, str | None, bool]:
@@ -309,262 +280,21 @@ async def cmd_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     user_locks = get_user_locks(getattr(context, "bot_data", None))
     async with user_locks.acquire(target_id):
-        deleted, cancelled_tasks, media_paths = await offboard_user(
+        deleted, cancelled_tasks = await offboard_user(
             user_id=target_id,
             context=context,
             db=db,
-            settings=settings,
             preserve_admin_role=False,
         )
     user_locks.discard(target_id)
 
     logger.info(
-        "Admin %s revoked user %s (deleted=%s, cancelled_retries=%s, removed_media=%s)",
+        "Admin %s revoked user %s (deleted=%s, cancelled_retries=%s)",
         user.telegram_user_id,
         target_id,
         deleted,
         cancelled_tasks,
-        len(media_paths),
     )
     await update.message.reply_html(
         f"🗑️ Access revoked and all data purged for user <code>{target_id}</code>."
     )
-
-
-async def build_announce_preview_and_keyboard(
-    *,
-    context: ContextTypes.DEFAULT_TYPE,
-    db: Database,
-    admin_user_id: int,
-    raw_text: str,
-    now_utc: datetime | None = None,
-) -> tuple[str, InlineKeyboardMarkup | None]:
-    """Create an ephemeral admin broadcast draft and render an instant confirmation preview."""
-    if len(raw_text) > ADMIN_ANNOUNCE_MAX_LENGTH:
-        i18n = context.bot_data.get("i18n")
-        if i18n is not None and hasattr(i18n, "msg"):
-            msg = i18n.msg(
-                "announce.too_long",
-                length=len(raw_text),
-                max_len=ADMIN_ANNOUNCE_MAX_LENGTH,
-            )
-        else:
-            msg = (
-                f"⚠️ Announcement is too long ({len(raw_text)} chars). "
-                f"Keep it under {ADMIN_ANNOUNCE_MAX_LENGTH} characters."
-            )
-        return msg, None
-
-    split = await classify_announce_recipients(db, admin_user_id=admin_user_id, now_utc=now_utc)
-    eligible = split.send_now + split.queue_for_business_hours
-    if not eligible:
-        if split.skipped_cooldown:
-            return (
-                "⏳ <b>Anti-spam cooldown active.</b>\n"
-                f"All {len(split.skipped_cooldown)} other onboarded user(s) already received or have a queued "
-                "announcement within the last 24 hours.",
-                None,
-            )
-        return (
-            "ℹ️ <b>No eligible recipients found.</b>\n"
-            "Only onboarded members (excluding you) receive <code>/announce</code> broadcasts.",
-            None,
-        )
-
-    locale_counts: dict[str, int] = {}
-    for recipient in eligible:
-        code = recipient.language_code or "en-US"
-        locale_counts[code] = locale_counts.get(code, 0) + 1
-
-    drafts: dict[str, AdminAnnouncementDraft] = context.bot_data.setdefault(
-        ADMIN_ANNOUNCE_DRAFTS_KEY, {}
-    )
-    stale_ids = [did for did, d in drafts.items() if d.is_expired]
-    for did in stale_ids:
-        drafts.pop(did, None)
-
-    draft_id = uuid.uuid4().hex[:10]
-    drafts[draft_id] = AdminAnnouncementDraft(
-        draft_id=draft_id,
-        admin_user_id=admin_user_id,
-        raw_text=raw_text,
-    )
-
-    locale_summary = ", ".join(
-        f"<code>{html.escape(loc)}</code> ({cnt})" for loc, cnt in sorted(locale_counts.items())
-    )
-    cooldown_line = (
-        f"\n⏳ <b>Skipped (24h anti-spam cooldown):</b> {len(split.skipped_cooldown)}"
-        if split.skipped_cooldown
-        else ""
-    )
-    preview_html = (
-        "📢 <b>Admin Broadcast Preview</b>\n\n"
-        f"<blockquote>{html.escape(raw_text)}</blockquote>\n\n"
-        f"• <b>Send now (09:00–18:00 local):</b> {len(split.send_now)}\n"
-        f"• <b>Queue for 09:00 local time:</b> {len(split.queue_for_business_hours)}"
-        f"{cooldown_line}\n"
-        f"🌐 <b>Target locales (translated on send):</b> {locale_summary}"
-    )
-    keyboard = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    f"✅ Confirm ({len(eligible)} user(s))",
-                    callback_data=f"ann:confirm:{draft_id}",
-                ),
-                InlineKeyboardButton("❌ Cancel", callback_data=f"ann:cancel:{draft_id}"),
-            ]
-        ]
-    )
-    return preview_html, keyboard
-
-
-async def cmd_announce(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin-only: preview and broadcast operational notices or inspect queue status."""
-    auth = await require_admin_message(update, context)
-    if auth is None or not update.message:
-        return
-    user, _settings, db = auth
-
-    raw_full = (update.message.text or "").strip()
-    trailing = re.sub(r"^/announce(?:@\w+)?\s*", "", raw_full, count=1, flags=re.IGNORECASE).strip()
-
-    if trailing.lower() == "status":
-        status = await get_announce_queue_status(db, admin_user_id=user.telegram_user_id)
-        await update.message.reply_html(
-            "📊 <b>Admin /announce Status</b>\n\n"
-            f"• <b>Other onboarded users:</b> {status.total_other_onboarded}\n"
-            f"• <b>Eligible now (09:00–18:00 local):</b> {status.in_business_hours_now}\n"
-            f"• <b>Eligible off-hours (would queue for 09:00 local):</b> {status.off_hours_eligible}\n"
-            f"• <b>Queued for 09:00 local:</b> {status.queued_pending_count}\n"
-            f"• <b>In 24h anti-spam cooldown / queued:</b> {status.in_cooldown_or_queued}"
-        )
-        return
-
-    async with get_user_locks(context.bot_data).acquire(user.telegram_user_id):
-        announce_states: dict[int, Any] = context.bot_data.setdefault(ADMIN_ANNOUNCE_STATES_KEY, {})
-        if not trailing:
-            clear_conflicting_text_states(
-                context.bot_data, user.telegram_user_id, keep=ADMIN_ANNOUNCE_STATES_KEY
-            )
-            set_ephemeral_state(
-                announce_states, user.telegram_user_id, True, ttl=ANNOUNCE_STATE_TTL
-            )
-            await update.message.reply_html(
-                "📢 <b>New Admin Announcement</b>\n\n"
-                "Send the announcement text now (it will be translated per recipient locale after you confirm), "
-                "or send <code>/cancel</code>."
-            )
-            return
-
-        announce_states.pop(user.telegram_user_id, None)
-        preview_html, keyboard = await build_announce_preview_and_keyboard(
-            context=context,
-            db=db,
-            admin_user_id=user.telegram_user_id,
-            raw_text=trailing,
-        )
-    await update.message.reply_html(preview_html, reply_markup=keyboard)
-
-
-async def handle_announce_callback(
-    *,
-    context: ContextTypes.DEFAULT_TYPE,
-    query: Any,
-    target: str,
-    active_user: UserRecord,
-    settings: Settings,
-    db: Database,
-    i18n: I18nLike,
-) -> None:
-    """Handle ``ann:confirm:<id>`` and ``ann:cancel:<id>`` callbacks."""
-    if not is_admin(active_user, settings):
-        await edit_query_message_safe(query, text=i18n.msg("callbacks.unauthorized"))
-        return
-    user_id = active_user.telegram_user_id
-    sub_action, _, draft_id = target.partition(":")
-    drafts: dict[str, Any] = context.bot_data.setdefault(ADMIN_ANNOUNCE_DRAFTS_KEY, {})
-    existing_draft = drafts.get(draft_id)
-    if existing_draft is _PROCESSING_ANNOUNCE_SENTINEL:
-        await answer_callback_safe(query)
-        return
-    draft: AdminAnnouncementDraft | None = drafts.pop(draft_id, None)
-    if sub_action == "cancel":
-        await edit_query_message_safe(
-            query, text="❌ Admin broadcast cancelled.", reply_markup=None
-        )
-        return
-    if sub_action != "confirm":
-        return
-    if draft is None or draft.admin_user_id != user_id or draft.is_expired:
-        await edit_query_message_safe(
-            query,
-            text="⏳ This broadcast preview has expired. Run /announce again.",
-            reply_markup=None,
-        )
-        return
-    drafts[draft_id] = _PROCESSING_ANNOUNCE_SENTINEL
-    try:
-        await edit_query_message_safe(
-            query,
-            text="⏳ Translating and delivering announcement...",
-            reply_markup=None,
-        )
-        stats = await broadcast_admin_announcement(
-            context.bot,
-            db,
-            admin_user_id=user_id,
-            raw_text=draft.raw_text,
-            bot_data=context.bot_data,
-        )
-    finally:
-        if drafts.get(draft_id) is _PROCESSING_ANNOUNCE_SENTINEL:
-            drafts.pop(draft_id, None)
-    loc_info = ""
-    if stats.translated_locales:
-        loc_info += "\n🌐 <b>Translated:</b> " + ", ".join(
-            f"<code>{html.escape(c)}</code>" for c in stats.translated_locales
-        )
-    if stats.fallback_locales:
-        loc_info += "\n📝 <b>Original text fallback:</b> " + ", ".join(
-            f"<code>{html.escape(c)}</code>" for c in stats.fallback_locales
-        )
-    await edit_query_message_safe(
-        query,
-        text=(
-            "📢 <b>Admin Broadcast Processed</b>\n\n"
-            f"• <b>Sent now:</b> {stats.sent}\n"
-            f"• <b>Queued for 09:00 local:</b> {stats.queued}\n"
-            f"• <b>Skipped (24h cooldown):</b> {stats.skipped_cooldown}\n"
-            f"• <b>Blocked/deactivated:</b> {stats.blocked}\n"
-            f"• <b>Failed:</b> {stats.failed}"
-            f"{loc_info}"
-        ),
-        parse_mode="HTML",
-    )
-
-
-async def handle_announce_text_capture(
-    *,
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    settings: Settings,
-    db: Database,
-    user: UserRecord,
-    text: str,
-) -> bool:
-    """Capture admin announcement draft text when awaiting ``/announce`` input."""
-    assert update.message
-    user_id = user.telegram_user_id
-    announce_states = context.bot_data.get(ADMIN_ANNOUNCE_STATES_KEY)
-    if not isinstance(announce_states, dict) or not is_admin(user, settings):
-        return False
-    if get_ephemeral_state(announce_states, user_id) is None:
-        return False
-    pop_ephemeral_state(announce_states, user_id)
-    preview_html, keyboard = await build_announce_preview_and_keyboard(
-        context=context, db=db, admin_user_id=user_id, raw_text=text
-    )
-    await reply_html_safe(update.message, preview_html, reply_markup=keyboard)
-    return True

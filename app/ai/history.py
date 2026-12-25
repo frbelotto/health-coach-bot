@@ -1,7 +1,5 @@
 """Conversation history sanitization, trimming, and deserialization for AI agents."""
 
-from __future__ import annotations
-
 import logging
 from dataclasses import replace
 
@@ -58,11 +56,13 @@ def trim_history(messages: list[ModelMessage], limit: int) -> list[ModelMessage]
 
 
 def _is_snapshot_or_profile_part(text: str) -> bool:
-    return (
-        text.startswith(HEALTH_SNAPSHOT_PREFIX)
-        or text.startswith(PROFILE_CONTEXT_PREFIX)
-        or text.startswith(RECENT_TIPS_PREFIX)
-        or text.startswith(STRATEGY_CONTEXT_PREFIX)
+    return text.startswith(
+        (
+            HEALTH_SNAPSHOT_PREFIX,
+            PROFILE_CONTEXT_PREFIX,
+            RECENT_TIPS_PREFIX,
+            STRATEGY_CONTEXT_PREFIX,
+        )
     )
 
 

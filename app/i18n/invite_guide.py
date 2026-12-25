@@ -1,7 +1,5 @@
 """Lazy BYOK translation and disk cache for the forwardable Telegram invite guide."""
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import html
@@ -16,7 +14,7 @@ from pydantic_ai import Agent
 
 from app.ai.errors import AIErrorClassification, AIErrorKind, classify_ai_error
 from app.ai.factory import ModelRole, build_model
-from app.ai.providers import UserLLMConfig
+from app.ai.runner import run_agent_with_timeout
 from app.i18n._common import (
     HTML_TAG_STRIP_RE,
     TEMPLATES_DIR,
@@ -30,6 +28,7 @@ from app.i18n._common import (
     normalize_language_code,
     normalize_translation,
 )
+from app.llm_types import UserLLMConfig
 
 logger = logging.getLogger(__name__)
 
@@ -87,14 +86,16 @@ class RenderedInviteGuide:
         return self.fallback_reason is not None
 
 
-_AI_FALLBACK_LABELS: dict[AIErrorKind, str] = {
-    AIErrorKind.HIGH_DEMAND: "AI provider temporarily overloaded (503 high demand: {summary})",
-    AIErrorKind.RATE_LIMIT: "AI provider rate limit reached (429: {summary})",
-    AIErrorKind.QUOTA_EXCEEDED: "AI provider usage quota exceeded ({summary})",
-    AIErrorKind.INVALID_API_KEY: "AI API key rejected (invalid or expired — update via /llm; {summary})",
-    AIErrorKind.SERVER_ERROR: "AI provider temporary server error ({summary})",
-    AIErrorKind.CONNECTION: "AI provider connection or timeout error ({summary})",
-}
+_AI_FALLBACK_LABELS: frozendict[AIErrorKind, str] = frozendict(
+    {
+        AIErrorKind.HIGH_DEMAND: "AI provider temporarily overloaded (503 high demand: {summary})",
+        AIErrorKind.RATE_LIMIT: "AI provider rate limit reached (429: {summary})",
+        AIErrorKind.QUOTA_EXCEEDED: "AI provider usage quota exceeded ({summary})",
+        AIErrorKind.INVALID_API_KEY: "AI API key rejected (invalid or expired — update via /llm; {summary})",
+        AIErrorKind.SERVER_ERROR: "AI provider temporary server error ({summary})",
+        AIErrorKind.CONNECTION: "AI provider connection or timeout error ({summary})",
+    }
+)
 
 
 def _describe_ai_fallback_reason(classification: AIErrorClassification) -> str:
@@ -177,13 +178,13 @@ async def translate_invite_guide(
         )
     prompt_parts.append(template)
     prompt = "\n\n".join(prompt_parts)
-    if agent is not None:
-        result = await asyncio.wait_for(agent.run(prompt), timeout=_INVITE_GUIDE_TIMEOUT_SECONDS)
-    else:
-        async with create_invite_guide_translator_agent(llm_config, role=role) as translator:
-            result = await asyncio.wait_for(
-                translator.run(prompt), timeout=_INVITE_GUIDE_TIMEOUT_SECONDS
-            )
+    translator = agent or create_invite_guide_translator_agent(llm_config, role=role)
+    result = await run_agent_with_timeout(
+        translator,
+        prompt,
+        timeout=_INVITE_GUIDE_TIMEOUT_SECONDS,
+        owns_agent=agent is None,
+    )
     return _strip_code_fence(result.output)
 
 

@@ -1,7 +1,5 @@
 """Shared filesystem helpers with POSIX permission hardening."""
 
-from __future__ import annotations
-
 import logging
 import os
 from pathlib import Path
@@ -13,15 +11,15 @@ def restrict_path_permissions(path: Path, mode: int) -> None:
     """Restrict filesystem permissions on POSIX hosts; no-op elsewhere.
 
     Intent:
-        Ensure sensitive SQLite databases, locale caches, and temporary media
-        directories are not world-readable on shared Unix hosts.
+        Ensure sensitive SQLite databases and locale caches are not
+        world-readable on shared Unix hosts.
 
     Constraints:
-        - Logs a warning instead of aborting when ``os.chmod`` fails.
+        - Logs a warning instead of aborting when ``Path.chmod`` fails.
     """
     if os.name != "posix" or not path.exists():
         return
     try:
-        os.chmod(path, mode)
+        path.chmod(mode)
     except OSError as exc:
         logger.warning("Could not set permissions %o on %s: %s", mode, path, exc)

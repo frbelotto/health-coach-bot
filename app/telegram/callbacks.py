@@ -1,7 +1,5 @@
 """Thin inline callback dispatcher routing authorized updates to domain feature handlers."""
 
-from __future__ import annotations
-
 import contextlib
 import logging
 from typing import TYPE_CHECKING
@@ -12,19 +10,18 @@ from telegram.ext import ContextTypes
 from app.config import Settings
 from app.db import Database
 from app.google_health.client import GoogleHealthClient
-from app.i18n.service import I18nService
+from app.i18n.service import I18nService, i18n_for_user
 from app.telegram.auth import get_authorized_user
 from app.telegram.concurrency import get_user_locks
 from app.telegram.deps import scope_gh_client
 from app.telegram.features.account import handle_deldata_callback, handle_privacy_callback
-from app.telegram.features.admin import handle_announce_callback
-from app.telegram.features.llm_setup import handle_llm_callback
-from app.telegram.features.meals import handle_meal_callback
+from app.telegram.features.admin_announce import handle_announce_callback
+from app.telegram.features.meal_callbacks import handle_meal_callback
 from app.telegram.features.profile import handle_profile_callback
 from app.telegram.messaging import answer_callback_safe, edit_query_message_safe
 
 if TYPE_CHECKING:
-    from app.telegram.retry_queue import RetryQueueService
+    from app.telegram.retry import RetryQueueService
 
 logger = logging.getLogger(__name__)
 
@@ -35,9 +32,7 @@ def _needs_user_lock(action: str, target: str) -> bool:
         return True
     if action == "deldata" and target == "confirm":
         return True
-    if action == "prof":
-        return True
-    return False
+    return action == "prof"
 
 
 async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -59,10 +54,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return
 
-    if query.data.startswith("llm:"):
-        await handle_llm_callback(update, context)
-        return
-
     await answer_callback_safe(query)
     action, _, target = query.data.partition(":")
     logger.info("Callback action=%s target=%s (user=%s)", action, target, user.id)
@@ -75,11 +66,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 return
             active_user = refreshed
 
-        i18n = i18n_service.for_user(
-            active_user.language_code,
-            language_name=active_user.language_name,
-            iana_timezone=active_user.iana_timezone,
-        )
+        i18n = i18n_for_user(i18n_service, active_user)
         gh_client = (
             scope_gh_client(raw_gh, user.id, i18n.language_code) if raw_gh is not None else None
         )
@@ -132,14 +119,15 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             return
 
         if action in ("toggle", "cancel", "save", "undo"):
-            assert gh_client is not None
+            if gh_client is None:
+                logger.error("GoogleHealthClient missing while handling meal callback %s", action)
+                return
             await handle_meal_callback(
                 context=context,
                 query=query,
                 action=action,
                 target=target,
                 active_user=active_user,
-                settings=settings,
                 db=db,
                 gh_client=gh_client,
                 i18n=i18n,

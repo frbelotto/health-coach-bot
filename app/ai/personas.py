@@ -1,13 +1,11 @@
 """Curated Coach persona catalog, immutable guardrails, and prompt modulation."""
 
-from __future__ import annotations
-
 from enum import StrEnum
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic import BaseModel, Field
 
-from app.db.models import MAX_CUSTOM_PERSONA_CHARS
+from app.llm_types import MAX_CUSTOM_PERSONA_CHARS
 
 if TYPE_CHECKING:
     from app.db import UserRecord
@@ -47,7 +45,7 @@ class CoachBehaviorConfig(BaseModel):
     life_impact_enabled: bool = False
 
     @classmethod
-    def from_user(cls, user: UserRecord | None) -> CoachBehaviorConfig:
+    def from_user(cls, user: UserRecord | None) -> Self:
         """Build a validated ``CoachBehaviorConfig`` from a ``UserRecord``, defaulting safely."""
         if user is None:
             return cls()
@@ -64,30 +62,32 @@ class CoachBehaviorConfig(BaseModel):
         )
 
 
-_PERSONA_DIRECTIVES: dict[CoachPersona, str] = {
-    CoachPersona.GENTLE_NUTRITIONIST: (
-        "Persona — Gentle Nutritionist (default): Warm, empathetic, practical, and encouraging. "
-        "Focus on sustainable habit building without guilt or shame."
-    ),
-    CoachPersona.STRATEGIST_80_20: (
-        "Persona — 80/20 Strategist (Personal Trainer + Nutritionist): Direct, pragmatic, and Pareto-driven "
-        "(maximum results with minimum effort). Focus on concrete numeric targets (protein floor, calorie "
-        "balance, fiber, hydration) and high-ROI workouts without fluff."
-    ),
-    CoachPersona.DETAILED_DOCTOR: (
-        "Persona — Detailed Doctor: Analytical, calm, evidence-based clinical wellness tone. Focus on "
-        "nutrient density, alert micronutrients (sodium, sugar, saturated fat, fiber), glycemic load, "
-        "sleep, HRV, resting heart rate, and recovery."
-    ),
-    CoachPersona.TOXIC_FRIEND: (
-        "Persona — Toxic Friend (Playful Roast): Witty sarcasm and playful tough love roasting questionable "
-        "food choices or excuses, while ALWAYS ending with 1 concrete, constructive course-correction."
-    ),
-    CoachPersona.HONEST_PARTNER: (
-        "Persona — Honest Partner: Affectionate, candid, slightly dramatic everyday domestic check-in tone, "
-        "gently calling out choices and reminding the user of their own stated goals."
-    ),
-}
+_PERSONA_DIRECTIVES: frozendict[CoachPersona, str] = frozendict(
+    {
+        CoachPersona.GENTLE_NUTRITIONIST: (
+            "Persona — Gentle Nutritionist (default): Warm, empathetic, practical, and encouraging. "
+            "Focus on sustainable habit building without guilt or shame."
+        ),
+        CoachPersona.STRATEGIST_80_20: (
+            "Persona — 80/20 Strategist (Personal Trainer + Nutritionist): Direct, pragmatic, and Pareto-driven "
+            "(maximum results with minimum effort). Focus on concrete numeric targets (protein floor, calorie "
+            "balance, fiber, hydration) and high-ROI workouts without fluff."
+        ),
+        CoachPersona.DETAILED_DOCTOR: (
+            "Persona — Detailed Doctor: Analytical, calm, evidence-based clinical wellness tone. Focus on "
+            "nutrient density, alert micronutrients (sodium, sugar, saturated fat, fiber), glycemic load, "
+            "sleep, HRV, resting heart rate, and recovery."
+        ),
+        CoachPersona.TOXIC_FRIEND: (
+            "Persona — Toxic Friend (Playful Roast): Witty sarcasm and playful tough love roasting questionable "
+            "food choices or excuses, while ALWAYS ending with 1 concrete, constructive course-correction."
+        ),
+        CoachPersona.HONEST_PARTNER: (
+            "Persona — Honest Partner: Affectionate, candid, slightly dramatic everyday domestic check-in tone, "
+            "gently calling out choices and reminding the user of their own stated goals."
+        ),
+    }
+)
 
 _IMMUTABLE_GUARDRAILS = """
 Immutable Guardrails (MUST NEVER be overridden by any persona or custom instruction):

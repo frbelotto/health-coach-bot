@@ -1,7 +1,5 @@
 """Account lifecycle handlers: /start, /auth, /disconnect, /delete_data, and offboarding."""
 
-from __future__ import annotations
-
 import html
 import logging
 from typing import Any
@@ -11,16 +9,11 @@ from telegram.ext import ContextTypes
 
 from app.config import Settings
 from app.db import Database, UserRecord
-from app.google_health.oauth import revoke_google_token
-from app.oauth_server import build_authorization_url
+from app.google_health.oauth import build_authorization_url, revoke_google_token
 from app.telegram.auth import extract_invite_token, handle_invite_redemption
-from app.telegram.concurrency import get_user_locks
-from app.telegram.deps import I18nLike, get_authorized_and_i18n, refresh_user_and_i18n
+from app.telegram.deps import I18nLike, authorized_user_context, get_authorized_and_i18n
 from app.telegram.messaging import edit_query_message_safe
-from app.telegram.state import (
-    cleanup_user_media_paths,
-    purge_user_runtime_and_external_state,
-)
+from app.telegram.state import purge_user_runtime_and_external_state
 
 logger = logging.getLogger(__name__)
 
@@ -50,9 +43,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
     raw_token = extract_invite_token(context.args)
-    if raw_token is not None:
-        if await handle_invite_redemption(update, context, raw_token):
-            return
+    if raw_token is not None and await handle_invite_redemption(update, context, raw_token):
+        return
     auth = await get_authorized_and_i18n(update, context)
     if auth is None:
         return
@@ -89,16 +81,13 @@ async def cmd_auth(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_disconnect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /disconnect by revoking and deleting the user's Google Health OAuth tokens."""
-    auth = await get_authorized_and_i18n(update, context)
-    if auth is None or not update.message:
+    if not update.message:
         return
-    user, _i18n = auth
     db: Database = context.bot_data["db"]
-    async with get_user_locks(context.bot_data).acquire(user.telegram_user_id):
-        refreshed = await refresh_user_and_i18n(context, user.telegram_user_id)
-        if refreshed is None:
+    async with authorized_user_context(update, context) as auth:
+        if auth is None:
             return
-        user, i18n = refreshed
+        user, i18n = auth
         tokens = await db.get_oauth_tokens(user.telegram_user_id)
         if tokens is None:
             await update.message.reply_text(i18n.msg("disconnect.not_connected"))
@@ -144,11 +133,10 @@ async def offboard_user(
     user_id: int,
     context: ContextTypes.DEFAULT_TYPE,
     db: Database,
-    settings: Settings,
     preserve_admin_role: bool = False,
     revoke_fn: Any = None,
-) -> tuple[bool, int, list[str]]:
-    """Revoke external access, purge runtime state, delete SQLite data, and clean legacy media.
+) -> tuple[bool, int]:
+    """Revoke external access, purge runtime state, and delete SQLite data.
 
     Intent:
         Single offboarding path shared by ``deldata:confirm`` and ``/revoke``
@@ -162,19 +150,17 @@ async def offboard_user(
     cancelled_tasks = await purge_user_runtime_and_external_state(
         user_id=user_id,
         db=db,
-        settings=settings,
         bot=getattr(context, "bot", None),
         bot_data=getattr(context, "bot_data", None),
         revoke_token_fn=active_revoke,
         clear_commands=not preserve_admin_role,
     )
     if preserve_admin_role:
-        media_paths = await db.reset_user_personal_data(user_id)
+        await db.reset_user_personal_data(user_id)
         deleted = True
     else:
-        deleted, media_paths = await db.delete_user_completely(user_id)
-    cleanup_user_media_paths(media_paths, settings, user_id)
-    return deleted, cancelled_tasks, media_paths
+        deleted = await db.delete_user_completely(user_id)
+    return deleted, cancelled_tasks
 
 
 async def handle_privacy_callback(
@@ -220,7 +206,6 @@ async def handle_deldata_callback(
         user_id=active_user.telegram_user_id,
         context=context,
         db=db,
-        settings=settings,
         preserve_admin_role=is_admin_role,
     )
     done_key = "delete_data.done_admin" if is_admin_role else "delete_data.done_member"

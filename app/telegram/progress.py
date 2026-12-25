@@ -1,10 +1,9 @@
-from __future__ import annotations
-
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from types import TracebackType
+from typing import Any, Self
 
 from telegram.constants import ChatAction
 from telegram.error import BadRequest, RetryAfter, TelegramError
@@ -75,9 +74,17 @@ async def keep_typing(
     """
     send_fn: Callable[[], Awaitable[Any]] | None = None
     if chat_id is not None and callable(getattr(bot, "send_chat_action", None)):
-        send_fn = lambda: bot.send_chat_action(chat_id=chat_id, action=action)  # noqa: E731
+
+        def _send_bot_action() -> Awaitable[Any]:
+            return bot.send_chat_action(chat_id=chat_id, action=action)
+
+        send_fn = _send_bot_action
     elif callable(getattr(chat, "send_action", None)):
-        send_fn = lambda: chat.send_action(action)  # noqa: E731
+
+        def _send_chat_action() -> Awaitable[Any]:
+            return chat.send_action(action)
+
+        send_fn = _send_chat_action
 
     if send_fn is None:
         yield
@@ -147,7 +154,7 @@ class ProgressTracker:
         self._typing_cm: Any = None
         self._slow_task: asyncio.Task[None] | None = None
 
-    async def __aenter__(self) -> ProgressTracker:
+    async def __aenter__(self) -> Self:
         self._typing_cm = keep_typing(
             self._bot,
             self._chat_id,
@@ -228,7 +235,12 @@ class ProgressTracker:
             await self._stop_typing()
         return self._message_id
 
-    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         try:
             await self._cancel_slow_task()
         finally:

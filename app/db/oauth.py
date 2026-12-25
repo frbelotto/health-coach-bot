@@ -1,12 +1,10 @@
 """OAuth CSRF state tokens and Google Health credential persistence."""
 
-from __future__ import annotations
-
 from datetime import timedelta
 
 from app.db.base import DatabaseBase
 from app.db.crypto import hash_oauth_state
-from app.db.models import OAuthTokenRecord, UserRecord, _iso, _utc_now
+from app.db.models import OAuthTokenRecord, UserRecord, iso, utc_now
 
 
 class OAuthMixin(DatabaseBase):
@@ -19,10 +17,10 @@ class OAuthMixin(DatabaseBase):
         ttl_minutes: int = 15,
     ) -> None:
         """Persist a short-lived OAuth CSRF state hash bound to a specific Telegram user."""
-        expires_at = _iso(_utc_now() + timedelta(minutes=ttl_minutes))
+        expires_at = iso(utc_now() + timedelta(minutes=ttl_minutes))
         state_hash = hash_oauth_state(state)
         async with self._connect() as conn:
-            await conn.execute("DELETE FROM oauth_states WHERE expires_at < ?", (_iso(_utc_now()),))
+            await conn.execute("DELETE FROM oauth_states WHERE expires_at < ?", (iso(utc_now()),))
             await conn.execute(
                 "INSERT OR REPLACE INTO oauth_states (state, telegram_user_id, expires_at) VALUES (?, ?, ?)",
                 (state_hash, telegram_user_id, expires_at),
@@ -33,7 +31,7 @@ class OAuthMixin(DatabaseBase):
         """Atomically consume a one-time OAuth state and return its bound user ID if unexpired."""
         if not state:
             return None
-        now = _iso(_utc_now())
+        now = iso(utc_now())
         state_hash = hash_oauth_state(state)
         async with self._connect() as conn:
             cur = await conn.execute(
@@ -61,7 +59,7 @@ class OAuthMixin(DatabaseBase):
         reset_refresh_issued_at: bool = True,
     ) -> None:
         """Encrypt and persist Google Health OAuth tokens atomically for a single user."""
-        now = _utc_now()
+        now = utc_now()
         expires_at = now + timedelta(seconds=max(expires_in_seconds - 60, 30))
 
         async with self._connect() as conn:
@@ -99,11 +97,11 @@ class OAuthMixin(DatabaseBase):
                     telegram_user_id,
                     self._encrypt(access_token),
                     self._encrypt(refresh_token),
-                    _iso(expires_at),
-                    _iso(refresh_issued_at),
+                    iso(expires_at),
+                    iso(refresh_issued_at),
                     scope,
                     expiry_alert_sent,
-                    _iso(now),
+                    iso(now),
                 ),
             )
             await conn.commit()

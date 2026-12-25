@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
@@ -97,6 +95,10 @@ class MealAnalysisResult(BaseModel):
         default=None,
         description="Optional HENI minutes when enabled and items is non-empty; null otherwise.",
     )
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.items and not self.hydration
 
     @property
     def total_calories_kcal(self) -> float:

@@ -25,7 +25,7 @@ When you join for the first time, the bot guides you through 3 quick setup steps
    - The bot **deletes your message immediately** from chat history, validates the key with the provider, and stores it encrypted.
 3. You can optionally customize your `DEFAULT`, `FAST`, `COACH`, and fallback models anytime by running `/llm` → **Customize Models**, or reset to provider defaults.
 
-> **Model Capabilities Note:** Meal photo analysis requires **Vision** (`image/jpeg`), and voice notes require **Native Audio** (`audio/ogg`). Preset Gemini, OpenAI, and Anthropic models support these out of the box; text-only models (e.g., some Groq models) work for text chat and `/summary` but cannot analyze photos or voice notes.
+> **Model Capabilities Note:** Meal photo analysis requires **Vision** (`image/jpeg`), which is supported out of the box by Google Gemini, OpenAI, and Anthropic presets. Voice and audio notes are forwarded natively as `audio/ogg` without a separate transcription step, which is supported out of the box by **Google Gemini** presets; OpenAI (`gpt-4o`), Anthropic (`claude-*`), Groq, and Mistral default presets do not accept `audio/ogg` input directly and should be used with text (or photos where supported).
 
 ### Step 2 — Choose Language & Timezone
 1. Send your preferred **language** and **city/timezone** in natural language — for example:
@@ -127,7 +127,7 @@ Tap **🎯 Strategy & Plan** in `/profile` to run an on-demand 30-day reality ch
   3. Tap a **preset hour** (e.g., `09:00`, `20:00`) or send an exact **`HH:MM`** time (e.g., `08:30` or `21:15`) in chat.
   4. Your schedule is saved in your local timezone and automatically enabled. You can pause or resume it anytime using the **Weekly Summary: ON/OFF** toggle without losing your chosen day and time.
 - **Clear Personal Profile:** Run `/profile clear` (or `/profile reset`) to erase your saved personal profile fields (`Goal`, `Preferences`, `Restrictions`, `Routine & Training`, `Active Plan`, `Notes`) while preserving your **Coach Style** settings.
-- **Cancel Active Prompts (`/cancel`):** Cancel an in-progress custom Coach Style prompt, weekly time entry, or admin `/announce` text input anytime.
+- **Cancel Active Flows (`/cancel`):** Send `/cancel` directly (it is intentionally omitted from Telegram's `/` command menu) to abort an in-progress custom Coach Style prompt, weekly summary time entry, pending `/barcode` photo scan, `/llm` key/tier setup, language & timezone reconfiguration, or admin `/announce` text input anytime.
 
 ---
 
@@ -137,7 +137,7 @@ You are always in control of your data:
 - **`/disconnect`:** Revokes and deletes your Google Health OAuth tokens. Your `/profile`, `/llm` key, and bot access remain intact, and you can reconnect anytime with `/auth`.
 - **`/delete_data`:** Asks for confirmation, then permanently:
   - Revokes and deletes your Google Health OAuth tokens
-  - Deletes your BYOK AI key, profile, custom Coach Style instruction, saved meal Coach tips, queued announcements, drafts, undo history, any legacy cached media, and chat history
+  - Deletes your BYOK AI key, profile, custom Coach Style instruction, saved meal Coach tips, queued announcements, drafts, undo history, and chat history
   - Offboards member accounts from the bot (members will need a new `/invite` link from the admin to rejoin; for the group admin, personal data and Coach Style settings are reset while preserving admin access)
 
 ---
@@ -155,10 +155,4 @@ You are always in control of your data:
 
 ---
 
-## 7. Administrator Commands
-
-Group administrators have access to additional scoped commands:
-- `/invite [--lang <locale>] [--no-guide] [label]` — Generate a single-use invite link (`MAX_USERS=100`) and localized onboarding guide.
-- `/users` — List authorized users, roles, locales, and capacity.
-- `/revoke <telegram_user_id>` — Revoke a member, revoke their Google token, and purge all their data.
-- `/announce [text | status]` — Preview and broadcast an operational notice (translated once per recipient locale on confirm using the admin's BYOK key), delivering immediately during `09:00–18:00` local time, queueing off-hours recipients for `09:00` local, and enforcing a 24-hour anti-spam cooldown per user (`/announce status` shows queue and eligibility counts).
+> **For Group Administrators:** VPS deployment, Tailscale Funnel configuration, staging synchronization, and administrator commands (`/invite`, `/users`, `/revoke`, `/announce`) are documented in the **[Setup & Deployment Guide](SETUP_GUIDE.md)**.

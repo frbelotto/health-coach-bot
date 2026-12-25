@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Self
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
@@ -23,7 +24,6 @@ from app.ai.context import format_meal_coach_context
 from app.ai.factory import build_model
 from app.ai.history import OMITTED_SNAPSHOT_PLACEHOLDER
 from app.ai.models import IntentKind, MealAnalysisResult, MealItem
-from app.ai.providers import AllowedProvider, UserLLMConfig
 from app.ai.router import classify_intent, create_router_agent
 from app.db import Database, UserProfileRecord
 from app.google_health.client import GoogleHealthClient
@@ -34,6 +34,7 @@ from app.google_health.models import (
     WeeklyHealthSummary,
 )
 from app.i18n.service import I18nService
+from app.llm_types import AllowedProvider, UserLLMConfig
 from app.telegram.formatters import format_meal_preview
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
@@ -403,7 +404,7 @@ def test_ai_errors_classify_timeout_as_auto_retry_and_sanitize_model_slashes() -
 
     from app.ai.errors import AIErrorAction, AIErrorKind, classify_ai_error
     from app.ai.personas import CoachBehaviorConfig, CoachPersona, build_persona_prompt_block
-    from app.ai.providers import AllowedProvider, sanitize_model_name
+    from app.llm_types import AllowedProvider, sanitize_model_name
 
     for exc in (TimeoutError("timed out"), RunTimedOut("run timed out")):
         cls = classify_ai_error(exc)
@@ -440,3 +441,169 @@ def test_build_model_shares_single_provider_pool_across_fallbacks() -> None:
     providers = [m._provider for m in model.models]  # type: ignore[attr-defined]
     assert len(providers) >= 2
     assert all(p is providers[0] for p in providers)
+
+
+@pytest.mark.asyncio
+async def test_coach_tools_handle_google_health_api_error_gracefully(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Coach health tools return unavailable text on GoogleHealthAPIError instead of raising."""
+    from pydantic_ai.messages import (
+        ModelMessage,
+        ModelResponse,
+        TextPart,
+        ToolCallPart,
+        ToolReturnPart,
+    )
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+    from app.google_health.scoped import GoogleHealthAPIError
+
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(12345)
+    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
+    gh_client = GoogleHealthClient(settings, db)
+    deps = CoachDeps(
+        settings=settings,
+        llm_config=TEST_LLM_CONFIG,
+        db=db,
+        gh_client=gh_client.for_user(12345),
+        telegram_user_id=12345,
+        language="en-US",
+        tz=ZoneInfo("UTC"),
+    )
+
+    monkeypatch.setattr(
+        coach_module,
+        "get_daily_summary",
+        AsyncMock(side_effect=GoogleHealthAPIError(503, "boom")),
+    )
+    monkeypatch.setattr(
+        coach_module,
+        "get_health_range_summary",
+        AsyncMock(side_effect=GoogleHealthAPIError(503, "boom")),
+    )
+
+    def tool_calling_model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="fetch_daily_health_data",
+                        args={"date_iso": "2026-12-03"},
+                        tool_call_id="call-daily",
+                    ),
+                    ToolCallPart(
+                        tool_name="fetch_range_health_data",
+                        args={"days": 7},
+                        tool_call_id="call-range",
+                    ),
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Google Health is temporarily unavailable.")])
+
+    agent = create_coach_agent(TEST_LLM_CONFIG, language="en-US")
+    try:
+        with agent.override(model=FunctionModel(tool_calling_model)):
+            result = await agent.run("How is my health?", deps=deps)
+        tool_returns = [
+            part
+            for msg in result.all_messages()
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert {tr.tool_name for tr in tool_returns} == {
+            "fetch_daily_health_data",
+            "fetch_range_health_data",
+        }
+        for tr in tool_returns:
+            assert isinstance(tr.content, str)
+            assert "GOOGLE HEALTH API UNAVAILABLE:" in tr.content
+            assert "503" in tr.content
+            assert "boom" in tr.content
+    finally:
+        await gh_client.close()
+
+
+@pytest.mark.asyncio
+async def test_run_agent_with_timeout_manages_lifecycle() -> None:
+    """run_agent_with_timeout enters/exits owned agents and skips context manager for borrowed ones."""
+    import asyncio
+
+    from app.ai.runner import run_agent_with_timeout
+
+    events: list[tuple[str, object]] = []
+
+    class FakeAgent:
+        def __init__(self, *, sleep_seconds: float = 0.0) -> None:
+            self.sleep_seconds = sleep_seconds
+            self.entered = 0
+            self.exited = 0
+            self.last_call: tuple[tuple[object, ...], dict[str, object]] | None = None
+
+        async def __aenter__(self) -> Self:
+            self.entered += 1
+            events.append(("enter", id(self)))
+            return self
+
+        async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+            self.exited += 1
+            events.append(("exit", exc_type))
+
+        async def run(self, *args: object, **kwargs: object) -> object:
+            self.last_call = (args, kwargs)
+            if self.sleep_seconds:
+                await asyncio.sleep(self.sleep_seconds)
+            return SimpleNamespace(output="ok")
+
+    owned = FakeAgent()
+    owned_result = await run_agent_with_timeout(
+        owned,  # type: ignore[arg-type]
+        "hello",
+        timeout=5.0,
+        owns_agent=True,
+        deps="dep-value",
+        message_history=["hist"],
+        model_settings={"temperature": 0.1},
+    )
+    assert owned_result.output == "ok"
+    assert owned.entered == 1
+    assert owned.exited == 1
+    assert owned.last_call == (
+        ("hello",),
+        {
+            "deps": "dep-value",
+            "message_history": ["hist"],
+            "model_settings": {"temperature": 0.1},
+        },
+    )
+
+    borrowed = FakeAgent()
+    borrowed_result = await run_agent_with_timeout(
+        borrowed,  # type: ignore[arg-type]
+        "world",
+        timeout=5.0,
+        owns_agent=False,
+    )
+    assert borrowed_result.output == "ok"
+    assert borrowed.entered == 0
+    assert borrowed.exited == 0
+    assert borrowed.last_call == (("world",), {})
+
+    slow_owned = FakeAgent(sleep_seconds=0.5)
+    with pytest.raises(TimeoutError):
+        await run_agent_with_timeout(
+            slow_owned,  # type: ignore[arg-type]
+            "slow",
+            timeout=0.01,
+            owns_agent=True,
+        )
+    assert slow_owned.entered == 1
+    assert slow_owned.exited == 1
+    assert events == [
+        ("enter", id(owned)),
+        ("exit", None),
+        ("enter", id(slow_owned)),
+        ("exit", TimeoutError),
+    ]

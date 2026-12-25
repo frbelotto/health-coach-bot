@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 from app.ai.personas import CoachBehaviorConfig, build_persona_prompt_block
 
 ROUTER_SYSTEM_PROMPT = """

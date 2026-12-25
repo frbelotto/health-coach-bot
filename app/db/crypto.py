@@ -1,18 +1,14 @@
 """Fernet field encryption and SHA-256 token hashing helpers for SQLite."""
 
-from __future__ import annotations
-
 import hashlib
 import json
-import re
 from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 
-_FERNET_PREFIX = "fernet:"
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+FERNET_PREFIX = "fernet:"
 
-_ENCRYPTED_COLUMN_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+ENCRYPTED_COLUMN_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("users", "telegram_user_id", ("username", "display_name", "coach_custom_prompt")),
     ("invite_tokens", "token_hash", ("label",)),
     (
@@ -28,7 +24,7 @@ _ENCRYPTED_COLUMN_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         ),
     ),
     ("coach_messages", "telegram_user_id", ("messages_json",)),
-    ("meal_drafts", "id", ("draft_json", "message_history_json", "media_paths_json")),
+    ("meal_drafts", "id", ("draft_json", "message_history_json")),
     ("logged_entries", "id", ("summary_text", "resource_names_json", "coach_tip")),
     ("oauth_tokens", "telegram_user_id", ("access_token", "refresh_token")),
     ("user_llm_config", "telegram_user_id", ("api_key_encrypted",)),
@@ -80,26 +76,27 @@ class FernetCryptoMixin:
         if not value:
             return value
         token = self._fernet.encrypt(value.encode("utf-8")).decode("utf-8")
-        return f"{_FERNET_PREFIX}{token}"
+        return f"{FERNET_PREFIX}{token}"
 
     def _decrypt(self, value: str) -> str:
-        """Decrypt a ``fernet:``-prefixed ciphertext or return empty/legacy text.
+        """Decrypt a ``fernet:``-prefixed ciphertext or fail closed on plaintext.
 
         Constraints:
-            - Raises ``RuntimeError`` on ``InvalidToken`` without leaking ciphertext.
+            - Raises ``RuntimeError`` on ``InvalidToken`` or missing ``fernet:`` prefix
+              without leaking ciphertext or plaintext values.
             - Empty strings are returned unchanged.
         """
         if not value:
             return value
-        if value.startswith(_FERNET_PREFIX):
-            raw = value.removeprefix(_FERNET_PREFIX).encode("utf-8")
-            try:
-                return self._fernet.decrypt(raw).decode("utf-8")
-            except InvalidToken as exc:
-                raise RuntimeError(
-                    "Failed to decrypt database field with TOKEN_ENCRYPTION_KEY."
-                ) from exc
-        return value
+        if not value.startswith(FERNET_PREFIX):
+            raise RuntimeError("Database field is missing expected encryption prefix.")
+        raw = value.removeprefix(FERNET_PREFIX).encode("utf-8")
+        try:
+            return self._fernet.decrypt(raw).decode("utf-8")
+        except InvalidToken as exc:
+            raise RuntimeError(
+                "Failed to decrypt database field with TOKEN_ENCRYPTION_KEY."
+            ) from exc
 
     def _encrypt_optional(self, value: str | None) -> str | None:
         """Encrypt an optional string while preserving SQL ``NULL`` values."""

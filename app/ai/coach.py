@@ -1,8 +1,5 @@
 """Pydantic AI Coach agent, Strategy & Reality Check, and tool-free weekly summary."""
 
-from __future__ import annotations
-
-import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -27,16 +24,17 @@ from app.ai.history import (
 )
 from app.ai.personas import CoachBehaviorConfig
 from app.ai.prompts import build_coach_system_prompt, build_summary_system_prompt
-from app.ai.providers import UserLLMConfig
+from app.ai.runner import run_agent_with_timeout
 from app.config import Settings
 from app.db import Database
-from app.google_health.client import (
+from app.google_health.models import WeeklyHealthSummary
+from app.google_health.queries import get_daily_summary, get_health_range_summary
+from app.google_health.scoped import (
     GoogleHealthAPIError,
     GoogleHealthAuthError,
     ScopedGoogleHealthProtocol,
 )
-from app.google_health.models import WeeklyHealthSummary
-from app.google_health.queries import get_daily_summary, get_health_range_summary
+from app.llm_types import UserLLMConfig
 
 _COACH_TIMEOUT_SECONDS = 120.0
 _SUMMARY_TIMEOUT_SECONDS = 90.0
@@ -89,6 +87,8 @@ def create_coach_agent(
             summary = await get_daily_summary(ctx.deps.gh_client, target_date=target, tz=tz)
         except GoogleHealthAuthError as exc:
             return f"AUTHENTICATION REQUIRED: {exc}"
+        except GoogleHealthAPIError as exc:
+            return f"GOOGLE HEALTH API UNAVAILABLE: {exc}"
         return summary.model_dump_json(exclude_none=True)
 
     @agent.tool
@@ -107,6 +107,8 @@ def create_coach_agent(
             )
         except GoogleHealthAuthError as exc:
             return f"AUTHENTICATION REQUIRED: {exc}"
+        except GoogleHealthAPIError as exc:
+            return f"GOOGLE HEALTH API UNAVAILABLE: {exc}"
         return summary.model_dump_json(exclude_none=True)
 
     @agent.tool
@@ -158,17 +160,14 @@ async def _run_coach_turn(
     raw_history = await deps.db.get_coach_messages_json(deps.telegram_user_id)
     history = load_sanitized_history(raw_history)
 
-    if agent is not None:
-        result = await asyncio.wait_for(
-            coach.run(parts, deps=deps, message_history=history),
-            timeout=_COACH_TIMEOUT_SECONDS,
-        )
-    else:
-        async with coach:
-            result = await asyncio.wait_for(
-                coach.run(parts, deps=deps, message_history=history),
-                timeout=_COACH_TIMEOUT_SECONDS,
-            )
+    result = await run_agent_with_timeout(
+        coach,
+        parts,
+        timeout=_COACH_TIMEOUT_SECONDS,
+        owns_agent=agent is None,
+        deps=deps,
+        message_history=history,
+    )
     trimmed = trim_history(result.all_messages(), deps.settings.coach_history_limit)
     sanitized = sanitize_history_for_storage(trimmed)
     serialized = ModelMessagesTypeAdapter.dump_json(sanitized).decode("utf-8")
@@ -302,16 +301,16 @@ async def generate_weekly_summary_text(
         f"suggestions for next week.{plan_instruction}"
     )
 
-    if agent is not None:
-        result = await asyncio.wait_for(agent.run(prompt), timeout=_SUMMARY_TIMEOUT_SECONDS)
-        return result.output
-
-    summary_agent: Agent[None, str] = Agent(
+    summary_agent: Agent[None, str] = agent or Agent(
         model=build_model(deps.llm_config, role=ModelRole.COACH),
         output_type=str,
         instructions=build_summary_system_prompt(deps.language, coach_config=deps.coach_config),
         retries=2,
     )
-    async with summary_agent:
-        result = await asyncio.wait_for(summary_agent.run(prompt), timeout=_SUMMARY_TIMEOUT_SECONDS)
+    result = await run_agent_with_timeout(
+        summary_agent,
+        prompt,
+        timeout=_SUMMARY_TIMEOUT_SECONDS,
+        owns_agent=agent is None,
+    )
     return result.output

@@ -1,10 +1,17 @@
-from __future__ import annotations
+"""Layer-0 shared BYOK LLM configuration types and persona length constants.
+
+Pure Pydantic + stdlib leaf module with zero ``pydantic_ai`` or ``app.*`` imports
+so both ``app.db`` and ``app.ai`` can depend on it without coupling to each other.
+"""
 
 import re
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+
+MAX_CUSTOM_PERSONA_CHARS = 300
 
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 _OPENROUTER_VARIANT_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
@@ -35,62 +42,64 @@ class ProviderPreset:
     fallback_models: tuple[str, ...]
 
 
-PROVIDER_PRESETS: dict[AllowedProvider, ProviderPreset] = {
-    AllowedProvider.GOOGLE: ProviderPreset(
-        provider=AllowedProvider.GOOGLE,
-        display_name="Google Gemini (Free Tier)",
-        hint="Get a free API key at aistudio.google.com",
-        default_model="gemini-3.8-flash",
-        fast_model="gemini-3.5-flash-lite",
-        coach_model="gemini-4-hydrogen",
-        fallback_models=("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen"),
-    ),
-    AllowedProvider.OPENAI: ProviderPreset(
-        provider=AllowedProvider.OPENAI,
-        display_name="OpenAI",
-        hint="platform.openai.com",
-        default_model="gpt-4o",
-        fast_model="gpt-4o-mini",
-        coach_model="gpt-4o",
-        fallback_models=("gpt-4o-mini",),
-    ),
-    AllowedProvider.ANTHROPIC: ProviderPreset(
-        provider=AllowedProvider.ANTHROPIC,
-        display_name="Anthropic",
-        hint="console.anthropic.com",
-        default_model="claude-sonnet-4-5",
-        fast_model="claude-haiku-4-5",
-        coach_model="claude-sonnet-4-5",
-        fallback_models=("claude-haiku-4-5",),
-    ),
-    AllowedProvider.OPENROUTER: ProviderPreset(
-        provider=AllowedProvider.OPENROUTER,
-        display_name="OpenRouter",
-        hint="openrouter.ai/keys",
-        default_model="google/gemini-2.5-flash",
-        fast_model="google/gemini-2.5-flash-lite",
-        coach_model="anthropic/claude-sonnet-4.5",
-        fallback_models=("google/gemini-2.5-flash-lite",),
-    ),
-    AllowedProvider.GROQ: ProviderPreset(
-        provider=AllowedProvider.GROQ,
-        display_name="Groq",
-        hint="console.groq.com",
-        default_model="llama-3.3-70b-versatile",
-        fast_model="llama-3.1-8b-instant",
-        coach_model="llama-3.3-70b-versatile",
-        fallback_models=("llama-3.1-8b-instant",),
-    ),
-    AllowedProvider.MISTRAL: ProviderPreset(
-        provider=AllowedProvider.MISTRAL,
-        display_name="Mistral",
-        hint="console.mistral.ai",
-        default_model="mistral-large-latest",
-        fast_model="mistral-small-latest",
-        coach_model="mistral-large-latest",
-        fallback_models=("mistral-small-latest",),
-    ),
-}
+PROVIDER_PRESETS: frozendict[AllowedProvider, ProviderPreset] = frozendict(
+    {
+        AllowedProvider.GOOGLE: ProviderPreset(
+            provider=AllowedProvider.GOOGLE,
+            display_name="Google Gemini (Free Tier)",
+            hint="Get a free API key at aistudio.google.com",
+            default_model="gemini-3.8-flash",
+            fast_model="gemini-3.5-flash-lite",
+            coach_model="gemini-4-hydrogen",
+            fallback_models=("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen"),
+        ),
+        AllowedProvider.OPENAI: ProviderPreset(
+            provider=AllowedProvider.OPENAI,
+            display_name="OpenAI",
+            hint="platform.openai.com",
+            default_model="gpt-4o",
+            fast_model="gpt-4o-mini",
+            coach_model="gpt-4o",
+            fallback_models=("gpt-4o-mini",),
+        ),
+        AllowedProvider.ANTHROPIC: ProviderPreset(
+            provider=AllowedProvider.ANTHROPIC,
+            display_name="Anthropic",
+            hint="console.anthropic.com",
+            default_model="claude-sonnet-4-5",
+            fast_model="claude-haiku-4-5",
+            coach_model="claude-sonnet-4-5",
+            fallback_models=("claude-haiku-4-5",),
+        ),
+        AllowedProvider.OPENROUTER: ProviderPreset(
+            provider=AllowedProvider.OPENROUTER,
+            display_name="OpenRouter",
+            hint="openrouter.ai/keys",
+            default_model="google/gemini-2.5-flash",
+            fast_model="google/gemini-2.5-flash-lite",
+            coach_model="anthropic/claude-sonnet-4.5",
+            fallback_models=("google/gemini-2.5-flash-lite",),
+        ),
+        AllowedProvider.GROQ: ProviderPreset(
+            provider=AllowedProvider.GROQ,
+            display_name="Groq",
+            hint="console.groq.com",
+            default_model="llama-3.3-70b-versatile",
+            fast_model="llama-3.1-8b-instant",
+            coach_model="llama-3.3-70b-versatile",
+            fallback_models=("llama-3.1-8b-instant",),
+        ),
+        AllowedProvider.MISTRAL: ProviderPreset(
+            provider=AllowedProvider.MISTRAL,
+            display_name="Mistral",
+            hint="console.mistral.ai",
+            default_model="mistral-large-latest",
+            fast_model="mistral-small-latest",
+            coach_model="mistral-large-latest",
+            fallback_models=("mistral-small-latest",),
+        ),
+    }
+)
 
 
 def sanitize_model_name(raw_model: str, provider: AllowedProvider) -> str:
@@ -160,7 +169,7 @@ class UserLLMConfig(BaseModel):
     fallback_models: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def _validate_and_normalize(self) -> UserLLMConfig:
+    def _validate_and_normalize(self) -> Self:
         raw_key = self.api_key.get_secret_value().strip()
         if not raw_key:
             raise ValueError("API key cannot be empty.")
@@ -180,7 +189,7 @@ class UserLLMConfig(BaseModel):
         return self
 
     @classmethod
-    def from_preset(cls, provider: AllowedProvider, api_key: str) -> UserLLMConfig:
+    def from_preset(cls, provider: AllowedProvider, api_key: str) -> Self:
         """Build a UserLLMConfig initialized with the provider's recommended presets."""
         preset = PROVIDER_PRESETS[provider]
         return cls(

@@ -14,11 +14,57 @@ This document describes the functional, data, security, and deployment architect
 | **Mandatory Encryption at Rest** | `Database.__init__` requires a valid Fernet `TOKEN_ENCRYPTION_KEY`; encrypts all non-key personal, health, conversation, identity, OAuth token, and BYOK key columns, hashes `oauth_states.state` with `SHA-256`, and enables `PRAGMA secure_delete=ON`. | Protects sensitive health data, PII, tokens, and API keys in SQLite files and backups. |
 | **Ephemeral Shared Lazy `/app/locales`** | Base English UI templates and the forwardable invite guide (`app/i18n/templates/invite_guide.html`) live in `app/i18n/templates/`; translated catalogs and `invite_guide.json` are generated lazily on demand in `/app/locales/<lang>/` under per-language `asyncio.Lock`s. | Eliminates startup translation delays, shares translations across users, and keeps container rebuilds and DB backups clean. |
 | **Deterministic Views & Custom Schedules** | `/today` and `/profile` run with **0 LLM calls**; `/profile` lets each user customize their weekly summary weekday & `HH:MM` in their `ZoneInfo`. | Minimizes BYOK token usage and respects each user's local schedule. |
-| **In-Memory Media & Bounded Data Lifecycle** | `handle_photo()` optimizes photos in memory (`media_paths=[]`, zero `.jpg` disk writes); `Database.run_periodic_cleanup()` runs every 5 minutes in a single transaction. | Eliminates unencrypted meal photos on disk and prevents unbounded SQLite growth across drafts, undo entries, and expired tokens. |
+| **In-Memory Media & Bounded Data Lifecycle** | `handle_meal_photo()` optimizes photos in memory (zero `.jpg` disk writes); `periodic_cleanup_job()` runs `Database.run_periodic_cleanup()` every 5 minutes in a single transaction. | Eliminates unencrypted meal photos on disk and prevents unbounded SQLite growth across drafts, undo entries, and expired tokens. |
 
 ---
 
-## 2. System Context & Component Diagram
+## 2. System Context & 6-Layer Module Architecture
+
+The codebase under `app/` is organized as a **strict 6-layer DAG** enforced by automated AST guardrails in `tests/test_architecture_guardrails.py`:
+
+| Layer | Modules | Responsibility & Allowed Dependencies |
+| --- | --- | --- |
+| **L0 — Leaf Types & Utilities** | `app/config.py`, `app/fs_utils.py`, `app/llm_types.py` | Settings, POSIX permission helpers, SSRF-safe BYOK config/presets, and `MAX_CUSTOM_PERSONA_CHARS`. Zero `pydantic_ai` or `app.*` imports in `llm_types.py`. |
+| **L1 — Persistence & External Clients** | `app/db/` (`base.py`, `crypto.py`, `models.py`, `schema.py`, `users.py`, `invites.py`, `profiles.py`, `oauth.py`, `meals.py`, `messaging.py`), `app/google_health/` (`models.py`, `parsers.py`, `oauth.py`, `scoped.py`, `client.py`, `queries.py`), `app/barcode/` (`decoder.py`, `client.py`) | SQLite WAL + Fernet persistence, Google Health API v4 + OAuth2 client, and local EAN/UPC decoder + Open Food Facts v2 client. Forbids `pydantic_ai`, `app.ai`, `app.i18n`, and `app.telegram`. |
+| **L2 — AI Orchestration** | `app/ai/` (`models.py`, `errors.py`, `factory.py`, `runner.py`, `personas.py`, `prompts.py`, `history.py`, `context.py`, `router.py`, `analyzer.py`, `coach.py`) | Pydantic AI agents, 3-tier routing, PEP 810 lazy provider imports, error classification, and prompt/context builders. **`L2 (ai) --> L1 (db)` and `L2 (ai) --> L1 (google_health)` are allowed**; reverse edges (`L1 --> L2`) and `L2 --> L3/L4` are forbidden. |
+| **L3 — Localization & Domain Adapters** | `app/i18n/` (`_common.py`, `validation.py`, `translator.py`, `service.py`, `invite_guide.py`), `app/barcode/adapter.py` | Ephemeral lazy locale catalogs, forwardable invite guide rendering, and barcode-to-meal-draft adaptation (`app.barcode.adapter` forbids `app.telegram`). |
+| **L4 — HTTP OAuth & Telegram UI** | `app/oauth_server.py`, `app/telegram/` (`concurrency.py`, `chunking.py`, `messaging.py`, `progress.py`, `state.py`, `auth.py`, `formatters.py`, `announcements.py`, `announcement_schedule.py`, `deps.py`, `retry/`, `features/`, `callbacks.py`, `handlers.py`, `jobs.py`) | Loopback FastAPI `/healthz` + `/oauth/callback`, Group `-1` onboarding gate, Telegram feature handlers, in-memory `RetryQueueService`, and background jobs. |
+| **L5 — Composition Root** | `app/main.py` | Wires `Settings`, `I18nService`, `Database`, `GoogleHealthClient`, shared `off_http_client`, `Application`, `RetryQueueService`, `create_oauth_app`, and graceful shutdown. |
+
+```mermaid
+flowchart TD
+    L5["L5: app.main (Composition Root, off_http_client)"]
+    L4TG["L4: app.telegram (handlers, callbacks, features/*, retry/*, jobs)"]
+    L4OA["L4: app.oauth_server (/healthz 503 + /oauth/callback)"]
+    L3I18N["L3: app.i18n (service, validation, translator, invite_guide)"]
+    L3BC["L3: app.barcode.adapter"]
+    L2AI["L2: app.ai (factory, context, personas, router, analyzer, coach)"]
+    L1DB[("L1: app.db (schema, crypto, users, invites, profiles, oauth, meals, messaging)")]
+    L1GH["L1: app.google_health (oauth, scoped, parsers, client, queries, models)"]
+    L1BC["L1: app.barcode (decoder, client)"]
+    L0["L0: app.config, app.fs_utils, app.llm_types"]
+
+    L5 --> L4TG
+    L5 --> L4OA
+    L4TG --> L3I18N
+    L4TG --> L3BC
+    L4TG --> L2AI
+    L4TG --> L1DB
+    L4TG --> L1GH
+    L4OA --> L3I18N
+    L4OA --> L1DB
+    L4OA --> L1GH
+    L3I18N --> L2AI
+    L3BC --> L2AI
+    L3BC --> L1BC
+    L3BC --> L1GH
+    L2AI --> L1DB
+    L2AI --> L1GH
+    L2AI --> L0
+    L1DB --> L0
+    L1GH --> L1DB
+    L1GH --> L0
+```
 
 ```mermaid
 flowchart LR
@@ -31,13 +77,14 @@ flowchart LR
     LLM["BYOK LLM Providers (Allowlist)"]
 
     subgraph Host["VPS / Docker Container (appuser 10001)"]
-        Main["app.main (Asyncio Runner, PTB_TIMEDELTA=1)"]
-        Bot["app.telegram (auth, messaging, state, deps, callbacks, handlers, features/*, jobs, RetryQueue)"]
-        I18n["app.i18n (_common LocalizedCacheBase, I18nService, UserI18nView, InviteGuideService)"]
-        AI["app.ai (factory, context, history, personas, router, analyzer, coach, errors)"]
-        GH["app.google_health (oauth, client + ScopedGoogleHealthProtocol, models, queries)"]
+        Main["app.main (Asyncio Runner, PTB_TIMEDELTA=1, off_http_client)"]
+        Bot["app.telegram (L4 Bot UI, features/*, retry/*, jobs)"]
+        I18n["app.i18n (L3 I18nService, UserI18nView, InviteGuideService)"]
+        AI["app.ai (L2 factory, context, history, personas, router, analyzer, coach)"]
+        GH["app.google_health (L1 oauth, scoped, parsers, client, queries, models)"]
+        BC["app.barcode (L1 decoder, client + L3 adapter)"]
         OAuth["app.oauth_server (FastAPI /healthz 503 + /oauth/callback)"]
-        DB[("app.db/ Package (SQLite WAL + Fernet)")]
+        DB[("app.db (L1 SQLite WAL + Fernet)")]
     end
 
     Users -->|"Messages, Photos, Voice, Commands"| TG
@@ -53,10 +100,12 @@ flowchart LR
     Bot --> I18n
     Bot --> AI
     Bot --> GH
+    Bot --> BC
     Bot --> DB
-    Bot <-->|"Stateless Barcode Lookup"| OFF
+    BC <-->|"Stateless Barcode Lookup (shared off_http_client)"| OFF
     AI -->|"Per-Request Provider(api_key=...)"| LLM
     AI --> GH
+    AI --> DB
     GH <-->|"Tenant-Scoped Bearer Requests"| GHealth
     GH --> DB
 ```
@@ -71,7 +120,7 @@ flowchart LR
 sequenceDiagram
     actor User
     actor Admin
-    participant TG as Telegram Group -1 / Handlers
+    participant TG as Telegram Group -1 (onboarding_gate) / Handlers
     participant DB as SQLite WAL (Fernet)
     participant I18n as I18nService / InviteGuideService
     participant OAuth as FastAPI (/oauth/callback)
@@ -145,11 +194,11 @@ sequenceDiagram
     TG->>TG: optimize_image_bytes in memory (<=1280px JPEG, 0 disk writes)
     par Load Lightweight Context & Coach Style
         TG->>DB: get_user_profile + get_user_llm_config + optional 7d saved tips (limit=5)
-        TG->>GH: get_meal_context_bundle (4 rollups + optional 7d nutrition-log reconcile)
+        TG->>GH: get_meal_context_bundle (3 daily_rollup + 1 exercise reconcile + optional 7d nutrition-log reconcile -> uncompacted records)
     end
-    TG->>AI: analyze_new_meal (BinaryContent + profile + context + CoachBehaviorConfig)
+    TG->>AI: compact_7d_nutrition_history + analyze_new_meal (BinaryContent + profile + context + CoachBehaviorConfig)
     AI-->>TG: MealAnalysisResult (nutrients, coach_tip, optional HENI life_impact_minutes) + history
-    TG->>DB: create_meal_draft (status='active', media_paths=[])
+    TG->>DB: create_meal_draft (status='active')
     TG-->>User: Preview + coach_tip + optional HENI + [Save] [Group/Split] [Cancel]
 
     opt Iterative Refinement
@@ -191,11 +240,11 @@ sequenceDiagram
 - **`/summary` & Weekly Dispatcher (1 LLM Call):** `get_health_range_summary()` pre-fetches 7 days of metrics and passes `preloaded_summary` into `generate_weekly_summary_text()` (`ModelRole.COACH`) so the report completes in a single tool-free request, modulated by the user's active `CoachPersona` and evaluating adherence against `active_plan` when configured.
 - **Health Coach Chat (`run_coach_chat`), 7-Day Memory, HENI & Strategy:**
   - `CoachBehaviorConfig` (`app/ai/personas.py`) modulates tone across all 3 AI touchpoints (meal `coach_tip`, Coach chat, and `/summary` / weekly job) while enforcing immutable safety, factual, and Telegram formatting guardrails (`custom_prompt` is wrapped in `<custom_style_preference>`).
-  - **7-Day Meal & Tip Memory** (opt-in, OFF by default): meal analysis executes 1 parallel `nutrition-log` `reconcile` call (`page_size=1000`, compacted to ~300–500 tokens) and injects up to 5 saved `logged_entries.coach_tip` entries from the last 7 days (`coach_tip` is persisted only when enabled and purged on Undo). Coach chat injects only up to 5 recent saved tips from the last 7 days (`RECENT_TIPS_PREFIX`).
+  - **7-Day Meal & Tip Memory** (opt-in, OFF by default): `get_meal_context_bundle()` (`app/google_health/queries.py`) executes 3 `daily_rollup` calls (`nutrition-log`, `hydration-log`, `total-calories`), 1 `exercise` `reconcile` call, and 1 parallel 7-day `nutrition-log` `reconcile` call (`page_size=1000`), returning uncompacted `MealLogSummary` records that `compact_7d_nutrition_history()` (`app/ai/context.py`) compacts to ~300–400 tokens alongside up to 5 saved `logged_entries.coach_tip` entries from the last 7 days (`coach_tip` is persisted only when enabled and purged on Undo). Coach chat injects only up to 5 recent saved tips from the last 7 days (`RECENT_TIPS_PREFIX`).
   - **HENI Life Impact** (opt-in, OFF by default): meal analysis optionally populates `life_impact_minutes` in the same LLM call and renders it in meal previews only (omitted for plain water and zero-LLM `/barcode` previews).
   - **Strategy & Reality Check (`run_strategy_reality_check`):** Pre-fetches 30 days of Google Health telemetry (`STRATEGY_CONTEXT_PREFIX`), degrades gracefully if disconnected, and proposes concrete daily targets for conversational confirmation before saving `active_plan` via `update_user_profile_context`.
   - Before saving `coach_messages` to SQLite, `sanitize_history_for_storage()` strips binary media and injected snapshot/profile/tips/strategy context parts.
-- **Stateless `/barcode` Lookup:** `decode_barcode_async()` decodes EAN/UPC locally via `zxing-cpp` + `Pillow` (0 image tokens) and queries Open Food Facts API v2 (`0` LLM calls when no consumption text is given; `1` `DEFAULT` call only when natural-language portion scaling text is supplied).
+- **Stateless `/barcode` Lookup (`app/barcode/` & `features/barcode.py`):** `decode_barcode_async()` (`app/barcode/decoder.py`) decodes EAN/UPC locally via `zxing-cpp` + `Pillow` (0 image tokens), `app/barcode/client.py` queries Open Food Facts API v2 over the shared `off_http_client` managed in `app/main.py`, and `app/barcode/adapter.py` builds the draft (`0` LLM calls when no consumption text is given; `1` `DEFAULT` call only when natural-language portion scaling text is supplied).
 
 ---
 
@@ -224,23 +273,23 @@ erDiagram
 | `user_llm_config` | `telegram_user_id` (PK/FK) | `provider`, `api_key_encrypted` (Fernet), `default_model`, `fast_model`, `coach_model`, `fallback_models_json`, `updated_at`. (`masked_api_key` is computed in memory on `UserLLMConfig`, never persisted.) |
 | `oauth_tokens` | `telegram_user_id` (PK/FK) | Fernet-encrypted `access_token` & `refresh_token`, `expires_at`, `refresh_issued_at`, `scope`, `expiry_alert_sent`, `updated_at`. |
 | `oauth_states` | `state` (PK), `telegram_user_id` (FK) | `SHA-256` hex digest of single-use anti-CSRF state bound to a user with 15-minute `expires_at`. |
-| `meal_drafts` | `id` (PK), `telegram_user_id` (FK) | `chat_id`, `preview_message_id`, `status`, `granularity_mode`, Fernet-encrypted `draft_json`, `message_history_json`, & `media_paths_json` (`'[]'`), `created_at`, `updated_at`, `expires_at`; index `idx_meal_drafts_user_status`. |
+| `meal_drafts` | `id` (PK), `telegram_user_id` (FK) | `chat_id`, `preview_message_id`, `status`, `granularity_mode`, Fernet-encrypted `draft_json` & `message_history_json`, `created_at`, `updated_at`, `expires_at`; index `idx_meal_drafts_user_status`. |
 | `logged_entries` | `id` (PK), `draft_id` (FK `SET NULL`), `telegram_user_id` (FK) | `data_type`, Fernet-encrypted `resource_names_json`, `summary_text`, & `coach_tip`, `meal_type`, `created_at`. Presence of a row represents an active undoable entry within `UNDO_RETENTION_DAYS` (no `undone` column). |
 | `user_profile` | `telegram_user_id` (PK/FK) | Fernet-encrypted `goal`, `dietary_preferences`, `restrictions`, `notes`, `routine_and_training`, & `active_plan`, `updated_at`. |
 | `coach_messages` | `telegram_user_id` (PK/FK) | Fernet-encrypted `messages_json` (sanitized Pydantic AI conversation history), `updated_at`. |
 | `pending_announcements` | `id` (PK), `telegram_user_id` (FK) | Fernet-encrypted `message_text`, `deliver_after` (next `09:00` local in UTC), `created_at`; index `idx_pending_announcements_due`. |
 
-Startup `Database._run_schema_migrations()` applies idempotent `PRAGMA table_info(...)` + `ALTER TABLE ... ADD COLUMN` upgrades before `_verify_existing_ciphertext_key()` and `_migrate_plaintext_fields_in_conn()`.
+Startup `Database.init()` calls `init_schema_and_verify_key()` (`app/db/schema.py`), which enables WAL mode, executes `CREATE TABLE IF NOT EXISTS` DDL (`SCHEMA_SQL`), and verifies `TOKEN_ENCRYPTION_KEY` against existing `fernet:` samples via `_verify_existing_ciphertext_key()`. (`app/db/` splits persistence across `base.py`, `crypto.py`, `models.py`, `schema.py`, `users.py`, `invites.py`, `profiles.py`, `oauth.py`, `meals.py`, and `messaging.py` under the unified `Database` facade in `app/db/__init__.py`.)
 
 ---
 
 ## 5. BYOK AI Architecture, 3-Tier Routing & Retry Queue
 
-### 5.1 SSRF-Safe Allowlist & Per-Request Isolation (`app/ai/providers.py`, `app/ai/factory.py`)
+### 5.1 SSRF-Safe Allowlist & Per-Request Isolation (`app/llm_types.py`, `app/ai/factory.py`)
 - **Fixed Allowlist (`AllowedProvider`):** `google`, `openai`, `anthropic`, `openrouter`, `groq`, and `mistral` with **no custom `base_url`**.
 - **Model Identifier Validation (`sanitize_model_name`):** Enforces `^[A-Za-z0-9._/-]{1,128}$`, strips optional matching `<provider>:` prefixes, and rejects whitespace, control chars, `://`, `..`, `@`, and `http:`/`https:`/`file:` schemes.
 - **Online Key Verification (`validate_provider_api_key`):** Runs a 15-second `max_tokens=64` probe on the provider's `fast_model` (treating `OutputTokenLimitExceeded` as valid auth). Rejects `401`/`403`/auth markers (`KeyValidationStatus.INVALID_KEY`), while allowing save with a warning on transient `429`/`503`/timeout responses (`KeyValidationStatus.TRANSIENT_WARNING`).
-- **Per-Request Client Construction:** `build_single_model()` and `build_model()` instantiate explicit `Provider(api_key=...)` objects per request without mutating `os.environ`.
+- **Per-Request Client Construction:** `build_single_model()` and `build_model()` instantiate explicit `Provider(api_key=...)` objects per request without mutating `os.environ`. Provider SDKs and model classes in `app/ai/factory.py` use PEP 810 `lazy import` so unused providers are never loaded at startup.
 
 ### 5.2 3-Tier `ModelRole` Routing & `FallbackModel`
 - `ModelRole.FAST` — intent routing (`classify_intent`), onboarding language/timezone parsing (`parse_onboarding_input`), lazy i18n catalog translation/repair (`translate_all_catalogs` with `DEFAULT` fallback repair pass), and `/announce` per-locale translation (`translate_announcement_text`).
@@ -248,52 +297,49 @@ Startup `Database._run_schema_migrations()` applies idempotent `PRAGMA table_inf
 - `ModelRole.COACH` — Health Coach Q&A (`run_coach_chat`), 30-day Strategy & Reality Check (`run_strategy_reality_check`), and weekly summary prose (`generate_weekly_summary_text`).
 - `FallbackModel` uses `_should_fallback_on_exception()` to advance on `ModelAPIError`, `NotImplementedError`, and unsupported-media `UserError`/`RuntimeError`, while **stopping immediately** on `AIErrorKind.INVALID_API_KEY`.
 
-### 5.3 Transient AI Error Classifier, Live Progress & `RetryQueueService` (`app/ai/errors.py`, `app/telegram/progress.py`, `app/telegram/retry_queue.py`)
+### 5.3 Transient AI Error Classifier, Live Progress & `RetryQueueService` (`app/ai/errors.py`, `app/telegram/progress.py`, `app/telegram/retry/`)
 - `keep_typing()` and `ProgressTracker` (`app/telegram/progress.py`) keep `ChatAction.TYPING` active every `4s` during I/O and LLM calls, send an immediate silent (`disable_notification=True`) progress reply for AI-backed flows (including `prof:strategy` and cold `resolve_user_i18n()` catalog regeneration), and edit it to `progress.still_working` after `15s` if still running—deleting the bubble on success or permanent error so users receive a single clean notification.
 - `classify_ai_error()` flattens `BaseExceptionGroup` / `FallbackExceptionGroup` failures into `AUTO_RETRY` (`503`, `429` rate limit, `5xx`, connection/timeouts), `MANUAL_RETRY` (`ModelQuotaExceededError`), or `NONE` (`INVALID_API_KEY` on `401`/`403`/auth markers, or permanent failures).
-- `RetryQueueService` adopts the active `ProgressTracker` bubble (`handoff()`) so transient failures edit the same message into the retry card (zero duplicates), queues failed closures in memory with progressive backoff `(120, 300, 900, 1800, 3600)` seconds (`2m → 5m → 15m → 30m → 60m`) plus `±10%` jitter, and updates the card live on automatic retry start (`ai_retry.retrying_attempt`) and intermediate reschedules (`ai_retry.retry_failed_rescheduled`), bounded by per-user `asyncio.Lock`, global `asyncio.Semaphore(3)`, `5` pending tasks per user, `100` global pending tasks, and `24h` `AWAITING_MANUAL` TTL.
+- `RetryQueueService` (`app/telegram/retry/` split across `models.py`, `cards.py`, `execution.py`, and `service.py`) adopts the active `ProgressTracker` bubble (`handoff()`) so transient failures edit the same message into the retry card (zero duplicates), queues failed closures in memory with progressive backoff `(120, 300, 900, 1800, 3600)` seconds (`2m → 5m → 15m → 30m → 60m`) plus `±10%` jitter, and updates the card live on automatic retry start (`ai_retry.retrying_attempt`) and intermediate reschedules (`ai_retry.retry_failed_rescheduled`), bounded by per-user `asyncio.Lock`, global `asyncio.Semaphore(3)`, `5` pending tasks per user, `100` global pending tasks, and `24h` `AWAITING_MANUAL` TTL.
 - Active queued draft refinements are exposed via `protected_draft_ids()` so periodic cleanup does not delete drafts waiting for retry, and `cancel_all_for_user()` cancels queued tasks immediately on `/revoke` and `/delete_data`.
 
 ### 5.4 Bounded `concurrent_updates` & Per-User Serialization (`app/main.py`, `app/telegram/concurrency.py`, `app/db/`)
 - `build_telegram_application()` enables bounded `.concurrent_updates(16)` so slow LLM or Google Health calls for one user never block update delivery for other users.
-- `UserLockManager` (`app/telegram/concurrency.py`) is the single lock manager shared across `bot_data["user_locks"]`, onboarding, `/llm`, `/profile`, `/announce`, stateful handlers/callbacks, and `RetryQueueService`, acquiring the per-user lock **before** media downloads (`get_file()`) to bound memory and serialize mutations to `meal_drafts`, `coach_messages`, and ephemeral setup states with automatic idle lock cleanup.
+- `UserLockManager` (`app/telegram/concurrency.py`) is the single lock manager shared across `bot_data["user_locks"]`, onboarding, `/llm`, `/profile`, `/announce`, stateful handlers/callbacks, and `RetryQueueService`, acquiring the per-user lock **before** media downloads (`get_file()`) to bound memory and serialize mutations to `meal_drafts`, `coach_messages`, and ephemeral setup states (`app/telegram/state.py`) with automatic idle lock cleanup.
 - **Deadlock safety:** `answer_callback_safe()`, `cancel_retry:`, `retry_now:` outer dispatch (since `execute_task()` acquires the same lock), `/today`, `/start`, `/auth`, and non-mutating admin reads stay outside the per-user lock.
-- `Database._connect()` sets `PRAGMA busy_timeout=5000` (and `timeout=5.0`) alongside `PRAGMA journal_mode=WAL` in `init()` and explicit `BEGIN IMMEDIATE` transactions in `redeem_invite_token()` to prevent `database is locked` errors and capacity races under concurrent multi-user writes.
+- `Database._connect()` sets `PRAGMA busy_timeout=5000` (and `timeout=5.0`) alongside `PRAGMA journal_mode=WAL` in `init()` and explicit `BEGIN IMMEDIATE` transactions in `redeem_invite_token()` (`app/db/invites.py`) to prevent `database is locked` errors and capacity races under concurrent multi-user writes.
 
 ---
 
 ## 6. Per-User Background Jobs & Data Lifecycle Hygiene
 
-- **Periodic Data Lifecycle Cleanup (`cleanup_stale_media_job`):** Scheduled every `300s` (first run `60s` after startup). Purges expired `AWAITING_MANUAL` retry tasks in memory, then executes `Database.run_periodic_cleanup()` in a **single SQLite transaction** to:
-  1. Collect residual `media_paths_json` and delete expired active `meal_drafts` (respecting `RetryQueueService.protected_draft_ids()`) plus any legacy `saved`/`cancelled`/`expired` rows.
+- **Periodic Data Lifecycle Cleanup (`periodic_cleanup_job`):** Scheduled every `300s` (first run `60s` after startup). Purges expired `AWAITING_MANUAL` retry tasks in memory, then executes `Database.run_periodic_cleanup()` in a **single SQLite transaction** to:
+  1. Delete expired active `meal_drafts` (respecting `RetryQueueService.protected_draft_ids()`) plus any legacy `saved`/`cancelled`/`expired` rows.
   2. Delete `logged_entries` older than `UNDO_RETENTION_DAYS` (default `7`, range `1..90`).
   3. Purge expired or already-used `invite_tokens` older than `30` days (`INVITE_TOKEN_PURGE_DAYS`).
   4. Purge expired `oauth_states`.
   5. Purge stale `pending_announcements` older than `7` days.
-- **In-Memory Photo Processing & Legacy Media Safety:** `handle_photo()` keeps resized JPEGs in memory (`media_paths=[]`) while `refine_meal()` preserves `BinaryContent` inside `message_history_json`. `cleanup_media_files()` and `cleanup_user_media_dir()` remain active with `.resolve().is_relative_to(...)` path checks for legacy `media_cache/<user_id>/` cleanup, `/delete_data`, and `/revoke`.
+- **In-Memory Photo Processing:** `handle_meal_photo()` (`app/telegram/features/meals.py`) keeps resized JPEGs in memory via `optimize_image_bytes()`, while `refine_meal()` preserves `BinaryContent` inside Fernet-encrypted `message_history_json`. Legacy on-disk photo caching has been completely removed.
 - **Weekly Summary Dispatcher (`weekly_summary_dispatcher_job`):** Polls every `60s` (first run `15s`) for users who opted in via `/profile` and configured `(day_of_week, hour, minute)` in their `ZoneInfo` (disabled by default for new accounts). Executes under `asyncio.Semaphore(3)` with per-user error isolation and persists `last_weekly_summary_key` (`YYYY-Www`) after delivery or terminal failure (auth error, `Forbidden`, or cancelled/exhausted retry) to prevent 1-minute retry loops.
-- **Manual `/announce` & Business-Hours Queue (`pending_announcement_dispatcher_job`):** Admins trigger broadcasts manually via `/announce` with an instant preview-and-confirm flow (single-use 30m draft, global broadcast lock, per-locale FAST translation on send, `Semaphore(3)` + `0.05s` throttle + `RetryAfter` backoff). Recipients in `09:00–18:00` local time receive immediately; off-hours recipients are queued encrypted in `pending_announcements` and flushed every `15m` (`900s`) once their `09:00` local window opens. A persistent `24h` cooldown (`users.last_announced_at`) + queue dedup prevents repeat spam.
-- **i18n Cache Invalidation & Multi-User Command Sync:** `I18nService` persists a `manifest.json` SHA-256 hash map alongside cached catalogs so any template text edit triggers lazy re-translation, and `resolve_user_i18n()` tracks `bot_data["synced_command_hashes"]` so every user sharing a locale refreshes their `BotCommandScopeChat` menu once per updated template hash.
+- **Manual `/announce` & Business-Hours Queue (`pending_announcement_dispatcher_job`):** Admins trigger broadcasts manually via `/announce` (`app/telegram/features/admin_announce.py`, `app/telegram/announcements.py`, `app/telegram/announcement_schedule.py`) with an instant preview-and-confirm flow (single-use 30m draft, global broadcast lock, per-locale `FAST` translation via plain-text `output_type=str` on send, `Semaphore(3)` + `0.05s` throttle + `RetryAfter` backoff). Recipients in `09:00–18:00` local time receive immediately; off-hours recipients are queued encrypted in `pending_announcements` and flushed every `15m` (`900s`) once their `09:00` local window opens. A persistent `24h` cooldown (`users.last_announced_at`) + queue dedup prevents repeat spam.
+- **i18n Cache Invalidation & Multi-User Command Sync:** `I18nService` (`app/i18n/service.py`, backed by `_common.py` and `validation.py`) persists a `manifest.json` SHA-256 hash map alongside cached catalogs so any template text edit triggers lazy re-translation, and `resolve_user_i18n()` (`app/telegram/features/onboarding_gate.py`) tracks `bot_data["synced_command_hashes"]` so every user sharing a locale refreshes their `BotCommandScopeChat` menu once per updated template hash.
 - **Conditional Testing Expiry Alert:** `check_oauth_expiry_job` (`6h` interval) is registered and executed **only** when `OAUTH_TESTING_EXPIRY_ALERT=true`.
-- **Data Autonomy & Offboarding:** `/disconnect` revokes and deletes Google OAuth tokens. `/delete_data` (member) and `/revoke <id>` (admin) revoke Google tokens, cancel `RetryQueueService` tasks, clear in-memory states, delete `media_cache/<user_id>/`, clear `BotCommandScopeChat`, and cascade-delete all SQLite rows (admin `/delete_data` calls `reset_user_personal_data()` to wipe personal data while preserving `role='admin'`).
+- **Data Autonomy & Offboarding:** `/disconnect` revokes and deletes Google OAuth tokens. `/delete_data` (member) and `/revoke <id>` (admin) share `offboard_user()` (`app/telegram/features/account.py`) and `purge_user_runtime_and_external_state()` (`app/telegram/state.py`), which revoke Google tokens, cancel `RetryQueueService` tasks, clear in-memory states, clear `BotCommandScopeChat`, and cascade-delete all SQLite rows (admin `/delete_data` calls `reset_user_personal_data()` to wipe personal data while preserving `role='admin'`).
 
 ---
 
-## 7. Security Architecture & Trust Boundaries
+## 7. Security & Operational Guardrails
 
-- **Invite-Only RBAC & Anti-Oracle Tokens:** Only `ADMIN_TELEGRAM_USER_ID` starts registered (`role='admin'`). Group `-1` (`handle_onboarding_message`) silently drops unauthorized updates unless redeeming `/start inv_<token>`. Tokens are stored strictly as `SHA-256` hashes, checked under an invite lock enforcing `MAX_USERS=100`, return uniform failure messages, and block admin self-revocation.
-- **Tenant-Scoped Queries & Callbacks:** All database reads/mutations, `ScopedGoogleHealthClient`, and callback handlers verify `telegram_user_id` ownership before mutating or returning records.
-- **Mandatory Encryption & Filesystem Permissions:** `Database.__init__` rejects missing/invalid `TOKEN_ENCRYPTION_KEY`; all non-key personal, health, conversation, identity, OAuth token, and BYOK key columns are Fernet-encrypted at rest, `oauth_states.state` is stored as a `SHA-256` hex digest, `PRAGMA secure_delete=ON` zeroes deleted/overwritten pages, and SQLite directories/files are restricted to `0o700`/`0o600` on POSIX hosts. **Trust boundary:** application-managed encryption protects isolated DB files and backups, while host `root` with access to `.env` (`TOKEN_ENCRYPTION_KEY`) retains operational decryption capability.
-- **Secret Handling & Log Hygiene:** `Settings` wraps core secrets in `SecretStr` with `hide_input_in_errors=True`; `/llm` deletes the user's raw key message immediately upon receipt (`message.delete()`); `httpx`, `httpcore`, `httpx2`, and `httpcore2` loggers are clamped to `WARNING`; `/invite` logs omit personal labels; and the global Telegram error handler logs only `update_id` rather than full `Update` payloads.
-- **OAuth & Tailscale Funnel Hardening:** FastAPI binds to `127.0.0.1:8080` on the host with Swagger/ReDoc disabled and only `/oauth/callback` exposed via Tailscale Funnel (`/oauth/start` and `/authcode` removed; `/healthz` returns `503` when SQLite `check_health()` fails). [`users.getIdentity`](https://developers.google.com/health/reference/rest/v4/users/getIdentity) verifies account linkage before saving tokens; partial scopes are supported gracefully; all rendered HTML escapes dynamic values with `html.escape()` and sets `Cache-Control: no-store`, `Pragma: no-cache`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, and `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'`.
-- **Telegram Delivery Chunking (`>4096` chars):** `send_message_safe()` and `reply_html_safe()` split oversized replies cleanly while `/users` performs line-aware HTML chunking to stay within Telegram's 4096-character limit.
-- **Google Health `dailyRollUp` Windowing:** `GoogleHealthClient.daily_rollup()` automatically chunks ranges exceeding **14 days** for `calories-in-heart-rate-zone`, `heart-rate`, `active-minutes`, and `total-calories`, and **90 days** for all other data types, per the [`dailyRollUp` REST reference](https://developers.google.com/health/reference/rest/v4/users.dataTypes.dataPoints/dailyRollUp).
-- **English-Only `/llm` & `onboarding.json`:** `/llm` setup and initial `onboarding.json` prompts intentionally remain in English because they run **before** the user has configured a BYOK key or completed language selection, keeping onboarding deterministic and zero-LLM.
-- **Parallel VPS Staging:** Staging runs in parallel as an isolated Compose stack with a separate bot token, database volume, encrypted `.env`, and loopback OAuth port so production stays untouched during validation.
-- **Locale Path-Traversal Protection:** `normalize_language_code()` enforces `^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$` and rejects `..`, `/`, `\`, and NUL bytes before resolving `/app/locales/<lang>/`.
-- **Container Hardening:** Runs as unprivileged `USER appuser` (`10001:10001`) with `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, `health-coach-data:/app/data` named volume, and bounded `json-file` log rotation (`10m × 3 = 30 MB` cap).
-- **Coach Style Prompt-Injection & Guardrail Boundaries:** User-supplied `users.coach_custom_prompt` (<= 300 chars, Fernet-encrypted) is wrapped in `<custom_style_preference>` untrusted delimiters and subordinated to `_IMMUTABLE_GUARDRAILS`. Persona switches and coaching toggles are strictly UI-driven (`/profile` → **Coach Style**) and cannot be modified via LLM tools or free-text chat.
-- **Admin `/announce` Safeguards:** Broadcasts enforce `is_admin(...)` and draft-owner checks (`draft.admin_user_id == user.id`), a 30-minute single-use draft TTL, a shared `asyncio.Lock` across manual sends and the 15-minute queue dispatcher, a 24-hour anti-spam cooldown per user, and zero announcement body or PII logging.
+> **Canonical Security Policy:** Threat model, trust boundaries, RBAC, Fernet encryption at rest, fail-closed decryption, Group `-1` `ChatType.PRIVATE` gating, OAuth response headers (`X-Frame-Options: DENY`, `Content-Security-Policy`, etc.), and offboarding controls are maintained solely in **[SECURITY.md](../SECURITY.md)**.
+
+Architectural and operational invariants:
+
+- **`/healthz` Readiness Probe (`app/main.py`, `app/oauth_server.py`):** Exposed strictly on loopback (`127.0.0.1:8080`, excluded from Tailscale Funnel). Returns HTTP `503` whenever `!tg_app.running`, `!updater.running`, or `!db.check_health()`, and `200` otherwise.
+- **Telegram Delivery Chunking (`>4096` chars):** `app/telegram/chunking.py` and `app/telegram/messaging.py` (`send_message_safe()`, `reply_html_safe()`) split oversized replies cleanly while `/users` (`app/telegram/features/admin_users.py`) performs line-aware HTML chunking to stay within Telegram's 4096-character limit.
+- **Google Health `dailyRollUp` Windowing:** `GoogleHealthClient.daily_rollup()` (`app/google_health/client.py`) automatically chunks ranges exceeding **14 days** for `calories-in-heart-rate-zone`, `heart-rate`, `active-minutes`, and `total-calories`, and **90 days** for all other data types, per the [`dailyRollUp` REST reference](https://developers.google.com/health/reference/rest/v4/users.dataTypes.dataPoints/dailyRollUp).
+- **English-Only `/llm` & `onboarding.json`:** `/llm` setup (`app/telegram/features/llm_setup.py`, `llm_views.py`) and initial `onboarding.json` prompts intentionally remain in English because they run **before** the user has configured a BYOK key or completed language selection, keeping onboarding deterministic and zero-LLM.
+- **Parallel VPS Staging:** Staging runs in parallel as an isolated Compose stack with a separate bot token, database volume, `.env.staging`, and loopback OAuth port (see [Setup Guide](SETUP_GUIDE.md#9-parallel-staging--testing-environment-same-vps)).
+- **Python 3.15 & AST Guardrails (`tests/test_architecture_guardrails.py`):** Enforces acyclic runtime imports, 6-layer DAG boundaries, `<= 450 LOC` per module under `app/`, no `from __future__ import annotations` (PEP 649), no production `assert` statements, and PEP 810 `lazy import` of provider SDKs in `app/ai/factory.py`.
 
 ---
 
@@ -310,9 +356,9 @@ Startup `Database._run_schema_migrations()` applies idempotent `PRAGMA table_inf
 - **Trade-off:** `/oauth/callback` is publicly reachable on the tailnet's Funnel hostname and therefore relies on single-use 15-minute `oauth_states`, `users.getIdentity` validation, HTML escaping, and strict security response headers.
 
 ### ADR-03: Multi-Tenant SQLite (`WAL` + `ON DELETE CASCADE`) + Mandatory Column-Level Fernet Encryption vs. External Database
-- **Decision:** Keep embedded SQLite with `aiosqlite`, `PRAGMA busy_timeout=5000`, `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, `ON DELETE CASCADE`, `PRAGMA secure_delete=ON`, `SHA-256` hashing for `invite_tokens` and `oauth_states`, and mandatory `TOKEN_ENCRYPTION_KEY` Fernet encryption across all non-key personal, health, conversation, identity, and credential columns (with an idempotent, fail-fast one-way startup migration + `VACUUM` / `wal_checkpoint(TRUNCATE)` for legacy plaintext databases).
+- **Decision:** Keep embedded SQLite with `aiosqlite`, `PRAGMA busy_timeout=5000`, `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, `ON DELETE CASCADE`, `PRAGMA secure_delete=ON`, `SHA-256` hashing for `invite_tokens` and `oauth_states`, and mandatory `TOKEN_ENCRYPTION_KEY` Fernet encryption across all non-key personal, health, conversation, identity, and credential columns (verified at startup by `init_schema_and_verify_key()` with fail-closed decryption in `FernetCryptoMixin._decrypt()`).
 - **Rationale:** Up to 100 private users require zero extra database containers, zero DB password management, atomic single-transaction cleanup, and simple backups (`health-coach-data` volume + `.env` key), while protecting all sensitive user and health data at rest without blocking SQL key/index queries.
-- **Trade-off:** Vertical single-node design; losing `TOKEN_ENCRYPTION_KEY` renders all encrypted profiles, identity fields, conversation history, drafts, tokens, and BYOK keys unrecoverable; host `root` with `.env` access retains operational decryption capability; and upgrading a legacy plaintext database is one-way (downgrading requires restoring a pre-upgrade backup).
+- **Trade-off:** Vertical single-node design; losing `TOKEN_ENCRYPTION_KEY` renders all encrypted profiles, identity fields, conversation history, drafts, tokens, and BYOK keys unrecoverable; host `root` with `.env` access retains operational decryption capability.
 
 ### ADR-04: SSRF-Safe BYOK Allowlist (`Provider(api_key=...)`) vs. Shared `.env` Keys or Custom `base_url`
 - **Decision:** Require each user to supply their own key from a 6-provider allowlist (`AllowedProvider`) via `/llm`, disallow custom `base_url` endpoints, and pass explicit `Provider(api_key=...)` instances per request.
@@ -330,13 +376,13 @@ Startup `Database._run_schema_migrations()` applies idempotent `PRAGMA table_inf
 - **Trade-off:** In-memory retry tasks do not survive container restarts; queued users simply resend their message after a deploy.
 
 ### ADR-07: In-Memory Photo Processing & Bounded Data Lifecycle Hygiene
-- **Decision:** Process meal photos strictly in memory (`media_paths=[]`), delete `meal_drafts` immediately on save/cancel (`logged_entries.draft_id` `ON DELETE SET NULL`), drop `logged_entries.undone` in favor of deleting rows on Undo, and run a unified 5-minute `Database.run_periodic_cleanup()` honoring `UNDO_RETENTION_DAYS` (default `7`) and `INVITE_TOKEN_PURGE_DAYS` (`30`).
+- **Decision:** Process meal photos strictly in memory, delete `meal_drafts` immediately on save/cancel (`logged_entries.draft_id` `ON DELETE SET NULL`), drop `logged_entries.undone` in favor of deleting rows on Undo, and run a unified 5-minute `Database.run_periodic_cleanup()` honoring `UNDO_RETENTION_DAYS` (default `7`) and `INVITE_TOKEN_PURGE_DAYS` (`30`).
 - **Rationale:** Eliminates unencrypted meal photos on disk, ensures clicking an expired or already-undone Undo button returns a truthful `callbacks.undo_expired` message, and bounds SQLite growth automatically.
 - **Trade-off:** Undo availability is bounded by `UNDO_RETENTION_DAYS` (configurable `1..90` days).
 
 ### ADR-08: Prompt-Modulated Coach Personas, Opt-In 7-Day Memory/HENI & 30-Day Strategy
 - **Decision:** Implement 5 curated Coach personas plus encrypted Custom mode (`CoachBehaviorConfig`), opt-in 7-Day Meal & Tip Memory (`get_meal_context_bundle` + `get_recent_coach_tips`), and opt-in HENI Life Impact (`life_impact_minutes`) inside existing single-call LLM prompts, while pre-fetching 30 days of Google Health telemetry (`format_30d_strategy_telemetry`) for conversational Strategy & Plan confirmation.
-- **Rationale:** Delivers rich personalization and longitudinal coaching with zero extra LLM calls on meal analysis, predictable BYOK token budgets (~300–500 tokens for 7d memory), and immutable safety/factual guardrails.
+- **Rationale:** Delivers rich personalization and longitudinal coaching with zero extra LLM calls on meal analysis, predictable BYOK token budgets (~300–400 tokens for the compacted 7d nutrition digest), and immutable safety/factual guardrails.
 - **Trade-off:** Clearing `coach_messages` on persona switch drops prior chat turns (while preserving `/profile` and Google Health data), and 7-day memory adds one parallel Google Health `reconcile` call when enabled.
 
 ### ADR-09: Manual `/announce` with Local Business-Hours Queueing & 24h Cooldown
