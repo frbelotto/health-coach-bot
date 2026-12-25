@@ -43,6 +43,7 @@ from tests.conftest import (
     RecordingBot,
     make_callback_update,
     make_context,
+    make_db,
     make_test_settings,
     make_update,
 )
@@ -388,11 +389,12 @@ async def test_telemetry_timeout_count_explicit_and_legacy(db: Database) -> None
 
 
 @pytest.mark.asyncio
-async def test_stats_dashboard_empty_window_and_zero_users(tmp_path: Path, db: Database) -> None:
+async def test_stats_dashboard_empty_window_and_zero_users(tmp_path: Path) -> None:
     """/stats handles zero users and empty telemetry without Attention or division-by-zero."""
-    settings = make_test_settings(tmp_path, admin_telegram_user_id=100)
+    empty_db = await make_db(tmp_path, admin_id=None)
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=100, max_users=5)
     text, _ = await build_stats_html_and_keyboard(
-        db=db,
+        db=empty_db,
         settings=settings,
         bot_data={},
         days=7,
