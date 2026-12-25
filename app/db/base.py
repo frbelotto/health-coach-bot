@@ -9,6 +9,7 @@ from pathlib import Path
 import aiosqlite
 
 from app.db.crypto import FernetCryptoMixin
+from app.db.migrations import GooglePresetMigrationResult, migrate_google_default_preset_v1
 from app.db.models import (
     SQLITE_BUSY_TIMEOUT_MS,
     InviteTokenRecord,
@@ -33,6 +34,7 @@ class DatabaseBase(FernetCryptoMixin):
         self.db_path = db_path
         self._init_fernet(encryption_key)
         self._invite_lock = asyncio.Lock()
+        self.last_google_preset_migration: GooglePresetMigrationResult | None = None
 
     def _restrict_db_files(self) -> None:
         restrict_path_permissions(self.db_path.parent, 0o700)
@@ -65,6 +67,7 @@ class DatabaseBase(FernetCryptoMixin):
         restrict_path_permissions(self.db_path.parent, 0o700)
         async with self._connect() as conn:
             await init_schema_and_verify_key(conn, decrypt=self._decrypt)
+            self.last_google_preset_migration = await migrate_google_default_preset_v1(conn)
         self._restrict_db_files()
 
     def _row_to_user(self, row: aiosqlite.Row) -> UserRecord:
