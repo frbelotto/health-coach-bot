@@ -217,6 +217,10 @@ docker compose up -d --build
    - On **Confirm**, the bot translates once per eligible recipient locale via your BYOK `FAST` model (falling back cleanly to the original text per locale if `/llm` is unconfigured or translation fails), sends immediately to users in `09:00–18:00` local time (`Semaphore(3)`, `0.05s` throttle, `RetryAfter` backoff), and stores off-hours messages Fernet-encrypted in `pending_announcements` to be dispatched every 15 minutes once each recipient's `09:00` local window opens.
    - Safeguards: excludes the admin from recipients, enforces a persistent 24-hour anti-spam cooldown per user (including already-queued users), and never logs announcement message text or recipient PII.
    - `/announce status` reports onboarded recipient counts, business-hours eligibility, off-hours eligibility, pending queue count, and cooldown count without sending anything.
+6. **Inspect telemetry, alerts & optional Logfire (`/stats`):**
+   - `/stats` (defaults to `7d`; also accepts `/stats 7d`, `/stats 30d`, and inline `[7d]` / `[30d]` / `[🔄 Refresh]` buttons) shows onboarding funnel, 24h/7d/30d active users, feature usage (including `feedback_sent`), p50/p95 latencies, retry/fallback counts, average AI token usage, and runtime health (uptime, SQLite `db+wal+shm`, `locales/` cache size, retry queue depth, and Logfire status).
+   - Proactive Telegram alerts notify `ADMIN_TELEGRAM_USER_ID` on startup/restart and unhandled critical errors when `ADMIN_ALERTS_ENABLED=true` (rate-limited by `ADMIN_ALERT_COOLDOWN_SECONDS`).
+   - To enable optional external tracing in Pydantic Logfire, create a write token in Logfire (**Settings → Write Tokens → Create write token**), set `LOGFIRE_TOKEN=pylf_v1_...` in `.env` (or `.env.staging`), and recreate the container. Leave it unset to keep Logfire 100% inert.
 
 ---
 
