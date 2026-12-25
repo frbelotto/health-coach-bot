@@ -1,5 +1,6 @@
 """Tests for SQLite telemetry, AI runner instrumentation, /stats, alerts, and Logfire."""
 
+import warnings
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,12 +10,15 @@ import pytest
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import ModelUnavailableError
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
 from telegram.error import NetworkError, TimedOut
 
 import app.logfire_setup as logfire_setup
 from app.ai.analyzer import analyze_new_meal
+from app.ai.errors import AIErrorKind, classify_ai_error
 from app.ai.models import IntentRoute, MealAnalysisResult
 from app.ai.router import classify_intent
+from app.ai.runner import _extract_token_counts, run_agent_with_timeout
 from app.db import Database
 from app.db.migrations import GooglePresetMigrationResult
 from app.i18n.service import I18nService
@@ -28,7 +32,11 @@ from app.observability import (
 )
 from app.telegram.alerts import AdminAlertService
 from app.telegram.auth import sync_user_commands
-from app.telegram.features.admin_stats import cmd_stats, handle_stats_callback
+from app.telegram.features.admin_stats import (
+    build_stats_html_and_keyboard,
+    cmd_stats,
+    handle_stats_callback,
+)
 from app.telegram.retry import RetryQueueService
 from tests.conftest import (
     TEST_LLM_CONFIG,
@@ -162,6 +170,11 @@ async def test_ai_runner_emits_single_telemetry_event_and_trace() -> None:
         )
 
     assert [e["event_type"] for e in events] == ["router", "meal_photo"]
+    # Pydantic AI V2 ``RunUsage`` is callable (V1 shim), so token extraction must
+    # not discard it: every successful run records real input/output counts.
+    for event in events:
+        assert isinstance(event["input_tokens"], int) and event["input_tokens"] > 0
+        assert isinstance(event["output_tokens"], int) and event["output_tokens"] > 0
     _, traces = diagnostics.get_user_snapshot(100)
     assert [t.flow for t in traces] == ["router", "meal_photo"]
     assert traces[1].user_input_excerpt is not None
@@ -217,9 +230,9 @@ async def test_stats_command_rbac_menu_and_callbacks(
     rendered = admin_update.message.reply_html.call_args.args[0]
     assert "Last 7d" in rendered
     assert "feedback_sent" in rendered
-    assert "SQLite (db+wal+shm)" in rendered
-    assert "Locales cache" in rendered
-    assert "Logfire: <code>OFF</code>" in rendered
+    assert "SQLite" in rendered
+    assert "Locales" in rendered
+    assert "Logfire <code>OFF</code>" in rendered
 
     # Switching to 30d edits the message.
     cb_update = make_callback_update("stats:30d", user_id=100)
@@ -236,6 +249,159 @@ async def test_stats_command_rbac_menu_and_callbacks(
     )
     cb_update.callback_query.edit_message_text.assert_awaited_once()
     assert "Last 30d" in cb_update.callback_query.edit_message_text.call_args.kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_stats_dashboard_merges_features_and_surfaces_timeouts(
+    tmp_path: Path,
+    db: Database,
+) -> None:
+    """/stats renders one row per feature, flags timeouts/fallbacks, and shows token averages."""
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=100)
+    await db.save_user_llm_config(100, TEST_LLM_CONFIG)
+
+    async def _event(event_type: str, status: str, **kwargs: object) -> None:
+        await db.record_telemetry_event(
+            telegram_user_id=100,
+            event_type=event_type,
+            status=status,
+            **kwargs,  # type: ignore[arg-type]
+        )
+
+    await _event("cmd_today", "ok", latency_ms=2057)
+    await _event("cmd_today", "ok", latency_ms=2287)
+    await _event("feedback_sent", "ok")
+    await _event("meal_photo", "fallback", latency_ms=6580, input_tokens=1200, output_tokens=350)
+    await _event("meal_photo", "retry_queued", latency_ms=90004, error_kind="timeout")
+    await _event("weekly_summary", "retry_queued", latency_ms=90004, error_kind="timeout")
+    await _event("weekly_summary", "retry_queued", latency_ms=90004, error_kind="timeout")
+    await _event("retry_queued", "retry_queued", error_kind="connection")
+    await _event("retry_recovered", "ok", latency_ms=12000)
+
+    text, _ = await build_stats_html_and_keyboard(
+        db=db,
+        settings=settings,
+        bot_data={"retry_queue": RetryQueueService(), "logfire_enabled": True},
+        days=7,
+    )
+    lines = text.splitlines()
+
+    def _row(name: str) -> str:
+        return next(line for line in lines if line.startswith(name))
+
+    assert "<pre>" in text
+    # Usage and latency merged: each feature appears exactly once.
+    assert text.count("cmd_today") == 1
+    assert "2.1s" in _row("cmd_today") and "2.3s" in _row("cmd_today")
+    assert "0%" in _row("cmd_today")
+    assert "—" in _row("feedback_sent")
+    meal_row = _row("meal_photo")
+    assert "6.6s" in meal_row and "90s" in meal_row and "50%" in meal_row
+    # Timeouts queued for retry count as failures instead of showing 0%.
+    assert "100%" in _row("weekly_summary")
+
+    assert "weekly_summary: 2 timeouts" in text
+    assert "meal_photo: 1 timeout · 1 fallback" in text
+    assert "1.2k" in text and "350" in text
+    assert "No token usage" not in text
+    assert "queued <code>1</code>" in text and "recovered <code>1</code>" in text
+    assert "registered → <code>1</code> /llm (100%)" in text
+    assert "Logfire <code>ON</code>" in text
+
+
+@pytest.mark.asyncio
+async def test_extract_token_counts_and_timeout_tagging() -> None:
+    """Token extraction handles V2 RunUsage without warnings; timeouts emit error_kind='timeout'."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        v2_result = SimpleNamespace(usage=RunUsage(input_tokens=120, output_tokens=30, requests=1))
+        assert _extract_token_counts(v2_result) == (120, 30)
+        assert _extract_token_counts(SimpleNamespace(usage=RunUsage())) == (None, None)
+    assert not caught
+
+    v1_callable = SimpleNamespace(usage=lambda: SimpleNamespace(input_tokens=10, output_tokens=5))
+    assert _extract_token_counts(v1_callable) == (10, 5)
+    legacy_fields = SimpleNamespace(usage=SimpleNamespace(request_tokens=12, response_tokens=7))
+    assert _extract_token_counts(legacy_fields) == (12, 7)
+    assert _extract_token_counts(SimpleNamespace(usage=None)) == (None, None)
+    assert _extract_token_counts(SimpleNamespace(usage=MagicMock())) == (None, None)
+
+    assert classify_ai_error(TimeoutError("boom")).kind == AIErrorKind.CONNECTION
+
+    events: list[dict[str, object]] = []
+
+    async def _recorder(**kwargs: object) -> None:
+        events.append(kwargs)
+
+    class _SlowAgent:
+        async def run(self, prompt: object, **kwargs: object) -> object:
+            raise TimeoutError("timed out")
+
+    hub = ObservabilityHub(diagnostics=DiagnosticsService(), telemetry_recorder=_recorder)
+    with bind_user_context(100, hub=hub), pytest.raises(TimeoutError):
+        await run_agent_with_timeout(
+            _SlowAgent(),  # type: ignore[arg-type]
+            "hi",
+            timeout=1.0,
+            owns_agent=False,
+            flow_name=TelemetryEventType.WEEKLY_SUMMARY,
+        )
+    assert len(events) == 1
+    assert events[0]["status"] == "retry_queued"
+    assert events[0]["error_kind"] == "timeout"
+
+
+@pytest.mark.asyncio
+async def test_telemetry_timeout_count_explicit_and_legacy(db: Database) -> None:
+    """get_telemetry_window_stats counts explicit timeouts and legacy >=30s connection timeouts."""
+    now = datetime.now(UTC)
+    await db.record_telemetry_event(
+        telegram_user_id=100,
+        event_type=TelemetryEventType.MEAL_PHOTO,
+        status=TelemetryStatus.RETRY_QUEUED,
+        latency_ms=90004,
+        error_kind="timeout",
+        created_at=now - timedelta(minutes=5),
+    )
+    await db.record_telemetry_event(
+        telegram_user_id=100,
+        event_type=TelemetryEventType.WEEKLY_SUMMARY,
+        status=TelemetryStatus.RETRY_QUEUED,
+        latency_ms=90004,
+        error_kind="connection",
+        created_at=now - timedelta(minutes=4),
+    )
+    await db.record_telemetry_event(
+        telegram_user_id=100,
+        event_type=TelemetryEventType.COACH_CHAT,
+        status=TelemetryStatus.RETRY_QUEUED,
+        latency_ms=1500,
+        error_kind="connection",
+        created_at=now - timedelta(minutes=3),
+    )
+
+    stats = await db.get_telemetry_window_stats(7, now_utc=now)
+    by_flow = {flow.event_type: flow for flow in stats.flows}
+    assert by_flow["meal_photo"].timeout_count == 1
+    assert by_flow["weekly_summary"].timeout_count == 1
+    assert by_flow["coach_chat"].timeout_count == 0
+
+
+@pytest.mark.asyncio
+async def test_stats_dashboard_empty_window_and_zero_users(tmp_path: Path, db: Database) -> None:
+    """/stats handles zero users and empty telemetry without Attention or division-by-zero."""
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=100)
+    text, _ = await build_stats_html_and_keyboard(
+        db=db,
+        settings=settings,
+        bot_data={},
+        days=7,
+    )
+    assert "Attention" not in text
+    assert "0/5</code> registered" in text
+    assert "(0%)" in text
+    assert "No events recorded yet." in text
+    assert "No token usage recorded yet." in text
 
 
 @pytest.mark.asyncio

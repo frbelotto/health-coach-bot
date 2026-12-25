@@ -177,6 +177,7 @@ class FlowTelemetryStats:
     p95_latency_ms: int | None
     avg_input_tokens: float | None
     avg_output_tokens: float | None
+    timeout_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)

@@ -71,6 +71,7 @@ _TYPE_CLASS_MAP: tuple[tuple[type[BaseException], AIErrorAction, AIErrorKind], .
     (RunTimedOut, AIErrorAction.AUTO_RETRY, AIErrorKind.CONNECTION),
     (TimeoutError, AIErrorAction.AUTO_RETRY, AIErrorKind.CONNECTION),
 )
+_TIMEOUT_TYPES = (TimeoutError, ModelTimeoutError, RunTimedOut)
 _AUTH_ERROR_MARKERS = (
     "api_key_invalid",
     "api key not valid",
@@ -138,6 +139,18 @@ def classify_ai_error(exc: BaseException) -> AIErrorClassification:
         action=AIErrorAction.NONE,
         kind=AIErrorKind.PERMANENT,
         log_summary=summary,
+    )
+
+
+def is_timeout_error(exc: BaseException) -> bool:
+    """Return True when an exception (or every leaf in a group) represents a timeout."""
+    if isinstance(exc, _TIMEOUT_TYPES):
+        return True
+    leaves = _iter_leaves(exc)
+    return bool(leaves) and all(
+        isinstance(leaf, _TIMEOUT_TYPES)
+        or (isinstance(leaf, ModelHTTPError) and leaf.status_code == 408)
+        for leaf in leaves
     )
 
 

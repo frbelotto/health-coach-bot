@@ -18,6 +18,7 @@ from app.db.models import (
 
 _ALLOWED_STATUSES = frozenset({"ok", "error", "retry_queued", "fallback"})
 _LIFECYCLE_EVENTS = frozenset({"retry_queued", "retry_recovered", "retry_failed"})
+_LEGACY_TIMEOUT_LATENCY_MS = 30_000
 
 
 def _percentile(sorted_values: list[int], pct: float) -> int | None:
@@ -158,7 +159,7 @@ class TelemetryMixin(DatabaseBase):
         async with self._connect() as conn:
             cur = await conn.execute(
                 """
-                SELECT event_type, status, latency_ms, input_tokens, output_tokens
+                SELECT event_type, status, latency_ms, input_tokens, output_tokens, error_kind
                 FROM telemetry_events
                 WHERE created_at >= ?
                 """,
@@ -171,6 +172,7 @@ class TelemetryMixin(DatabaseBase):
         grouped_latencies: dict[str, list[int]] = defaultdict(list)
         grouped_in_tokens: dict[str, list[int]] = defaultdict(list)
         grouped_out_tokens: dict[str, list[int]] = defaultdict(list)
+        grouped_timeouts: dict[str, int] = defaultdict(int)
 
         retry_queued = 0
         retry_recovered = 0
@@ -205,6 +207,14 @@ class TelemetryMixin(DatabaseBase):
             out_tok = row["output_tokens"]
             if out_tok is not None:
                 grouped_out_tokens[event_type].append(int(out_tok))
+            err_kind = row["error_kind"]
+            if err_kind == "timeout" or (
+                status == "retry_queued"
+                and err_kind == "connection"
+                and lat is not None
+                and int(lat) >= _LEGACY_TIMEOUT_LATENCY_MS
+            ):
+                grouped_timeouts[event_type] += 1
 
         flows: list[FlowTelemetryStats] = []
         for event_type in sorted(grouped_status):
@@ -224,6 +234,7 @@ class TelemetryMixin(DatabaseBase):
                     p95_latency_ms=_percentile(lats, 95.0),
                     avg_input_tokens=(sum(in_vals) / len(in_vals)) if in_vals else None,
                     avg_output_tokens=(sum(out_vals) / len(out_vals)) if out_vals else None,
+                    timeout_count=grouped_timeouts[event_type],
                 )
             )
 
