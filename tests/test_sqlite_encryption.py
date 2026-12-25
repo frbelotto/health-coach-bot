@@ -18,7 +18,15 @@ from app.llm_types import AllowedProvider, UserLLMConfig
 from app.main import _handle_telegram_error
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.features.admin_users import cmd_invite, cmd_revoke, cmd_users
-from tests.conftest import TEST_FERNET_KEY, make_test_settings
+from tests.conftest import (
+    TEST_FERNET_KEY,
+    RecordingBot,
+    make_callback_update,
+    make_context,
+    make_db,
+    make_test_settings,
+    make_update,
+)
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -398,6 +406,7 @@ async def test_touch_user_identity_and_ensure_admin_user_stability(tmp_path: Pat
 @pytest.mark.asyncio
 async def test_end_to_end_features_and_log_hygiene_with_encrypted_db(
     tmp_path: Path,
+    i18n: I18nService,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Verify /users, /invite log hygiene, error handler log hygiene, Undo, /delete_data, and /revoke."""
@@ -406,24 +415,18 @@ async def test_end_to_end_features_and_log_hygiene_with_encrypted_db(
         telegram_bot_token="123456:TEST_TOKEN",
         database_path=tmp_path / "data" / "health_coach.db",
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    i18n = I18nService(settings.i18n_locales_dir)
-
+    db = await make_db(tmp_path, admin_id=None, db_path=settings.database_path)
     await db.ensure_admin_user(100, username="admin_u", display_name="Admin User")
 
     # 1. /invite must not log label in plaintext
-    invite_reply = AsyncMock()
-    invite_ctx = SimpleNamespace(
+    invite_ctx = make_context(
         args=["Sensitive", "Friend", "Label"],
-        bot=SimpleNamespace(username="coach_test_bot"),
-        bot_data={"settings": settings, "db": db},
+        bot=RecordingBot(username="coach_test_bot"),
+        settings=settings,
+        db=db,
     )
-    invite_update = SimpleNamespace(
-        effective_user=SimpleNamespace(
-            id=100, username="admin_u", first_name="Admin", last_name="User"
-        ),
-        message=SimpleNamespace(reply_html=invite_reply),
+    invite_update = make_update(
+        user_id=100, username="admin_u", first_name="Admin", last_name="User"
     )
     caplog.clear()
     caplog.set_level(logging.INFO, logger="app.telegram.features.admin_users")
@@ -455,17 +458,9 @@ async def test_end_to_end_features_and_log_hygiene_with_encrypted_db(
     )
     assert status == "ok"
 
-    users_reply = AsyncMock()
-    await cmd_users(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(
-                id=100, username="admin_u", first_name="Admin", last_name="User"
-            ),
-            message=SimpleNamespace(reply_html=users_reply),
-        ),
-        SimpleNamespace(bot_data={"settings": settings, "db": db}),
-    )
-    rendered_users = users_reply.call_args.args[0]
+    users_upd = make_update(user_id=100, username="admin_u", first_name="Admin", last_name="User")
+    await cmd_users(users_upd, make_context(settings=settings, db=db))
+    rendered_users = users_upd.message.reply_html.call_args.args[0]
     assert "Leo Silva" in rendered_users
     assert "@leo_fit" in rendered_users
 
@@ -489,24 +484,21 @@ async def test_end_to_end_features_and_log_hygiene_with_encrypted_db(
     gh_mock = SimpleNamespace(
         for_user=lambda _uid, _lang="en": SimpleNamespace(batch_delete=AsyncMock())
     )
-    undo_edit = AsyncMock()
+    undo_upd = make_callback_update(
+        f"undo:{entry.id}",
+        user_id=200,
+        username="leo_fit",
+        first_name="Leo",
+        last_name="Silva",
+    )
     await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(
-                id=200, username="leo_fit", first_name="Leo", last_name="Silva"
-            ),
-            callback_query=SimpleNamespace(
-                data=f"undo:{entry.id}",
-                answer=AsyncMock(),
-                edit_message_text=undo_edit,
-            ),
-        ),
-        SimpleNamespace(
-            bot_data={"settings": settings, "db": db, "gh_client": gh_mock, "i18n": i18n}
-        ),
+        undo_upd,
+        make_context(settings=settings, db=db, gh_client=gh_mock, i18n=i18n),
     )
     assert await db.get_logged_entry(entry.id) is None
-    undo_edit.assert_awaited_once_with(text=i18n.msg("callbacks.undo_success"))
+    undo_upd.callback_query.edit_message_text.assert_awaited_once_with(
+        text=i18n.msg("callbacks.undo_success")
+    )
 
     # /delete_data for admin preserves role while wiping personal data
     await db.upsert_user_profile(100, goal="Admin personal goal")
@@ -518,18 +510,10 @@ async def test_end_to_end_features_and_log_hygiene_with_encrypted_db(
     assert admin_after is not None and admin_after.role == "admin"
 
     # /revoke purges member completely
-    revoke_reply = AsyncMock()
     await cmd_revoke(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(
-                id=100, username="admin_u", first_name="Admin", last_name="User"
-            ),
-            message=SimpleNamespace(reply_html=revoke_reply, reply_text=AsyncMock()),
-        ),
-        SimpleNamespace(
-            args=["200"],
-            bot=SimpleNamespace(),
-            bot_data={"settings": settings, "db": db, "retry_queue": None},
+        make_update(user_id=100, username="admin_u", first_name="Admin", last_name="User"),
+        make_context(
+            args=["200"], bot=SimpleNamespace(), settings=settings, db=db, retry_queue=None
         ),
     )
     assert await db.get_user(200) is None

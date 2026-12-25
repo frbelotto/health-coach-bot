@@ -11,7 +11,6 @@ from telegram.ext import ApplicationHandlerStop
 
 import app.main as main_module
 from app.ai.models import IntentKind, IntentRoute
-from app.db import Database
 from app.google_health.client import GoogleHealthClient
 from app.i18n.service import I18nService
 from app.main import _handle_telegram_error, build_telegram_application
@@ -20,22 +19,22 @@ from app.telegram.features.onboarding import handle_onboarding_callback
 from app.telegram.handlers import handle_text
 from app.telegram.retry import RetryQueueService
 from app.telegram.state import get_or_create_onboarding_state as get_user_onboarding_state
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
+from tests.conftest import (
+    make_callback_update,
+    make_context,
+    make_db,
+    make_test_settings,
+    make_update,
+)
 
 
 @pytest.mark.asyncio
-async def test_handle_callback_query_continues_when_query_answer_expired(tmp_path: Path) -> None:
-    settings = make_test_settings(
-        tmp_path,
-        admin_telegram_user_id=555,
-        database_path=tmp_path / "test.db",
-        i18n_locales_dir=tmp_path / "i18n" / "locales",
-    )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(555)
-    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_locales_dir)
+async def test_handle_callback_query_continues_when_query_answer_expired(
+    tmp_path: Path,
+    i18n: I18nService,
+) -> None:
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
+    db = await make_db(tmp_path, admin_id=555, with_llm=True)
 
     draft = await db.create_meal_draft(
         telegram_user_id=555,
@@ -46,47 +45,33 @@ async def test_handle_callback_query_continues_when_query_answer_expired(tmp_pat
         ttl_minutes=30,
     )
 
-    query = SimpleNamespace(
-        data=f"cancel:{draft.id}",
+    update = make_callback_update(
+        f"cancel:{draft.id}",
+        user_id=555,
         answer=AsyncMock(
             side_effect=BadRequest(
                 "Query is too old and response timeout expired or query id is invalid"
             )
         ),
-        edit_message_text=AsyncMock(),
     )
-    update = SimpleNamespace(effective_user=SimpleNamespace(id=555), callback_query=query)
-    context = SimpleNamespace(
-        bot_data={
-            "settings": settings,
-            "db": db,
-            "gh_client": SimpleNamespace(),
-            "i18n": i18n,
-        }
-    )
+    context = make_context(settings=settings, db=db, gh_client=SimpleNamespace(), i18n=i18n)
 
     await handle_callback_query(update, context)
 
     assert await db.get_meal_draft(draft.id) is None
-    query.edit_message_text.assert_awaited_once_with(text=i18n.msg("callbacks.cancelled"))
+    update.callback_query.edit_message_text.assert_awaited_once_with(
+        text=i18n.msg("callbacks.cancelled")
+    )
 
 
 @pytest.mark.asyncio
 async def test_handle_text_continues_when_typing_action_raises_network_error(
     tmp_path: Path,
+    i18n: I18nService,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    settings = make_test_settings(
-        tmp_path,
-        admin_telegram_user_id=555,
-        database_path=tmp_path / "test.db",
-        i18n_locales_dir=tmp_path / "i18n" / "locales",
-    )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(555)
-    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_locales_dir)
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
+    db = await make_db(tmp_path, admin_id=555, with_llm=True)
 
     monkeypatch.setattr(
         "app.telegram.handlers.classify_intent",
@@ -97,53 +82,34 @@ async def test_handle_text_continues_when_typing_action_raises_network_error(
         AsyncMock(return_value="ok"),
     )
 
-    message = SimpleNamespace(
-        text="How did I do today?",
+    update = make_update(
+        "How did I do today?",
+        user_id=555,
         message_id=42,
-        chat=SimpleNamespace(
-            send_action=AsyncMock(side_effect=NetworkError("httpx.ConnectError:"))
-        ),
-        reply_text=AsyncMock(),
-        reply_html=AsyncMock(),
+        send_action=AsyncMock(side_effect=NetworkError("httpx.ConnectError:")),
     )
-    update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=555),
-        effective_chat=SimpleNamespace(id=555),
-        message=message,
-    )
-    context = SimpleNamespace(
-        bot_data={
-            "settings": settings,
-            "db": db,
-            "gh_client": SimpleNamespace(),
-            "i18n": i18n,
-            "retry_queue": RetryQueueService(),
-        },
+    context = make_context(
         bot=SimpleNamespace(),
-        job_queue=None,
+        settings=settings,
+        db=db,
+        gh_client=SimpleNamespace(),
+        i18n=i18n,
+        retry_queue=RetryQueueService(),
     )
 
     await handle_text(update, context)
 
-    message.reply_text.assert_awaited_once_with("ok")
+    update.message.reply_text.assert_awaited_once_with("ok")
 
 
 @pytest.mark.asyncio
 async def test_build_telegram_application_registers_error_handler_and_logs_cleanly(
     tmp_path: Path,
+    i18n: I18nService,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    settings = make_test_settings(
-        tmp_path,
-        admin_telegram_user_id=555,
-        database_path=tmp_path / "test.db",
-        i18n_locales_dir=tmp_path / "i18n" / "locales",
-    )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(555)
-    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_locales_dir)
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
+    db = await make_db(tmp_path, admin_id=555, with_llm=True)
     gh_client = GoogleHealthClient(settings, db)
 
     try:
@@ -180,27 +146,20 @@ async def test_build_telegram_application_registers_error_handler_and_logs_clean
 
 
 @pytest.mark.asyncio
-async def test_onboarding_callback_continues_when_query_answer_expired(tmp_path: Path) -> None:
-    settings = make_test_settings(
-        tmp_path,
-        admin_telegram_user_id=555,
-        database_path=tmp_path / "test.db",
-        i18n_locales_dir=tmp_path / "i18n" / "locales",
-    )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(555)
-    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_locales_dir)
+async def test_onboarding_callback_continues_when_query_answer_expired(
+    tmp_path: Path,
+    i18n: I18nService,
+) -> None:
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
+    db = await make_db(tmp_path, admin_id=555, with_llm=True)
 
-    query = SimpleNamespace(
-        data="onb:retry",
+    update = make_callback_update(
+        "onb:retry",
+        user_id=555,
         answer=AsyncMock(side_effect=BadRequest("Query is too old")),
-        edit_message_text=AsyncMock(),
-        message=None,
+        query_message=None,
     )
-    update = SimpleNamespace(effective_user=SimpleNamespace(id=555), callback_query=query)
-    context = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
+    context = make_context(settings=settings, db=db, i18n=i18n)
     state = get_user_onboarding_state(context.bot_data, 555)
     state.stage = "awaiting_confirmation"
     state.language_code = "pt-BR"
@@ -212,7 +171,9 @@ async def test_onboarding_callback_continues_when_query_answer_expired(tmp_path:
 
     assert state.stage == "awaiting_input"
     assert state.language_code is None
-    query.edit_message_text.assert_awaited_once_with(text=i18n.onboarding("try_again_prompt"))
+    update.callback_query.edit_message_text.assert_awaited_once_with(
+        text=i18n.onboarding("try_again_prompt")
+    )
 
 
 @pytest.mark.asyncio

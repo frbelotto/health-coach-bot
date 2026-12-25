@@ -7,17 +7,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.db import Database
 from app.i18n.service import I18nService
 from app.telegram.jobs import check_oauth_expiry_job
-from tests.conftest import TEST_FERNET_KEY, make_test_settings
+from tests.conftest import make_context, make_db, make_test_settings
 
 
 @pytest.mark.asyncio
 async def test_oauth_state_anti_csrf(tmp_path: Path) -> None:
-    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(777)
+    db = await make_db(tmp_path, admin_id=777)
 
     await db.save_oauth_state("state-abc", 777, ttl_minutes=10)
     assert await db.consume_oauth_state("state-wrong") is None
@@ -27,10 +24,8 @@ async def test_oauth_state_anti_csrf(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_oauth_expiry_alert_fires_on_day_6_once(tmp_path: Path) -> None:
-    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(777)
+async def test_oauth_expiry_alert_fires_on_day_6_once(tmp_path: Path, i18n: I18nService) -> None:
+    db = await make_db(tmp_path, admin_id=777)
     await db.save_oauth_tokens(
         777,
         access_token="acc",
@@ -50,14 +45,9 @@ async def test_oauth_expiry_alert_fires_on_day_6_once(tmp_path: Path) -> None:
         admin_telegram_user_id=777,
         google_client_id="client-id",
         oauth_testing_expiry_alert=True,
-        database_path=tmp_path / "test.db",
     )
-    i18n = I18nService(settings.i18n_locales_dir)
     bot_mock = SimpleNamespace(send_message=AsyncMock())
-    ctx = SimpleNamespace(
-        bot=bot_mock,
-        bot_data={"settings": settings, "db": db, "i18n": i18n},
-    )
+    ctx = make_context(bot=bot_mock, settings=settings, db=db, i18n=i18n)
 
     await check_oauth_expiry_job(ctx)
     assert bot_mock.send_message.await_count == 1
@@ -71,13 +61,12 @@ async def test_oauth_expiry_alert_fires_on_day_6_once(tmp_path: Path) -> None:
 async def test_oauth_expiry_alert_24h_ttl_forbidden_and_retry_after(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    i18n: I18nService,
 ) -> None:
     """check_oauth_expiry_job uses 24h TTL, marks Forbidden sent, and continues after RetryAfter."""
     from telegram.error import Forbidden, RetryAfter
 
-    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(777)
+    db = await make_db(tmp_path, admin_id=777)
     t1, _ = await db.create_invite_token(created_by=777, label="u2")
     await db.redeem_invite_token(t1, telegram_user_id=778)
     t2, _ = await db.create_invite_token(created_by=777, label="u3")
@@ -118,11 +107,9 @@ async def test_oauth_expiry_alert_24h_ttl_forbidden_and_retry_after(
         admin_telegram_user_id=777,
         google_client_id="client-id",
         oauth_testing_expiry_alert=True,
-        database_path=tmp_path / "test.db",
     )
-    i18n = I18nService(settings.i18n_locales_dir)
     bot_mock = SimpleNamespace(send_message=AsyncMock(side_effect=fake_send))
-    ctx = SimpleNamespace(bot=bot_mock, bot_data={"settings": settings, "db": db, "i18n": i18n})
+    ctx = make_context(bot=bot_mock, settings=settings, db=db, i18n=i18n)
 
     await check_oauth_expiry_job(ctx)
 

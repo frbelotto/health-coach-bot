@@ -12,6 +12,7 @@ from pydantic_ai import BinaryContent
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 
 from app.ai.models import MealAnalysisResult
+from app.config import Settings
 from app.db import Database, hash_oauth_state
 from app.google_health.scoped import GoogleHealthAPIError
 from app.i18n.service import TEMPLATES_DIR, I18nService
@@ -20,9 +21,11 @@ from app.telegram.handlers import handle_photo, handle_text
 from app.telegram.jobs import periodic_cleanup_job
 from app.telegram.retry import RetryQueueService, RetryTask, RetryTaskStatus
 from tests.conftest import (
-    TEST_FERNET_KEY,
-    TEST_LLM_CONFIG,
+    make_callback_update,
+    make_context,
+    make_db,
     make_test_settings,
+    make_update,
 )
 from tests.conftest import make_sample_meal as _sample_meal
 from tests.conftest import make_test_jpeg_bytes as _make_jpeg_bytes
@@ -32,14 +35,11 @@ from tests.conftest import make_test_jpeg_bytes as _make_jpeg_bytes
 async def test_handle_photo_preserves_refine_image_context_in_memory(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    settings: Settings,
+    i18n: I18nService,
 ) -> None:
     """handle_photo() keeps image context in memory so refine_meal() keeps BinaryContent."""
-    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-    await db.save_user_llm_config(100, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_locales_dir)
+    db = await make_db(tmp_path, with_llm=True)
 
     jpeg_bytes = _make_jpeg_bytes()
     serialized_history = ModelMessagesTypeAdapter.dump_json(
@@ -75,28 +75,19 @@ async def test_handle_photo_preserves_refine_image_context_in_memory(
     )
 
     tg_file = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(jpeg_bytes)))
-    photo_update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=100),
-        effective_chat=SimpleNamespace(id=100),
-        message=SimpleNamespace(
-            photo=[SimpleNamespace(get_file=AsyncMock(return_value=tg_file))],
-            caption="Lunch",
-            message_id=11,
-            chat=SimpleNamespace(send_action=AsyncMock()),
-            reply_text=AsyncMock(),
-            reply_html=AsyncMock(return_value=SimpleNamespace(message_id=501)),
-        ),
+    photo_update = make_update(
+        user_id=100,
+        photo=[SimpleNamespace(get_file=AsyncMock(return_value=tg_file))],
+        caption="Lunch",
+        message_id=11,
+        reply_html=AsyncMock(return_value=SimpleNamespace(message_id=501)),
     )
-    bot = SimpleNamespace(edit_message_text=AsyncMock())
-    ctx = SimpleNamespace(
-        bot=bot,
-        job_queue=None,
-        bot_data={
-            "settings": settings,
-            "db": db,
-            "gh_client": SimpleNamespace(),
-            "i18n": i18n,
-        },
+    ctx = make_context(
+        bot=SimpleNamespace(edit_message_text=AsyncMock()),
+        settings=settings,
+        db=db,
+        gh_client=SimpleNamespace(),
+        i18n=i18n,
     )
 
     await handle_photo(photo_update, ctx)
@@ -104,18 +95,7 @@ async def test_handle_photo_preserves_refine_image_context_in_memory(
     active_draft = await db.get_active_meal_draft(100)
     assert active_draft is not None
 
-    refine_update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=100),
-        effective_chat=SimpleNamespace(id=100),
-        message=SimpleNamespace(
-            text="only ate half",
-            message_id=12,
-            chat=SimpleNamespace(send_action=AsyncMock()),
-            reply_text=AsyncMock(),
-            reply_html=AsyncMock(),
-        ),
-    )
-    await handle_text(refine_update, ctx)
+    await handle_text(make_update("only ate half", user_id=100, message_id=12), ctx)
 
     assert len(captured_previous_history) == 1
     assert captured_previous_history[0] is not None
@@ -130,15 +110,11 @@ async def test_handle_photo_preserves_refine_image_context_in_memory(
 @pytest.mark.asyncio
 async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserves_undo(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
 ) -> None:
     """save/cancel delete meal_drafts immediately; ON DELETE SET NULL keeps logged_entries undoable."""
-    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-    i18n = I18nService(settings.i18n_locales_dir)
-
     gh_client = SimpleNamespace(
         create_nutrition_log=AsyncMock(
             return_value="users/me/dataTypes/nutrition-log/dataPoints/dp-1"
@@ -152,9 +128,7 @@ async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserv
         "app.telegram.features.meal_callbacks.get_today_meal_context",
         AsyncMock(return_value=None),
     )
-    ctx = SimpleNamespace(
-        bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n}
-    )
+    ctx = make_context(settings=settings, db=db, gh_client=gh_client, i18n=i18n)
 
     # Cancel immediately deletes the draft row
     d_cancel = await db.create_meal_draft(
@@ -164,18 +138,7 @@ async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserv
         draft_json=_sample_meal("To Cancel").model_dump_json(),
         message_history_json="[]",
     )
-    await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            callback_query=SimpleNamespace(
-                data=f"cancel:{d_cancel.id}",
-                answer=AsyncMock(),
-                edit_message_text=AsyncMock(),
-                message=SimpleNamespace(reply_text=AsyncMock()),
-            ),
-        ),
-        ctx,
-    )
+    await handle_callback_query(make_callback_update(f"cancel:{d_cancel.id}", user_id=100), ctx)
     assert await db.get_meal_draft(d_cancel.id) is None
 
     # Save immediately deletes the draft row and leaves logged_entries with draft_id=NULL
@@ -188,15 +151,7 @@ async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserv
     )
     save_edit = AsyncMock()
     await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            callback_query=SimpleNamespace(
-                data=f"save:{d_save.id}",
-                answer=AsyncMock(),
-                edit_message_text=save_edit,
-                message=SimpleNamespace(reply_text=AsyncMock()),
-            ),
-        ),
+        make_callback_update(f"save:{d_save.id}", user_id=100, edit_message_text=save_edit),
         ctx,
     )
     assert await db.get_meal_draft(d_save.id) is None
@@ -212,15 +167,7 @@ async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserv
     # Undo deletes Google Health entries and deletes logged_entries rows immediately
     undo_edit = AsyncMock()
     await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            callback_query=SimpleNamespace(
-                data=undo_cb,
-                answer=AsyncMock(),
-                edit_message_text=undo_edit,
-                message=SimpleNamespace(reply_text=AsyncMock()),
-            ),
-        ),
+        make_callback_update(undo_cb, user_id=100, edit_message_text=undo_edit),
         ctx,
     )
     assert gh_client.batch_delete.await_count == 2
@@ -232,15 +179,11 @@ async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserv
 @pytest.mark.asyncio
 async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_states(
     tmp_path: Path,
+    i18n: I18nService,
 ) -> None:
     """periodic_cleanup_job purges expired/legacy rows while respecting protected drafts and valid data."""
-    settings = make_test_settings(
-        tmp_path, database_path=tmp_path / "test.db", undo_retention_days=7
-    )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-    i18n = I18nService(settings.i18n_locales_dir)
+    settings = make_test_settings(tmp_path, undo_retention_days=7)
+    db = await make_db(tmp_path)
 
     now = datetime.now(UTC)
 
@@ -373,14 +316,12 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
     )
 
     await periodic_cleanup_job(
-        SimpleNamespace(
+        make_context(
             bot=SimpleNamespace(),
-            bot_data={
-                "settings": settings,
-                "db": db,
-                "i18n": i18n,
-                "retry_queue": retry_queue,
-            },
+            settings=settings,
+            db=db,
+            i18n=i18n,
+            retry_queue=retry_queue,
         )
     )
 
@@ -423,16 +364,13 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
 
 @pytest.mark.asyncio
 async def test_undo_callback_returns_undo_expired_on_missing_undone_or_idor_and_recovers_partial_failure(
-    tmp_path: Path,
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
 ) -> None:
     """Undo returns callbacks.undo_expired when 0 entries deleted and recovers cleanly from partial API failure."""
-    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
     tok, _ = await db.create_invite_token(created_by=100)
     await db.redeem_invite_token(tok, telegram_user_id=202)
-    i18n = I18nService(settings.i18n_locales_dir)
 
     gh_client = SimpleNamespace(
         batch_delete=AsyncMock(
@@ -444,22 +382,14 @@ async def test_undo_callback_returns_undo_expired_on_missing_undone_or_idor_and_
             ]
         )
     )
-    ctx = SimpleNamespace(
-        bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n}
-    )
+    ctx = make_context(settings=settings, db=db, gh_client=gh_client, i18n=i18n)
 
     # 1. Missing/purged ID -> undo_expired
-    q_missing = SimpleNamespace(
-        data="undo:99999",
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-        message=SimpleNamespace(reply_text=AsyncMock()),
+    u_missing = make_callback_update("undo:99999", user_id=100)
+    await handle_callback_query(u_missing, ctx)
+    u_missing.callback_query.edit_message_text.assert_awaited_once_with(
+        text=i18n.msg("callbacks.undo_expired")
     )
-    await handle_callback_query(
-        SimpleNamespace(effective_user=SimpleNamespace(id=100), callback_query=q_missing),
-        ctx,
-    )
-    q_missing.edit_message_text.assert_awaited_once_with(text=i18n.msg("callbacks.undo_expired"))
     gh_client.batch_delete.assert_not_awaited()
 
     # 2. Cross-user IDOR -> undo_expired, victim row untouched
@@ -470,17 +400,11 @@ async def test_undo_callback_returns_undo_expired_on_missing_undone_or_idor_and_
         resource_names=["r-victim"],
         summary_text="Victim",
     )
-    q_idor = SimpleNamespace(
-        data=f"undo:{victim.id}",
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-        message=SimpleNamespace(reply_text=AsyncMock()),
+    u_idor = make_callback_update(f"undo:{victim.id}", user_id=202)
+    await handle_callback_query(u_idor, ctx)
+    u_idor.callback_query.edit_message_text.assert_awaited_once_with(
+        text=i18n.msg("callbacks.undo_expired")
     )
-    await handle_callback_query(
-        SimpleNamespace(effective_user=SimpleNamespace(id=202), callback_query=q_idor),
-        ctx,
-    )
-    q_idor.edit_message_text.assert_awaited_once_with(text=i18n.msg("callbacks.undo_expired"))
     assert await db.get_logged_entry(victim.id) is not None
     gh_client.batch_delete.assert_not_awaited()
 
@@ -499,47 +423,29 @@ async def test_undo_callback_returns_undo_expired_on_missing_undone_or_idor_and_
         resource_names=["r-hyd"],
         summary_text="Water",
     )
-    q_partial = SimpleNamespace(
-        data=f"undo:{e_nut.id},{e_hyd.id}",
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-        message=SimpleNamespace(reply_text=AsyncMock()),
+    u_partial = make_callback_update(f"undo:{e_nut.id},{e_hyd.id}", user_id=100)
+    await handle_callback_query(u_partial, ctx)
+    u_partial.callback_query.message.reply_text.assert_awaited_once_with(
+        i18n.msg("callbacks.undo_failed")
     )
-    await handle_callback_query(
-        SimpleNamespace(effective_user=SimpleNamespace(id=100), callback_query=q_partial),
-        ctx,
-    )
-    q_partial.message.reply_text.assert_awaited_once_with(i18n.msg("callbacks.undo_failed"))
     assert await db.get_logged_entry(e_nut.id) is None
     assert await db.get_logged_entry(e_hyd.id) is not None
 
     # Retry succeeds for remaining e_hyd and reports undo_success
-    q_retry = SimpleNamespace(
-        data=f"undo:{e_nut.id},{e_hyd.id}",
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-        message=SimpleNamespace(reply_text=AsyncMock()),
+    u_retry = make_callback_update(f"undo:{e_nut.id},{e_hyd.id}", user_id=100)
+    await handle_callback_query(u_retry, ctx)
+    u_retry.callback_query.edit_message_text.assert_awaited_once_with(
+        text=i18n.msg("callbacks.undo_success")
     )
-    await handle_callback_query(
-        SimpleNamespace(effective_user=SimpleNamespace(id=100), callback_query=q_retry),
-        ctx,
-    )
-    q_retry.edit_message_text.assert_awaited_once_with(text=i18n.msg("callbacks.undo_success"))
     assert await db.get_logged_entry(e_hyd.id) is None
 
-    # Second click after full undo -> undo_expired, no extra batch_delete call
+    # Second click after full undo (on a different message) -> undo_expired, no extra batch_delete call
     calls_before = gh_client.batch_delete.await_count
-    q_again = SimpleNamespace(
-        data=f"undo:{e_nut.id},{e_hyd.id}",
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-        message=SimpleNamespace(reply_text=AsyncMock()),
+    u_again = make_callback_update(f"undo:{e_nut.id},{e_hyd.id}", user_id=100, message_id=21)
+    await handle_callback_query(u_again, ctx)
+    u_again.callback_query.edit_message_text.assert_awaited_once_with(
+        text=i18n.msg("callbacks.undo_expired")
     )
-    await handle_callback_query(
-        SimpleNamespace(effective_user=SimpleNamespace(id=100), callback_query=q_again),
-        ctx,
-    )
-    q_again.edit_message_text.assert_awaited_once_with(text=i18n.msg("callbacks.undo_expired"))
     assert gh_client.batch_delete.await_count == calls_before
 
 
@@ -561,13 +467,10 @@ def test_settings_undo_retention_days_bounds_and_i18n_key() -> None:
 
 
 @pytest.mark.asyncio
-async def test_consume_oauth_state_is_atomic_under_concurrency(tmp_path: Path) -> None:
+async def test_consume_oauth_state_is_atomic_under_concurrency(db: Database) -> None:
     """Only one concurrent consumer succeeds for the same one-time OAuth state."""
     import asyncio
 
-    db = Database(tmp_path / "oauth_atomic.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
     await db.save_oauth_state("one-time-state-token-xyz", 100, ttl_minutes=15)
 
     results = await asyncio.gather(
@@ -580,12 +483,8 @@ async def test_consume_oauth_state_is_atomic_under_concurrency(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_protected_draft_ids_protects_expired_status_drafts(tmp_path: Path) -> None:
+async def test_protected_draft_ids_protects_expired_status_drafts(db: Database) -> None:
     """protected_draft_ids prevents purging drafts even when transitioned to status='expired'."""
-    db = Database(tmp_path / "protect_expired.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-
     first = await db.create_meal_draft(
         telegram_user_id=100,
         chat_id=100,
@@ -612,20 +511,14 @@ async def test_protected_draft_ids_protects_expired_status_drafts(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_database_check_health_returns_true(tmp_path: Path) -> None:
+async def test_database_check_health_returns_true(db: Database) -> None:
     """check_health() verifies live SQLite connectivity without mutating state."""
-    db = Database(tmp_path / "health.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
     assert await db.check_health() is True
 
 
 @pytest.mark.asyncio
-async def test_cleanup_stats_counts_deleted_pending_announcements(tmp_path: Path) -> None:
+async def test_cleanup_stats_counts_deleted_pending_announcements(db: Database) -> None:
     """run_periodic_cleanup() reports the count of purged stale pending_announcements rows."""
-    db = Database(tmp_path / "pending_cleanup.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-
     now = datetime.now(UTC)
     stale_ts = (now - timedelta(days=8)).isoformat()
     fresh_ts = (now - timedelta(days=1)).isoformat()

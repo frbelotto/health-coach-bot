@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -15,6 +14,7 @@ from pydantic_ai.models.openrouter import OpenRouterModel
 
 from app.ai.errors import AIErrorKind, classify_ai_error
 from app.ai.factory import build_single_model, validate_provider_api_key
+from app.config import Settings
 from app.db import Database
 from app.i18n.service import I18nService
 from app.llm_types import (
@@ -26,7 +26,7 @@ from app.llm_types import (
 from app.telegram.features.llm_setup import cmd_llm, handle_llm_callback, handle_llm_text_input
 from app.telegram.features.profile import cmd_profile
 from app.telegram.handlers import handle_text
-from tests.conftest import TEST_FERNET_KEY, make_test_settings
+from tests.conftest import make_callback_update, make_context, make_update
 
 
 @pytest.mark.parametrize(
@@ -82,39 +82,21 @@ async def test_validate_provider_api_key_outcomes() -> None:
 @pytest.mark.asyncio
 async def test_llm_full_chat_flow_customize_reset_and_remove(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
 ) -> None:
-    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-    i18n = I18nService(settings.i18n_locales_dir)
-
-    bot_data = {"settings": settings, "db": db, "i18n": i18n}
-    ctx = SimpleNamespace(bot_data=bot_data, args=[])
+    ctx = make_context(settings=settings, db=db, i18n=i18n)
 
     # 1. /llm opens provider selection
     reply_html = AsyncMock()
-    await cmd_llm(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(reply_html=reply_html),
-        ),
-        ctx,
-    )
+    await cmd_llm(make_update(reply_html=reply_html), ctx)
     assert "Configure Your AI Provider" in reply_html.await_args.args[0]
 
     # 2. User picks OpenAI
     edit_mock = AsyncMock()
     await handle_llm_callback(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            callback_query=SimpleNamespace(
-                data="llm:pick:openai",
-                answer=AsyncMock(),
-                edit_message_text=edit_mock,
-            ),
-        ),
+        make_callback_update("llm:pick:openai", edit_message_text=edit_mock),
         ctx,
     )
     assert "Send your API key" in edit_mock.await_args.kwargs["text"]
@@ -128,15 +110,7 @@ async def test_llm_full_chat_flow_customize_reset_and_remove(
     key_reply_html = AsyncMock()
     raw_key = "sk-proj-RealLookingSecretKey9876"
     handled = await handle_llm_text_input(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(
-                text=raw_key,
-                delete=delete_mock,
-                reply_html=key_reply_html,
-                reply_text=AsyncMock(),
-            ),
-        ),
+        make_update(raw_key, delete=delete_mock, reply_html=key_reply_html),
         ctx,
     )
     assert handled is True
@@ -151,81 +125,27 @@ async def test_llm_full_chat_flow_customize_reset_and_remove(
     assert stored.default_model == "gpt-4o"
 
     # 4. Customize FAST tier -> gpt-4.1-mini
-    await handle_llm_callback(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            callback_query=SimpleNamespace(
-                data="llm:tier:fast",
-                answer=AsyncMock(),
-                edit_message_text=AsyncMock(),
-            ),
-        ),
-        ctx,
-    )
-    await handle_llm_text_input(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(
-                text="openai:gpt-4.1-mini",
-                reply_html=AsyncMock(),
-                reply_text=AsyncMock(),
-                chat=SimpleNamespace(send_action=AsyncMock()),
-            ),
-        ),
-        ctx,
-    )
+    await handle_llm_callback(make_callback_update("llm:tier:fast"), ctx)
+    await handle_llm_text_input(make_update("openai:gpt-4.1-mini"), ctx)
     updated = await db.get_user_llm_config(100)
     assert updated is not None and updated.fast_model == "gpt-4.1-mini"
 
     # 5. Reset presets restores gpt-4o-mini
-    await handle_llm_callback(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            callback_query=SimpleNamespace(
-                data="llm:reset",
-                answer=AsyncMock(),
-                edit_message_text=AsyncMock(),
-            ),
-        ),
-        ctx,
-    )
+    await handle_llm_callback(make_callback_update("llm:reset"), ctx)
     reset = await db.get_user_llm_config(100)
     assert reset is not None and reset.fast_model == "gpt-4o-mini"
 
     # 6. Remove key -> 0-LLM /profile still works, AI handle_text prompts /llm
-    await handle_llm_callback(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            callback_query=SimpleNamespace(
-                data="llm:delete_confirm",
-                answer=AsyncMock(),
-                edit_message_text=AsyncMock(),
-            ),
-        ),
-        ctx,
-    )
+    await handle_llm_callback(make_callback_update("llm:delete_confirm"), ctx)
     assert await db.get_user_llm_config(100) is None
 
     profile_reply = AsyncMock()
-    await cmd_profile(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(reply_html=profile_reply, reply_text=AsyncMock()),
-        ),
-        ctx,
-    )
+    await cmd_profile(make_update(reply_html=profile_reply), ctx)
     profile_reply.assert_awaited_once()
 
     ai_reply = AsyncMock()
     await handle_text(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(
-                text="How many calories did I eat today?",
-                reply_text=ai_reply,
-                chat=SimpleNamespace(send_action=AsyncMock()),
-            ),
-        ),
+        make_update("How many calories did I eat today?", reply_text=ai_reply),
         ctx,
     )
     ai_reply.assert_awaited_once()
@@ -257,19 +177,15 @@ def test_sanitize_model_name_openrouter_variant_tags() -> None:
 @pytest.mark.asyncio
 async def test_llm_callback_from_group_minus_one_avoids_redundant_user_lookup(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
 ) -> None:
     """Group -1 should pass the authorized UserRecord into handle_llm_callback to avoid a 3rd DB lookup."""
     from telegram.constants import ChatType
     from telegram.ext import ApplicationHandlerStop
 
     from app.telegram.features.onboarding import handle_onboarding_callback
-
-    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-    i18n = I18nService(settings.i18n_locales_dir)
 
     get_user_calls = 0
     original_get_user = db.get_user
@@ -281,17 +197,8 @@ async def test_llm_callback_from_group_minus_one_avoids_redundant_user_lookup(
 
     monkeypatch.setattr(db, "get_user", counting_get_user)
 
-    ctx = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
-    update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=100),
-        effective_chat=SimpleNamespace(type=ChatType.PRIVATE),
-        callback_query=SimpleNamespace(
-            data="llm:back",
-            answer=AsyncMock(),
-            edit_message_text=AsyncMock(),
-            message=SimpleNamespace(chat=SimpleNamespace(type=ChatType.PRIVATE)),
-        ),
-    )
+    ctx = make_context(settings=settings, db=db, i18n=i18n)
+    update = make_callback_update("llm:back", chat_type=ChatType.PRIVATE)
 
     with pytest.raises(ApplicationHandlerStop):
         await handle_onboarding_callback(update, ctx)

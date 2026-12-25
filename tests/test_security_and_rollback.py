@@ -40,7 +40,13 @@ from app.oauth_server import create_oauth_app
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.formatters import format_daily_summary
 from app.telegram.state import get_in_flight_drafts
-from tests.conftest import TEST_FERNET_KEY, make_test_settings
+from tests.conftest import (
+    TEST_FERNET_KEY,
+    make_callback_update,
+    make_context,
+    make_db,
+    make_test_settings,
+)
 
 
 @pytest.mark.asyncio
@@ -124,11 +130,10 @@ def test_sanitize_history_for_storage_strips_binary_content() -> None:
 @pytest.mark.asyncio
 async def test_partial_save_failure_rolls_back_created_entries_and_sanitizes_reply(
     tmp_path: Path,
+    i18n: I18nService,
 ) -> None:
     """Verify partial save failure triggers batch_delete rollback and hides raw API error details."""
-    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(777)
+    db = await make_db(tmp_path, admin_id=777)
 
     analysis = MealAnalysisResult(
         summary_title="Chicken & Water",
@@ -167,27 +172,9 @@ async def test_partial_save_failure_rolls_back_created_entries_and_sanitizes_rep
         batch_delete=AsyncMock(),
     )
 
-    settings = make_test_settings(
-        tmp_path,
-        admin_telegram_user_id=777,
-        database_path=tmp_path / "test.db",
-    )
-    i18n = I18nService(settings.i18n_locales_dir)
-
-    reply_mock = AsyncMock()
-    query_mock = SimpleNamespace(
-        data=f"save:{draft.id}",
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-        message=SimpleNamespace(reply_text=reply_mock),
-    )
-    update = SimpleNamespace(
-        callback_query=query_mock,
-        effective_user=SimpleNamespace(id=777),
-    )
-    context = SimpleNamespace(
-        bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n},
-    )
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=777)
+    update = make_callback_update(f"save:{draft.id}", user_id=777)
+    context = make_context(settings=settings, db=db, gh_client=gh_client, i18n=i18n)
 
     await handle_callback_query(update, context)
 
@@ -195,6 +182,7 @@ async def test_partial_save_failure_rolls_back_created_entries_and_sanitizes_rep
         "nutrition-log",
         ["users/me/dataTypes/nutrition-log/dataPoints/dp-nutri-1"],
     )
+    reply_mock = update.callback_query.message.reply_text
     reply_mock.assert_awaited_once()
     sent_text = reply_mock.await_args.args[0]
     assert "sensitive-upstream-token-leak" not in sent_text
@@ -350,9 +338,7 @@ async def test_save_callback_appends_post_save_daily_totals_and_ignores_fetch_er
 ) -> None:
     """Verify save callback appends deterministic today totals (0 LLM) and skips cleanly on error."""
     settings, i18n = _load_en_i18n(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(777)
+    db = await make_db(tmp_path, admin_id=777, db_path=settings.database_path)
     analysis = MealAnalysisResult(
         summary_title="Chicken Bowl",
         meal_type=MealType.LUNCH,
@@ -376,9 +362,7 @@ async def test_save_callback_appends_post_save_daily_totals_and_ignores_fetch_er
         create_hydration_log=AsyncMock(),
         batch_delete=AsyncMock(),
     )
-    context = SimpleNamespace(
-        bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n}
-    )
+    context = make_context(settings=settings, db=db, gh_client=gh_client, i18n=i18n)
 
     d1 = await db.create_meal_draft(
         telegram_user_id=777,
@@ -402,20 +386,9 @@ async def test_save_callback_appends_post_save_daily_totals_and_ignores_fetch_er
             )
         ),
     )
-    edit1 = AsyncMock()
-    await handle_callback_query(
-        SimpleNamespace(
-            callback_query=SimpleNamespace(
-                data=f"save:{d1.id}",
-                answer=AsyncMock(),
-                edit_message_text=edit1,
-                message=SimpleNamespace(reply_text=AsyncMock()),
-            ),
-            effective_user=SimpleNamespace(id=777),
-        ),
-        context,
-    )
-    saved_msg = edit1.await_args.kwargs["text"]
+    u1 = make_callback_update(f"save:{d1.id}", user_id=777)
+    await handle_callback_query(u1, context)
+    saved_msg = u1.callback_query.edit_message_text.await_args.kwargs["text"]
     assert all(
         tok in saved_msg for tok in ("Today so far:", "1650 kcal", "2000 ml", "Burned: 2350 kcal")
     )
@@ -432,20 +405,9 @@ async def test_save_callback_appends_post_save_daily_totals_and_ignores_fetch_er
         "app.telegram.features.meal_callbacks.get_today_meal_context",
         AsyncMock(side_effect=RuntimeError("transient failure")),
     )
-    edit2 = AsyncMock()
-    await handle_callback_query(
-        SimpleNamespace(
-            callback_query=SimpleNamespace(
-                data=f"save:{d2.id}",
-                answer=AsyncMock(),
-                edit_message_text=edit2,
-                message=SimpleNamespace(reply_text=AsyncMock()),
-            ),
-            effective_user=SimpleNamespace(id=777),
-        ),
-        context,
-    )
-    saved_msg2 = edit2.await_args.kwargs["text"]
+    u2 = make_callback_update(f"save:{d2.id}", user_id=777)
+    await handle_callback_query(u2, context)
+    saved_msg2 = u2.callback_query.edit_message_text.await_args.kwargs["text"]
     assert "Saved to Google Health!" in saved_msg2 and "Today so far:" not in saved_msg2
 
 
@@ -461,9 +423,7 @@ async def test_empty_meal_draft_parses_but_save_is_rejected(tmp_path: Path) -> N
     assert analysis.is_empty is True
 
     settings, i18n = _load_en_i18n(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(777)
+    db = await make_db(tmp_path, admin_id=777, db_path=settings.database_path)
     draft = await db.create_meal_draft(
         telegram_user_id=777,
         chat_id=777,
@@ -477,26 +437,16 @@ async def test_empty_meal_draft_parses_but_save_is_rejected(tmp_path: Path) -> N
         create_hydration_log=AsyncMock(),
         batch_delete=AsyncMock(),
     )
-    edit_mock = AsyncMock()
-    query_mock = SimpleNamespace(
-        data=f"save:{draft.id}",
-        answer=AsyncMock(),
-        edit_message_text=edit_mock,
-        message=SimpleNamespace(message_id=10, reply_text=AsyncMock()),
-    )
-    context = SimpleNamespace(
-        bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n},
-    )
+    update = make_callback_update(f"save:{draft.id}", user_id=777, message_id=10)
+    context = make_context(settings=settings, db=db, gh_client=gh_client, i18n=i18n)
 
-    await handle_callback_query(
-        SimpleNamespace(callback_query=query_mock, effective_user=SimpleNamespace(id=777)),
-        context,
-    )
+    await handle_callback_query(update, context)
 
     gh_client.create_nutrition_log.assert_not_awaited()
     gh_client.create_hydration_log.assert_not_awaited()
     gh_client.batch_delete.assert_not_awaited()
     assert await db.get_meal_draft(draft.id) is not None
+    edit_mock = update.callback_query.edit_message_text
     assert edit_mock.await_args.kwargs["text"] == i18n.msg("callbacks.empty_draft")
     reply_markup = edit_mock.await_args.kwargs["reply_markup"]
     assert isinstance(reply_markup, InlineKeyboardMarkup)
@@ -512,9 +462,7 @@ async def test_empty_meal_draft_parses_but_save_is_rejected(tmp_path: Path) -> N
 async def test_partial_save_403_includes_rollback_note(tmp_path: Path) -> None:
     """Partial save failing on hydration with 403 preserves rollback note in missing-scope reply."""
     settings, i18n = _load_en_i18n(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(777)
+    db = await make_db(tmp_path, admin_id=777, db_path=settings.database_path)
 
     analysis = MealAnalysisResult(
         summary_title="Chicken & Water",
@@ -548,26 +496,16 @@ async def test_partial_save_403_includes_rollback_note(tmp_path: Path) -> None:
         create_hydration_log=AsyncMock(side_effect=GoogleHealthAPIError(403, "forbidden")),
         batch_delete=AsyncMock(),
     )
-    reply_mock = AsyncMock()
-    query_mock = SimpleNamespace(
-        data=f"save:{draft.id}",
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-        message=SimpleNamespace(reply_text=reply_mock),
-    )
-    context = SimpleNamespace(
-        bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n},
-    )
+    update = make_callback_update(f"save:{draft.id}", user_id=777)
+    context = make_context(settings=settings, db=db, gh_client=gh_client, i18n=i18n)
 
-    await handle_callback_query(
-        SimpleNamespace(callback_query=query_mock, effective_user=SimpleNamespace(id=777)),
-        context,
-    )
+    await handle_callback_query(update, context)
 
     gh_client.batch_delete.assert_awaited_once_with(
         "nutrition-log",
         ["users/me/dataTypes/nutrition-log/dataPoints/dp-nutri-403"],
     )
+    reply_mock = update.callback_query.message.reply_text
     reply_mock.assert_awaited_once()
     sent_text = reply_mock.await_args.args[0]
     assert i18n.msg("callbacks.rollback_success") in sent_text

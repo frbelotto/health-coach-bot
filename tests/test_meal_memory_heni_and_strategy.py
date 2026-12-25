@@ -25,7 +25,7 @@ from app.ai.history import (
 )
 from app.ai.models import HydrationItem, MealAnalysisResult, MealItem
 from app.ai.personas import CoachBehaviorConfig
-from app.db import Database
+from app.config import Settings
 from app.google_health.client import GoogleHealthClient
 from app.google_health.models import (
     BodyMetricsSnapshot,
@@ -38,7 +38,13 @@ from app.google_health.scoped import GoogleHealthAuthError
 from app.i18n.service import I18nService
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.formatters import format_meal_preview, format_profile
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
+from tests.conftest import (
+    TEST_LLM_CONFIG,
+    RecordingBot,
+    make_callback_update,
+    make_context,
+    make_db,
+)
 
 
 def test_compact_7d_nutrition_history_formats_older_and_recent_days() -> None:
@@ -194,17 +200,16 @@ async def test_meal_context_bundle_graceful_oauth_fallback() -> None:
 
 
 @pytest.mark.asyncio
-async def test_conditional_coach_tip_persistence_undo_and_chat_injection(tmp_path: Path) -> None:
+async def test_conditional_coach_tip_persistence_undo_and_chat_injection(
+    tmp_path: Path,
+    settings: Settings,
+    i18n: I18nService,
+) -> None:
     """Save coach_tip ONLY when 7d memory is ON; purge on Undo; inject & sanitize in chat."""
-    settings = make_test_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-    await db.save_user_llm_config(100, TEST_LLM_CONFIG)
+    db = await make_db(tmp_path, with_llm=True)
     await db.update_user_locale(
         100, language_code="en-US", language_name="English", iana_timezone="UTC"
     )
-    i18n = I18nService(settings.i18n_locales_dir)
 
     gh_client = SimpleNamespace(
         for_user=lambda *_a: gh_client,
@@ -215,9 +220,8 @@ async def test_conditional_coach_tip_persistence_undo_and_chat_injection(tmp_pat
         daily_rollup=AsyncMock(return_value=[]),
         reconcile=AsyncMock(return_value=[]),
     )
-    ctx = SimpleNamespace(
-        bot=SimpleNamespace(),
-        bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n},
+    ctx = make_context(
+        bot=SimpleNamespace(), settings=settings, db=db, gh_client=gh_client, i18n=i18n
     )
 
     meal = MealAnalysisResult(
@@ -245,18 +249,7 @@ async def test_conditional_coach_tip_persistence_undo_and_chat_injection(tmp_pat
         draft_json=meal.model_dump_json(),
         message_history_json=None,
     )
-    await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            callback_query=SimpleNamespace(
-                data=f"save:{d1.id}",
-                answer=AsyncMock(),
-                edit_message_text=AsyncMock(),
-                message=SimpleNamespace(reply_text=AsyncMock()),
-            ),
-        ),
-        ctx,
-    )
+    await handle_callback_query(make_callback_update(f"save:{d1.id}", user_id=100), ctx)
     assert await db.get_recent_coach_tips(100) == []
 
     # 2. With history ON -> coach_tip IS stored, injected in chat, and sanitized from coach_messages
@@ -268,19 +261,8 @@ async def test_conditional_coach_tip_persistence_undo_and_chat_injection(tmp_pat
         draft_json=meal.model_dump_json(),
         message_history_json=None,
     )
-    save_edit = AsyncMock()
-    await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            callback_query=SimpleNamespace(
-                data=f"save:{d2.id}",
-                answer=AsyncMock(),
-                edit_message_text=save_edit,
-                message=SimpleNamespace(reply_text=AsyncMock()),
-            ),
-        ),
-        ctx,
-    )
+    save_cb = make_callback_update(f"save:{d2.id}", user_id=100)
+    await handle_callback_query(save_cb, ctx)
     tips = await db.get_recent_coach_tips(100)
     assert len(tips) == 1
     assert "side salad" in tips[0].coach_tip
@@ -310,19 +292,12 @@ async def test_conditional_coach_tip_persistence_undo_and_chat_injection(tmp_pat
     assert RECENT_TIPS_PREFIX not in stored_raw
 
     # 3. Undo removes the logged_entry and its coach_tip
-    undo_cb = save_edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
-    await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            callback_query=SimpleNamespace(
-                data=undo_cb,
-                answer=AsyncMock(),
-                edit_message_text=AsyncMock(),
-                message=SimpleNamespace(reply_text=AsyncMock()),
-            ),
-        ),
-        ctx,
+    undo_cb = (
+        save_cb.callback_query.edit_message_text.await_args.kwargs["reply_markup"]
+        .inline_keyboard[0][0]
+        .callback_data
     )
+    await handle_callback_query(make_callback_update(undo_cb, user_id=100), ctx)
     assert await db.get_recent_coach_tips(100) == []
 
 
@@ -366,13 +341,12 @@ def test_heni_preview_rendering_gains_losses_zero_and_hydration_omission(tmp_pat
 async def test_enriched_profile_and_strategy_reality_check_with_and_without_oauth(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    settings: Settings,
+    i18n: I18nService,
+    bot: RecordingBot,
 ) -> None:
     """Verify routine_and_training + active_plan in /profile and Strategy 30d + disconnected fallback."""
-    settings = make_test_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-    await db.save_user_llm_config(100, TEST_LLM_CONFIG)
+    db = await make_db(tmp_path, with_llm=True)
     await db.update_user_locale(
         100, language_code="en-US", language_name="English", iana_timezone="UTC"
     )
@@ -381,7 +355,6 @@ async def test_enriched_profile_and_strategy_reality_check_with_and_without_oaut
         goal="Reach 18% body fat at 80 kg in 6 months",
         routine_and_training="3x/week, max 30 min/session",
     )
-    i18n = I18nService(settings.i18n_locales_dir)
     profile = await db.get_user_profile(100)
     user = await db.get_user(100)
     prof_html = format_profile(
@@ -448,45 +421,17 @@ async def test_enriched_profile_and_strategy_reality_check_with_and_without_oaut
             "app.telegram.features.coach.run_strategy_reality_check",
             AsyncMock(return_value="Strategy check complete!"),
         )
-        cb_reply = AsyncMock()
-        sent_bubbles: list[dict[str, Any]] = []
-        deleted_bubbles: list[dict[str, Any]] = []
-
-        async def fake_send_message(**kwargs: Any) -> SimpleNamespace:
-            sent_bubbles.append(kwargs)
-            return SimpleNamespace(message_id=701)
-
-        async def fake_delete_message(**kwargs: Any) -> None:
-            deleted_bubbles.append(kwargs)
-
-        cb_ctx = SimpleNamespace(
-            bot=SimpleNamespace(
-                send_message=fake_send_message,
-                delete_message=fake_delete_message,
-                send_chat_action=AsyncMock(),
-            ),
-            bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n},
+        cb_ctx = make_context(bot=bot, settings=settings, db=db, gh_client=gh_client, i18n=i18n)
+        cb_upd = make_callback_update("prof:strategy", user_id=100)
+        await handle_callback_query(cb_upd, cb_ctx)
+        assert len(bot.sent_messages) == 1
+        assert bot.sent_messages[0]["text"] == i18n.msg("strategy.running")
+        assert bot.sent_messages[0]["disable_notification"] is True
+        assert bot.deleted_messages == [
+            {"chat_id": 100, "message_id": bot.sent_messages[0]["message_id"]}
+        ]
+        cb_upd.callback_query.message.reply_text.assert_awaited_once_with(
+            "Strategy check complete!"
         )
-        await handle_callback_query(
-            SimpleNamespace(
-                effective_user=SimpleNamespace(id=100),
-                effective_chat=SimpleNamespace(id=100),
-                message=None,
-                callback_query=SimpleNamespace(
-                    data="prof:strategy",
-                    answer=AsyncMock(),
-                    message=SimpleNamespace(
-                        chat=SimpleNamespace(send_action=AsyncMock()),
-                        reply_text=cb_reply,
-                    ),
-                ),
-            ),
-            cb_ctx,
-        )
-        assert len(sent_bubbles) == 1
-        assert sent_bubbles[0]["text"] == i18n.msg("strategy.running")
-        assert sent_bubbles[0]["disable_notification"] is True
-        assert deleted_bubbles == [{"chat_id": 100, "message_id": 701}]
-        cb_reply.assert_awaited_once_with("Strategy check complete!")
     finally:
         await gh_client.close()

@@ -30,7 +30,6 @@ from app.ai.errors import AIErrorAction, AIErrorKind, classify_ai_error, format_
 from app.ai.factory import _should_fallback_on_exception
 from app.ai.models import IntentKind, IntentRoute, MealAnalysisResult
 from app.barcode import BarcodeLookupResult, BarcodeLookupStatus, BarcodeProduct
-from app.db import Database
 from app.google_health.models import WeeklyHealthSummary
 from app.i18n._common import (
     contains_telegram_html as _contains_telegram_html,
@@ -45,9 +44,12 @@ from app.telegram.handlers import handle_photo, handle_text
 from app.telegram.jobs import periodic_cleanup_job, weekly_summary_dispatcher_job
 from app.telegram.retry import RetryQueueService, RetryTaskStatus
 from tests.conftest import (
-    TEST_FERNET_KEY,
-    TEST_LLM_CONFIG,
+    RecordingBot,
+    make_callback_update,
+    make_context,
+    make_db,
     make_test_settings,
+    make_update,
 )
 from tests.conftest import make_sample_meal as _sample_meal
 from tests.conftest import make_test_jpeg_bytes as _make_jpeg_bytes
@@ -74,54 +76,23 @@ class FakeJobQueue:
         return job
 
 
-class FakeBot:
-    def __init__(self) -> None:
-        self.sent_messages: list[dict[str, Any]] = []
-        self.edited_messages: list[dict[str, Any]] = []
-        self.deleted_messages: list[dict[str, Any]] = []
-        self.chat_actions: list[dict[str, Any]] = []
-        self._next_id = 1000
-
-    async def send_message(self, **kwargs: Any) -> SimpleNamespace:
-        self._next_id += 1
-        rec = {"message_id": self._next_id, **kwargs}
-        self.sent_messages.append(rec)
-        return SimpleNamespace(message_id=self._next_id)
-
-    async def edit_message_text(self, **kwargs: Any) -> None:
-        self.edited_messages.append(kwargs)
-
-    async def delete_message(self, **kwargs: Any) -> None:
-        self.deleted_messages.append(kwargs)
-
-    async def send_chat_action(self, **kwargs: Any) -> None:
-        self.chat_actions.append(kwargs)
-
-
 @pytest.fixture
-async def env_bundle(tmp_path: Path):
+async def env_bundle(tmp_path: Path, i18n: I18nService, bot: RecordingBot):
     settings = make_test_settings(
-        tmp_path,
-        telegram_bot_token="123:test",
-        admin_telegram_user_id=555,
-        database_path=tmp_path / "test.db",
-        i18n_locales_dir=tmp_path / "i18n" / "locales",
+        tmp_path, telegram_bot_token="123:test", admin_telegram_user_id=555
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(555)
-    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_locales_dir)
-    bot, job_queue, gh_client = FakeBot(), FakeJobQueue(), SimpleNamespace()
+    db = await make_db(tmp_path, admin_id=555, with_llm=True)
+    job_queue, gh_client = FakeJobQueue(), SimpleNamespace()
     retry_queue = RetryQueueService(rng=random.Random(42))
-    bot_data = {
-        "settings": settings,
-        "db": db,
-        "i18n": i18n,
-        "gh_client": gh_client,
-        "retry_queue": retry_queue,
-    }
-    ctx = SimpleNamespace(bot_data=bot_data, bot=bot, job_queue=job_queue, args=[])
+    ctx = make_context(
+        bot=bot,
+        job_queue=job_queue,
+        settings=settings,
+        db=db,
+        i18n=i18n,
+        gh_client=gh_client,
+        retry_queue=retry_queue,
+    )
     return SimpleNamespace(
         settings=settings,
         db=db,
@@ -135,17 +106,7 @@ async def env_bundle(tmp_path: Path):
 
 
 def _text_update(text: str, user_id: int = 555, message_id: int = 10) -> SimpleNamespace:
-    return SimpleNamespace(
-        effective_user=SimpleNamespace(id=user_id),
-        effective_chat=SimpleNamespace(id=user_id),
-        message=SimpleNamespace(
-            text=text,
-            message_id=message_id,
-            chat=SimpleNamespace(send_action=AsyncMock()),
-            reply_text=AsyncMock(),
-            reply_html=AsyncMock(),
-        ),
-    )
+    return make_update(text, user_id=user_id, message_id=message_id)
 
 
 def test_classify_ai_error_and_delay_labels() -> None:
@@ -294,17 +255,11 @@ async def test_photo_expire_previous_false_and_barcode_scaling_retry(
     )
     monkeypatch.setattr("app.telegram.features.meals.analyze_new_meal", analyze_mock)
 
-    photo_update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=555),
-        effective_chat=SimpleNamespace(id=555),
-        message=SimpleNamespace(
-            photo=[SimpleNamespace(get_file=AsyncMock(return_value=tg_file))],
-            caption="Lunch plate",
-            message_id=91,
-            chat=SimpleNamespace(send_action=AsyncMock()),
-            reply_text=AsyncMock(),
-            reply_html=AsyncMock(),
-        ),
+    photo_update = make_update(
+        user_id=555,
+        photo=[SimpleNamespace(get_file=AsyncMock(return_value=tg_file))],
+        caption="Lunch plate",
+        message_id=91,
     )
     await handle_photo(photo_update, env_bundle.ctx)
 
@@ -343,17 +298,11 @@ async def test_photo_expire_previous_false_and_barcode_scaling_retry(
     )
     monkeypatch.setattr("app.telegram.features.barcode.fetch_openfoodfacts_product", off_spy)
 
-    barcode_update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=555),
-        effective_chat=SimpleNamespace(id=555),
-        message=SimpleNamespace(
-            photo=[SimpleNamespace(get_file=AsyncMock(return_value=tg_file))],
-            caption="/barcode half pot",
-            message_id=95,
-            chat=SimpleNamespace(send_action=AsyncMock()),
-            reply_text=AsyncMock(),
-            reply_html=AsyncMock(),
-        ),
+    barcode_update = make_update(
+        user_id=555,
+        photo=[SimpleNamespace(get_file=AsyncMock(return_value=tg_file))],
+        caption="/barcode half pot",
+        message_id=95,
     )
     await handle_photo(barcode_update, env_bundle.ctx)
     await env_bundle.job_queue.jobs[1].callback(env_bundle.ctx)
@@ -413,16 +362,7 @@ async def test_quota_manual_retry_callback_and_exhaustion(
     task = env_bundle.retry_queue.get_task(task_id)
     assert task is not None and task.status == RetryTaskStatus.AWAITING_MANUAL
 
-    cb_query = SimpleNamespace(
-        data=retry_cb,
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-        message=SimpleNamespace(reply_text=AsyncMock()),
-    )
-    await handle_callback_query(
-        SimpleNamespace(callback_query=cb_query, effective_user=SimpleNamespace(id=555)),
-        env_bundle.ctx,
-    )
+    await handle_callback_query(make_callback_update(retry_cb, user_id=555), env_bundle.ctx)
     assert task.status == RetryTaskStatus.PENDING
 
     for _ in range(5):
@@ -431,19 +371,16 @@ async def test_quota_manual_retry_callback_and_exhaustion(
         await env_bundle.job_queue.jobs[-1].callback(env_bundle.ctx)
     assert task.status == RetryTaskStatus.AWAITING_MANUAL
 
-    cancel_q = SimpleNamespace(
-        data=f"cancel_retry:{task_id}",
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-        message=SimpleNamespace(reply_text=AsyncMock()),
-    )
+    cancel_edit = AsyncMock()
     await handle_callback_query(
-        SimpleNamespace(callback_query=cancel_q, effective_user=SimpleNamespace(id=555)),
+        make_callback_update(
+            f"cancel_retry:{task_id}",
+            user_id=555,
+            edit_message_text=cancel_edit,
+        ),
         env_bundle.ctx,
     )
-    cancel_q.edit_message_text.assert_awaited_once_with(
-        text=env_bundle.i18n.msg("ai_retry.cancelled")
-    )
+    cancel_edit.assert_awaited_once_with(text=env_bundle.i18n.msg("ai_retry.cancelled"))
     assert env_bundle.retry_queue.get_task(task_id) is None
 
 
@@ -698,15 +635,10 @@ async def test_retry_now_blocks_idor_and_ignores_in_progress_double_tap(
 
     # 1. IDOR: user 999 cannot trigger user 555's task
     attacker_edit = AsyncMock()
-    attacker_update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=999),
-        callback_query=SimpleNamespace(
-            data=f"retry_now:{task_id}",
-            answer=AsyncMock(),
-            edit_message_text=attacker_edit,
-        ),
+    await handle_callback_query(
+        make_callback_update(f"retry_now:{task_id}", user_id=999, edit_message_text=attacker_edit),
+        ctx,
     )
-    await handle_callback_query(attacker_update, ctx)
     attacker_edit.assert_not_awaited()
     assert env_bundle.retry_queue.get_task(task_id).status == RetryTaskStatus.AWAITING_MANUAL
 
@@ -714,15 +646,10 @@ async def test_retry_now_blocks_idor_and_ignores_in_progress_double_tap(
     task = env_bundle.retry_queue.get_task(task_id)
     task.status = RetryTaskStatus.PROCESSING
     owner_edit = AsyncMock()
-    owner_update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=555),
-        callback_query=SimpleNamespace(
-            data=f"retry_now:{task_id}",
-            answer=AsyncMock(),
-            edit_message_text=owner_edit,
-        ),
+    await handle_callback_query(
+        make_callback_update(f"retry_now:{task_id}", user_id=555, edit_message_text=owner_edit),
+        ctx,
     )
-    await handle_callback_query(owner_update, ctx)
     owner_edit.assert_not_awaited()
 
 

@@ -32,7 +32,6 @@ from app.barcode.decoder import (
     decode_barcode_async,
     decode_barcode_from_image,
 )
-from app.db import Database
 from app.google_health.models import MealType
 from app.i18n._common import is_valid_telegram_html as _is_valid_telegram_html
 from app.i18n.service import I18nService
@@ -40,7 +39,13 @@ from app.i18n.validation import validate_catalog
 from app.telegram.chunking import html_to_plain_text
 from app.telegram.features.barcode import cmd_barcode, handle_image_document
 from app.telegram.handlers import handle_photo
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
+from tests.conftest import (
+    TEST_LLM_CONFIG,
+    make_context,
+    make_db,
+    make_test_settings,
+    make_update,
+)
 
 
 def _make_ean13_png_bytes(code: str = "7891000100103") -> bytes:
@@ -411,26 +416,18 @@ def test_barcode_to_float_rejects_non_finite_and_oversized_image() -> None:
 async def test_barcode_handlers_unauthorized_and_zero_llm_caption_flow(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    i18n: I18nService,
 ) -> None:
     """Photo with /barcode caption decodes locally, skips LLM and disk cache, and opens draft."""
     settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(555)
-    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_locales_dir)
+    db = await make_db(tmp_path, admin_id=555, with_llm=True)
 
-    bot_data: dict[str, Any] = {"settings": settings, "db": db, "i18n": i18n}
-    ctx = SimpleNamespace(bot_data=bot_data, args=[])
+    ctx = make_context(settings=settings, db=db, i18n=i18n)
 
     # Unauthorized user is ignored
-    unauth_reply = AsyncMock()
-    unauth_update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=999),
-        message=SimpleNamespace(reply_text=unauth_reply),
-    )
+    unauth_update = make_update(user_id=999)
     await cmd_barcode(unauth_update, ctx)
-    unauth_reply.assert_not_awaited()
+    unauth_update.message.reply_text.assert_not_awaited()
 
     # Authorized photo with /barcode caption -> 0 LLM calls
     png_bytes = _make_ean13_png_bytes("7891000100103")
@@ -451,16 +448,11 @@ async def test_barcode_handlers_unauthorized_and_zero_llm_caption_flow(
 
     tg_file = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(png_bytes)))
     reply_html = AsyncMock(return_value=SimpleNamespace(message_id=42))
-    update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=555),
-        effective_chat=SimpleNamespace(id=555),
-        message=SimpleNamespace(
-            photo=[SimpleNamespace(get_file=AsyncMock(return_value=tg_file))],
-            caption="/barcode",
-            chat=SimpleNamespace(send_action=AsyncMock()),
-            reply_html=reply_html,
-            reply_text=AsyncMock(),
-        ),
+    update = make_update(
+        user_id=555,
+        photo=[SimpleNamespace(get_file=AsyncMock(return_value=tg_file))],
+        caption="/barcode",
+        reply_html=reply_html,
     )
 
     await handle_photo(update, ctx)
@@ -477,26 +469,16 @@ async def test_barcode_handlers_unauthorized_and_zero_llm_caption_flow(
 async def test_barcode_two_step_with_consumption_text_and_image_document(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    i18n: I18nService,
 ) -> None:
     """Two-step /barcode + text passes text-only context (image_bytes=None) and clears pending."""
     settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(555)
-    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_locales_dir)
+    db = await make_db(tmp_path, admin_id=555, with_llm=True)
 
-    bot_data: dict[str, Any] = {"settings": settings, "db": db, "i18n": i18n}
-    ctx = SimpleNamespace(bot_data=bot_data, args=["ate", "half"])
+    ctx = make_context(settings=settings, db=db, i18n=i18n, args=["ate", "half"])
 
-    await cmd_barcode(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=555),
-            message=SimpleNamespace(reply_text=AsyncMock()),
-        ),
-        ctx,
-    )
-    assert 555 in bot_data["barcode_pending"]
+    await cmd_barcode(make_update(user_id=555), ctx)
+    assert 555 in ctx.bot_data["barcode_pending"]
 
     png_bytes = _make_ean13_png_bytes("7891000100103")
     monkeypatch.setattr(
@@ -523,21 +505,16 @@ async def test_barcode_two_step_with_consumption_text_and_image_document(
     monkeypatch.setattr("app.telegram.features.meals.analyze_new_meal", analyze_mock)
 
     tg_file = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(png_bytes)))
-    doc_update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=555),
-        effective_chat=SimpleNamespace(id=555),
-        message=SimpleNamespace(
-            document=SimpleNamespace(get_file=AsyncMock(return_value=tg_file)),
-            caption="of the pot",
-            chat=SimpleNamespace(send_action=AsyncMock()),
-            reply_html=AsyncMock(return_value=SimpleNamespace(message_id=77)),
-            reply_text=AsyncMock(),
-        ),
+    doc_update = make_update(
+        user_id=555,
+        document=SimpleNamespace(get_file=AsyncMock(return_value=tg_file)),
+        caption="of the pot",
+        reply_html=AsyncMock(return_value=SimpleNamespace(message_id=77)),
     )
 
     await handle_image_document(doc_update, ctx)
 
-    assert 555 not in bot_data["barcode_pending"]
+    assert 555 not in ctx.bot_data["barcode_pending"]
     analyze_mock.assert_awaited_once()
     call_kwargs = analyze_mock.call_args.kwargs
     assert call_kwargs["image_bytes"] is None
@@ -549,17 +526,13 @@ async def test_barcode_two_step_with_consumption_text_and_image_document(
 async def test_barcode_error_branches_and_expired_pending_fallback(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    i18n: I18nService,
 ) -> None:
     """Verify decode_failed, not_found, incomplete_nutrition, api_error, and expired pending fallback."""
     settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(555)
-    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_locales_dir)
+    db = await make_db(tmp_path, admin_id=555, with_llm=True)
 
-    bot_data: dict[str, Any] = {"settings": settings, "db": db, "i18n": i18n}
-    ctx = SimpleNamespace(bot_data=bot_data)
+    ctx = make_context(settings=settings, db=db, i18n=i18n)
 
     # 1. Decode failure on blank PNG -> 0 LLM calls
     analyze_spy = AsyncMock(
@@ -577,22 +550,16 @@ async def test_barcode_error_branches_and_expired_pending_fallback(
     blank_file = SimpleNamespace(
         download_as_bytearray=AsyncMock(return_value=bytearray(_make_blank_png_bytes()))
     )
-    reply_text = AsyncMock()
     reply_html = AsyncMock(return_value=SimpleNamespace(message_id=90))
-    blank_update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=555),
-        effective_chat=SimpleNamespace(id=555),
-        message=SimpleNamespace(
-            photo=[SimpleNamespace(get_file=AsyncMock(return_value=blank_file))],
-            caption="/barcode",
-            chat=SimpleNamespace(send_action=AsyncMock()),
-            reply_text=reply_text,
-            reply_html=reply_html,
-        ),
+    blank_update = make_update(
+        user_id=555,
+        photo=[SimpleNamespace(get_file=AsyncMock(return_value=blank_file))],
+        caption="/barcode",
+        reply_html=reply_html,
     )
     await handle_photo(blank_update, ctx)
-    reply_text.assert_awaited_once()
-    assert "Could not read a barcode" in reply_text.call_args.args[0]
+    blank_update.message.reply_text.assert_awaited_once()
+    assert "Could not read a barcode" in blank_update.message.reply_text.call_args.args[0]
     analyze_spy.assert_not_awaited()
 
     # 2. NOT_FOUND / INCOMPLETE_NUTRITION / API_ERROR
@@ -615,38 +582,25 @@ async def test_barcode_error_branches_and_expired_pending_fallback(
                 )
             ),
         )
-        r_text = AsyncMock()
-        r_html = AsyncMock()
-        u = SimpleNamespace(
-            effective_user=SimpleNamespace(id=555),
-            effective_chat=SimpleNamespace(id=555),
-            message=SimpleNamespace(
-                photo=[SimpleNamespace(get_file=AsyncMock(return_value=png_file))],
-                caption="/barcode",
-                chat=SimpleNamespace(send_action=AsyncMock()),
-                reply_text=r_text,
-                reply_html=r_html,
-            ),
+        u = make_update(
+            user_id=555,
+            photo=[SimpleNamespace(get_file=AsyncMock(return_value=png_file))],
+            caption="/barcode",
         )
         await handle_photo(u, ctx)
         if expect_html:
-            r_html.assert_awaited_once()
-            assert "world.openfoodfacts.org" in r_html.call_args.args[0]
+            u.message.reply_html.assert_awaited_once()
+            assert "world.openfoodfacts.org" in u.message.reply_html.call_args.args[0]
         else:
-            r_text.assert_awaited_once()
+            u.message.reply_text.assert_awaited_once()
 
     # 3. Expired pending entry falls back to normal meal-photo flow
-    bot_data["barcode_pending"] = {555: (datetime.now(UTC) - timedelta(minutes=1), "")}
-    normal_update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=555),
-        effective_chat=SimpleNamespace(id=555),
-        message=SimpleNamespace(
-            photo=[SimpleNamespace(get_file=AsyncMock(return_value=blank_file))],
-            caption="my lunch",
-            chat=SimpleNamespace(send_action=AsyncMock()),
-            reply_text=AsyncMock(),
-            reply_html=reply_html,
-        ),
+    ctx.bot_data["barcode_pending"] = {555: (datetime.now(UTC) - timedelta(minutes=1), "")}
+    normal_update = make_update(
+        user_id=555,
+        photo=[SimpleNamespace(get_file=AsyncMock(return_value=blank_file))],
+        caption="my lunch",
+        reply_html=reply_html,
     )
     await handle_photo(normal_update, ctx)
     analyze_spy.assert_awaited_once()
@@ -732,14 +686,11 @@ def test_telegram_html_validation_and_catalog_fallback(tmp_path: Path) -> None:
 async def test_barcode_reply_html_safe_falls_back_to_plain_text_on_bad_request(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    i18n: I18nService,
 ) -> None:
     """Fall back to plain text preserving URLs when Telegram rejects malformed HTML."""
     settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(555)
-    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_locales_dir)
+    db = await make_db(tmp_path, admin_id=555, with_llm=True)
 
     monkeypatch.setattr(
         "app.telegram.features.barcode.fetch_openfoodfacts_product",
@@ -758,25 +709,19 @@ async def test_barcode_reply_html_safe_falls_back_to_plain_text_on_bad_request(
     reply_html = AsyncMock(
         side_effect=BadRequest("Can't parse entities: unexpected end of name token")
     )
-    reply_text = AsyncMock()
-    update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=555),
-        effective_chat=SimpleNamespace(id=555),
-        message=SimpleNamespace(
-            photo=[SimpleNamespace(get_file=AsyncMock(return_value=png_file))],
-            caption="/barcode",
-            chat=SimpleNamespace(send_action=AsyncMock()),
-            reply_html=reply_html,
-            reply_text=reply_text,
-        ),
+    update = make_update(
+        user_id=555,
+        photo=[SimpleNamespace(get_file=AsyncMock(return_value=png_file))],
+        caption="/barcode",
+        reply_html=reply_html,
     )
-    ctx = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
+    ctx = make_context(settings=settings, db=db, i18n=i18n)
 
     await handle_photo(update, ctx)
 
     reply_html.assert_awaited_once()
-    reply_text.assert_awaited_once()
-    plain_msg = reply_text.call_args.args[0]
+    update.message.reply_text.assert_awaited_once()
+    plain_msg = update.message.reply_text.call_args.args[0]
     assert "7891000100103" in plain_msg
     assert "https://world.openfoodfacts.org/product/7891000100103" in plain_msg
     assert "https://world.openfoodfacts.org/contribute" in plain_msg
@@ -786,14 +731,11 @@ async def test_barcode_reply_html_safe_falls_back_to_plain_text_on_bad_request(
 async def test_localized_barcode_pt_br_replies_and_found_preview(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    i18n: I18nService,
 ) -> None:
     """Verify pt-BR localized /barcode replies for NOT_FOUND, INCOMPLETE_NUTRITION, and FOUND."""
     settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(555)
-    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_locales_dir)
+    db = await make_db(tmp_path, admin_id=555, with_llm=True)
 
     pt_buttons = {k: f"[pt-BR] {v}" for k, v in i18n._base_buttons.items()}
     pt_commands = {k: f"[pt-BR] {v}" for k, v in i18n._base_commands.items()}
@@ -847,7 +789,7 @@ async def test_localized_barcode_pt_br_replies_and_found_preview(
             return_value=bytearray(_make_ean13_png_bytes("7891000100103"))
         )
     )
-    ctx = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
+    ctx = make_context(settings=settings, db=db, i18n=i18n)
 
     # 1. NOT_FOUND in pt-BR
     not_found_fetch = AsyncMock(
@@ -861,16 +803,11 @@ async def test_localized_barcode_pt_br_replies_and_found_preview(
         "app.telegram.features.barcode.fetch_openfoodfacts_product", not_found_fetch
     )
     reply_html = AsyncMock(return_value=SimpleNamespace(message_id=10))
-    update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=555),
-        effective_chat=SimpleNamespace(id=555),
-        message=SimpleNamespace(
-            photo=[SimpleNamespace(get_file=AsyncMock(return_value=png_file))],
-            caption="/barcode",
-            chat=SimpleNamespace(send_action=AsyncMock()),
-            reply_html=reply_html,
-            reply_text=AsyncMock(),
-        ),
+    update = make_update(
+        user_id=555,
+        photo=[SimpleNamespace(get_file=AsyncMock(return_value=png_file))],
+        caption="/barcode",
+        reply_html=reply_html,
     )
     await handle_photo(update, ctx)
     assert not_found_fetch.await_args.kwargs["fallback_product_name"] == "Produto 7891000100103"
@@ -930,54 +867,38 @@ async def test_localized_barcode_pt_br_replies_and_found_preview(
 
 
 @pytest.mark.asyncio
-async def test_cancel_clears_barcode_pending(tmp_path: Path) -> None:
+async def test_cancel_clears_barcode_pending(tmp_path: Path, i18n: I18nService) -> None:
     """/cancel clears an active barcode_pending state."""
     from app.telegram.features.barcode import cmd_barcode
     from app.telegram.handlers import cmd_cancel
 
     settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(555)
+    db = await make_db(tmp_path, admin_id=555)
     await db.update_user_locale(
         555, language_code="en-US", language_name="English", iana_timezone="UTC"
     )
-    i18n = I18nService(settings.i18n_locales_dir)
-    bot_data: dict[str, Any] = {"settings": settings, "db": db, "i18n": i18n}
-    ctx = SimpleNamespace(bot_data=bot_data, args=["half"])
-    update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=555),
-        message=SimpleNamespace(reply_text=AsyncMock()),
-    )
-    await cmd_barcode(update, ctx)
-    assert 555 in bot_data["barcode_pending"]
+    ctx = make_context(settings=settings, db=db, i18n=i18n, args=["half"])
+    await cmd_barcode(make_update(user_id=555), ctx)
+    assert 555 in ctx.bot_data["barcode_pending"]
 
-    cancel_reply = AsyncMock()
-    await cmd_cancel(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=555),
-            message=SimpleNamespace(reply_text=cancel_reply),
-        ),
-        ctx,
-    )
-    assert 555 not in bot_data["barcode_pending"]
-    cancel_reply.assert_awaited_once()
-    assert "cancel" in cancel_reply.await_args.args[0].lower()
+    cancel_upd = make_update(user_id=555)
+    await cmd_cancel(cancel_upd, ctx)
+    assert 555 not in ctx.bot_data["barcode_pending"]
+    cancel_upd.message.reply_text.assert_awaited_once()
+    assert "cancel" in cancel_upd.message.reply_text.await_args.args[0].lower()
 
 
 @pytest.mark.asyncio
 async def test_barcode_photo_forwards_shared_off_http_client_and_main_closes_it(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    i18n: I18nService,
 ) -> None:
     """barcode.py forwards bot_data['off_http_client'] and main.run() closes it on shutdown."""
     import app.main as main_module
 
     settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(555)
-    i18n = I18nService(settings.i18n_locales_dir)
+    db = await make_db(tmp_path, admin_id=555)
 
     shared_client = SimpleNamespace(aclose=AsyncMock())
     fetch_spy = AsyncMock(
@@ -994,25 +915,12 @@ async def test_barcode_photo_forwards_shared_off_http_client_and_main_closes_it(
             return_value=bytearray(_make_ean13_png_bytes("7891000100103"))
         )
     )
-    update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=555),
-        effective_chat=SimpleNamespace(id=555),
-        message=SimpleNamespace(
-            photo=[SimpleNamespace(get_file=AsyncMock(return_value=tg_file))],
-            caption="/barcode",
-            chat=SimpleNamespace(send_action=AsyncMock()),
-            reply_html=AsyncMock(),
-            reply_text=AsyncMock(),
-        ),
+    update = make_update(
+        user_id=555,
+        photo=[SimpleNamespace(get_file=AsyncMock(return_value=tg_file))],
+        caption="/barcode",
     )
-    ctx = SimpleNamespace(
-        bot_data={
-            "settings": settings,
-            "db": db,
-            "i18n": i18n,
-            "off_http_client": shared_client,
-        }
-    )
+    ctx = make_context(settings=settings, db=db, i18n=i18n, off_http_client=shared_client)
     await handle_photo(update, ctx)
     assert fetch_spy.await_args.kwargs["http_client"] is shared_client
 

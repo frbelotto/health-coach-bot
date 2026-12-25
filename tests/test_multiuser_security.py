@@ -14,6 +14,7 @@ from telegram.ext import ApplicationHandlerStop
 
 import app.main as main_module
 from app.ai.factory import build_model
+from app.config import Settings
 from app.db import Database, hash_invite_token
 from app.i18n.service import I18nService, normalize_language_code
 from app.llm_types import AllowedProvider, KeyValidationStatus, UserLLMConfig
@@ -27,18 +28,16 @@ from app.telegram.features.profile import cmd_profile
 from app.telegram.formatters import format_profile
 from app.telegram.handlers import handle_text
 from app.telegram.state import get_or_create_onboarding_state as get_user_onboarding_state
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
-
-
-def _make_bot_mock() -> SimpleNamespace:
-    return SimpleNamespace(
-        username="health_coach_sec_bot",
-        send_message=AsyncMock(),
-        set_my_commands=AsyncMock(),
-        delete_my_commands=AsyncMock(),
-        get_me=AsyncMock(return_value=SimpleNamespace(username="health_coach_sec_bot")),
-    )
-
+from tests.conftest import (
+    TEST_FERNET_KEY,
+    TEST_LLM_CONFIG,
+    RecordingBot,
+    make_callback_update,
+    make_context,
+    make_db,
+    make_test_settings,
+    make_update,
+)
 
 # ------------------------------------------------------------------
 # 1. Mandatory Encryption & Credential At-Rest Hygiene
@@ -105,27 +104,21 @@ async def test_oauth_tokens_never_stored_in_plaintext(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_stranger_is_silently_rejected_across_all_surfaces(tmp_path: Path) -> None:
-    settings = make_test_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-
-    i18n = I18nService(settings.i18n_locales_dir)
-    bot = _make_bot_mock()
+async def test_stranger_is_silently_rejected_across_all_surfaces(
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
+    bot: RecordingBot,
+) -> None:
     bot_data = {"settings": settings, "db": db, "i18n": i18n, "gh_client": SimpleNamespace()}
 
-    stranger = SimpleNamespace(id=999999, username="attacker", first_name="Evil", last_name=None)
-    reply_text = AsyncMock()
-    reply_html = AsyncMock()
-    msg = SimpleNamespace(
-        text="hello",
-        reply_text=reply_text,
-        reply_html=reply_html,
-        chat=SimpleNamespace(send_action=AsyncMock()),
+    stranger_update = make_update(
+        "hello",
+        user_id=999999,
+        username="attacker",
+        first_name="Evil",
     )
-    stranger_update = SimpleNamespace(effective_user=stranger, message=msg)
-    ctx = SimpleNamespace(bot=bot, bot_data=bot_data, args=[])
+    ctx = make_context(bot=bot, bot_data=bot_data)
 
     await cmd_start(stranger_update, ctx)
     await cmd_today(stranger_update, ctx)
@@ -133,10 +126,10 @@ async def test_stranger_is_silently_rejected_across_all_surfaces(tmp_path: Path)
     await handle_text(stranger_update, ctx)
     await cmd_invite(stranger_update, ctx)
     await cmd_users(stranger_update, ctx)
-    await cmd_revoke(stranger_update, SimpleNamespace(bot=bot, bot_data=bot_data, args=["100"]))
+    await cmd_revoke(stranger_update, make_context(bot=bot, bot_data=bot_data, args=["100"]))
 
-    reply_text.assert_not_awaited()
-    reply_html.assert_not_awaited()
+    stranger_update.message.reply_text.assert_not_awaited()
+    stranger_update.message.reply_html.assert_not_awaited()
     assert await db.get_user(999999) is None
 
     # Callback query returns unauthorized alert and mutates nothing
@@ -147,77 +140,58 @@ async def test_stranger_is_silently_rejected_across_all_surfaces(tmp_path: Path)
         draft_json="{}",
         message_history_json="[]",
     )
-    cb_answer = AsyncMock()
-    cb_edit = AsyncMock()
-    cb_update = SimpleNamespace(
-        effective_user=stranger,
-        callback_query=SimpleNamespace(
-            data=f"cancel:{draft.id}",
-            answer=cb_answer,
-            edit_message_text=cb_edit,
-            message=SimpleNamespace(reply_text=AsyncMock()),
-        ),
+    cb_update = make_callback_update(
+        f"cancel:{draft.id}",
+        user_id=999999,
+        username="attacker",
+        first_name="Evil",
     )
     await handle_callback_query(cb_update, ctx)
-    cb_answer.assert_awaited_once()
-    assert cb_answer.await_args.kwargs.get("show_alert") is True
-    cb_edit.assert_not_awaited()
+    cb_update.callback_query.answer.assert_awaited_once()
+    assert cb_update.callback_query.answer.await_args.kwargs.get("show_alert") is True
+    cb_update.callback_query.edit_message_text.assert_not_awaited()
     assert (await db.get_meal_draft(draft.id)).status == "active"  # type: ignore[union-attr]
 
 
 @pytest.mark.asyncio
-async def test_member_cannot_escalate_to_admin_commands(tmp_path: Path) -> None:
-    settings = make_test_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
+async def test_member_cannot_escalate_to_admin_commands(
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
+    bot: RecordingBot,
+) -> None:
     raw_token, _ = await db.create_invite_token(created_by=100, ttl_days=7)
     await db.redeem_invite_token(raw_token, telegram_user_id=202, username="member")
 
-    i18n = I18nService(settings.i18n_locales_dir)
-    bot = _make_bot_mock()
     bot_data = {"settings": settings, "db": db, "i18n": i18n}
+    member_update = make_update(user_id=202, username="member", first_name="M")
 
-    member_reply_html = AsyncMock()
-    member_reply_text = AsyncMock()
-    member_update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=202, username="member", first_name="M", last_name=None),
-        message=SimpleNamespace(reply_html=member_reply_html, reply_text=member_reply_text),
-    )
+    await cmd_invite(member_update, make_context(bot=bot, bot_data=bot_data, args=["hack"]))
+    await cmd_users(member_update, make_context(bot=bot, bot_data=bot_data))
+    await cmd_revoke(member_update, make_context(bot=bot, bot_data=bot_data, args=["100"]))
 
-    await cmd_invite(member_update, SimpleNamespace(bot=bot, bot_data=bot_data, args=["hack"]))
-    await cmd_users(member_update, SimpleNamespace(bot=bot, bot_data=bot_data, args=[]))
-    await cmd_revoke(member_update, SimpleNamespace(bot=bot, bot_data=bot_data, args=["100"]))
-
-    member_reply_html.assert_not_awaited()
-    member_reply_text.assert_not_awaited()
+    member_update.message.reply_html.assert_not_awaited()
+    member_update.message.reply_text.assert_not_awaited()
     assert await db.count_pending_invites() == 0
     assert await db.get_user(100) is not None
 
 
 @pytest.mark.asyncio
-async def test_admin_cannot_self_revoke(tmp_path: Path) -> None:
-    settings = make_test_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-
-    i18n = I18nService(settings.i18n_locales_dir)
-    reply_text = AsyncMock()
-    admin_update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=100),
-        message=SimpleNamespace(reply_text=reply_text, reply_html=AsyncMock()),
-    )
+async def test_admin_cannot_self_revoke(
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
+) -> None:
+    admin_update = make_update(user_id=100)
     await cmd_revoke(
         admin_update,
-        SimpleNamespace(
-            bot=_make_bot_mock(),
-            bot_data={"settings": settings, "db": db, "i18n": i18n},
-            args=["100"],
-        ),
+        make_context(settings=settings, db=db, i18n=i18n, args=["100"]),
     )
-    reply_text.assert_awaited_once()
-    assert "cannot revoke the administrator" in reply_text.await_args.args[0].lower()
+    admin_update.message.reply_text.assert_awaited_once()
+    assert (
+        "cannot revoke the administrator"
+        in admin_update.message.reply_text.await_args.args[0].lower()
+    )
     assert await db.get_user(100) is not None
 
 
@@ -228,12 +202,11 @@ async def test_admin_cannot_self_revoke(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_invite_token_stores_only_sha256_hash_and_uniform_error_oracle(
-    tmp_path: Path,
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
+    bot: RecordingBot,
 ) -> None:
-    settings = make_test_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
     raw_token, _inv = await db.create_invite_token(created_by=100, label="Friend", ttl_days=7)
 
     # Raw token must NEVER appear in SQLite
@@ -245,22 +218,12 @@ async def test_invite_token_stores_only_sha256_hash_and_uniform_error_oracle(
     assert len(stored_hashes[0]) == 64
 
     # Uniform error responses for forged, used, and expired tokens (anti-oracle)
-    i18n = I18nService(settings.i18n_locales_dir)
-    bot = _make_bot_mock()
     bot_data = {"settings": settings, "db": db, "i18n": i18n}
 
     async def _try_redeem(uid: int, tok: str) -> str:
-        r_text = AsyncMock()
-        upd = SimpleNamespace(
-            effective_user=SimpleNamespace(
-                id=uid, username=f"u{uid}", first_name="U", last_name=None
-            ),
-            message=SimpleNamespace(
-                text=f"/start inv_{tok}", reply_text=r_text, reply_html=AsyncMock()
-            ),
-        )
-        await cmd_start(upd, SimpleNamespace(bot=bot, bot_data=bot_data, args=[f"inv_{tok}"]))
-        return str(r_text.await_args.args[0])
+        upd = make_update(f"/start inv_{tok}", user_id=uid, username=f"u{uid}", first_name="U")
+        await cmd_start(upd, make_context(bot=bot, bot_data=bot_data, args=[f"inv_{tok}"]))
+        return str(upd.message.reply_text.await_args.args[0])
 
     forged_msg = await _try_redeem(501, "forged-random-token")
 
@@ -312,18 +275,9 @@ async def test_concurrent_invite_redemption_race_and_capacity_cap(tmp_path: Path
 
     # /invite refuses generation when capacity is full
     i18n = I18nService(settings.i18n_locales_dir)
-    reply_html = AsyncMock()
-    admin_update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=100),
-        message=SimpleNamespace(reply_html=reply_html, reply_text=AsyncMock()),
-    )
-    await cmd_invite(
-        admin_update,
-        SimpleNamespace(
-            bot=_make_bot_mock(), bot_data={"settings": settings, "db": db, "i18n": i18n}, args=[]
-        ),
-    )
-    assert "limit reached (3/3)" in reply_html.await_args.args[0].lower()
+    admin_update = make_update(user_id=100)
+    await cmd_invite(admin_update, make_context(settings=settings, db=db, i18n=i18n))
+    assert "limit reached (3/3)" in admin_update.message.reply_html.await_args.args[0].lower()
 
 
 @pytest.mark.asyncio
@@ -396,25 +350,14 @@ async def test_cascade_purge_and_cross_tenant_idor_protection(tmp_path: Path) ->
         create_hydration_log=AsyncMock(),
         batch_delete=AsyncMock(),
     )
-    idor_ctx = SimpleNamespace(
-        bot_data={"settings": settings, "db": db, "gh_client": gh_mock, "i18n": i18n}
-    )
+    idor_ctx = make_context(settings=settings, db=db, gh_client=gh_mock, i18n=i18n)
     for cb_data in (
         f"toggle:{draft_a.id}",
         f"save:{draft_a.id}",
         f"cancel:{draft_a.id}",
         f"undo:{entry_a.id}",
     ):
-        idor_update = SimpleNamespace(
-            effective_user=SimpleNamespace(id=202),
-            callback_query=SimpleNamespace(
-                data=cb_data,
-                answer=AsyncMock(),
-                edit_message_text=AsyncMock(),
-                message=SimpleNamespace(reply_text=AsyncMock()),
-            ),
-        )
-        await handle_callback_query(idor_update, idor_ctx)
+        await handle_callback_query(make_callback_update(cb_data, user_id=202), idor_ctx)
 
     gh_mock.create_nutrition_log.assert_not_awaited()
     gh_mock.create_hydration_log.assert_not_awaited()
@@ -443,37 +386,31 @@ async def test_cascade_purge_and_cross_tenant_idor_protection(tmp_path: Path) ->
     blocked_reply = AsyncMock()
     with pytest.raises(ApplicationHandlerStop):
         await handle_onboarding_message(
-            SimpleNamespace(
-                effective_user=SimpleNamespace(id=201),
-                message=SimpleNamespace(
-                    text="hi", reply_html=blocked_reply, reply_text=blocked_reply
-                ),
-            ),
-            SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n}),
+            make_update("hi", user_id=201, reply_html=blocked_reply, reply_text=blocked_reply),
+            make_context(settings=settings, db=db, i18n=i18n),
         )
     blocked_reply.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_html_xss_escaping_in_invite_users_and_admin_notifications(tmp_path: Path) -> None:
-    settings = make_test_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
+async def test_html_xss_escaping_in_invite_users_and_admin_notifications(
+    tmp_path: Path,
+    settings: Settings,
+    i18n: I18nService,
+    bot: RecordingBot,
+) -> None:
+    db = await make_db(tmp_path, admin_id=None)
     await db.ensure_admin_user(100, username="admin", display_name="Admin")
 
-    i18n = I18nService(settings.i18n_locales_dir)
-    bot = _make_bot_mock()
     bot_data = {"settings": settings, "db": db, "i18n": i18n}
 
     # Malicious invite label
-    inv_reply = AsyncMock()
+    inv_update = make_update(user_id=100)
     await cmd_invite(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(reply_html=inv_reply, reply_text=AsyncMock()),
-        ),
-        SimpleNamespace(bot=bot, bot_data=bot_data, args=["<script>alert(1)</script>"]),
+        inv_update,
+        make_context(bot=bot, bot_data=bot_data, args=["<script>alert(1)</script>"]),
     )
+    inv_reply = inv_update.message.reply_html
     inv_html = inv_reply.await_args_list[0].args[0]
     assert "<script>" not in inv_html
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in inv_html
@@ -485,33 +422,22 @@ async def test_html_xss_escaping_in_invite_users_and_admin_notifications(tmp_pat
 
     # Malicious Telegram display_name & username
     await cmd_start(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(
-                id=404,
-                username='evil"><img src=x>',
-                first_name="<script>xss</script>",
-                last_name=None,
-            ),
-            message=SimpleNamespace(
-                text=f"/start inv_{raw_token}", reply_html=AsyncMock(), reply_text=AsyncMock()
-            ),
+        make_update(
+            f"/start inv_{raw_token}",
+            user_id=404,
+            username='evil"><img src=x>',
+            first_name="<script>xss</script>",
         ),
-        SimpleNamespace(bot=bot, bot_data=bot_data, args=[f"inv_{raw_token}"]),
+        make_context(bot=bot, bot_data=bot_data, args=[f"inv_{raw_token}"]),
     )
-    notif_text = bot.send_message.await_args.kwargs["text"]
+    notif_text = bot.sent_messages[0]["text"]
     assert "<script>" not in notif_text
     assert "<img" not in notif_text
     assert "&lt;script&gt;" in notif_text
 
-    users_reply = AsyncMock()
-    await cmd_users(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(reply_html=users_reply),
-        ),
-        SimpleNamespace(bot=bot, bot_data=bot_data, args=[]),
-    )
-    users_html = users_reply.await_args.args[0]
+    users_update = make_update(user_id=100)
+    await cmd_users(users_update, make_context(bot=bot, bot_data=bot_data))
+    users_html = users_update.message.reply_html.await_args.args[0]
     assert "<script>" not in users_html
     assert "<img" not in users_html
 
@@ -613,28 +539,15 @@ async def test_concurrent_multi_user_byok_isolation_and_zero_env_mutation(
 @pytest.mark.asyncio
 async def test_byok_key_encrypted_at_rest_deleted_from_chat_and_never_logged(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    settings = make_test_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-    i18n = I18nService(settings.i18n_locales_dir)
-    ctx = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
+    ctx = make_context(settings=settings, db=db, i18n=i18n)
 
-    await handle_llm_callback(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            callback_query=SimpleNamespace(
-                data="llm:pick:google",
-                answer=AsyncMock(),
-                edit_message_text=AsyncMock(),
-            ),
-        ),
-        ctx,
-    )
+    await handle_llm_callback(make_callback_update("llm:pick:google", user_id=100), ctx)
 
     # Rejected invalid key must STILL delete chat message and never leak key to logs or DB
     bad_key = "AIzaInvalidSecretKey9999"
@@ -645,18 +558,7 @@ async def test_byok_key_encrypted_at_rest_deleted_from_chat_and_never_logged(
             return_value=SimpleNamespace(status=KeyValidationStatus.INVALID_KEY, detail="401")
         ),
     )
-    await handle_llm_text_input(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(
-                text=bad_key,
-                delete=bad_del,
-                reply_text=AsyncMock(),
-                reply_html=AsyncMock(),
-            ),
-        ),
-        ctx,
-    )
+    await handle_llm_text_input(make_update(bad_key, user_id=100, delete=bad_del), ctx)
     bad_del.assert_awaited_once()
     assert await db.get_user_llm_config(100) is None
     assert bad_key not in caplog.text
@@ -668,18 +570,7 @@ async def test_byok_key_encrypted_at_rest_deleted_from_chat_and_never_logged(
         "app.telegram.features.llm_setup.validate_provider_api_key",
         AsyncMock(return_value=SimpleNamespace(status=KeyValidationStatus.VALID, detail="")),
     )
-    await handle_llm_text_input(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(
-                text=good_key,
-                delete=good_del,
-                reply_text=AsyncMock(),
-                reply_html=AsyncMock(),
-            ),
-        ),
-        ctx,
-    )
+    await handle_llm_text_input(make_update(good_key, user_id=100, delete=good_del), ctx)
     good_del.assert_awaited_once()
     assert good_key not in caplog.text
 
@@ -699,29 +590,16 @@ async def test_byok_key_encrypted_at_rest_deleted_from_chat_and_never_logged(
 
 
 @pytest.mark.asyncio
-async def test_cross_user_llm_callback_cannot_modify_other_user_config(tmp_path: Path) -> None:
-    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
+async def test_cross_user_llm_callback_cannot_modify_other_user_config(db: Database) -> None:
     t_b, _ = await db.create_invite_token(created_by=100)
     await db.redeem_invite_token(t_b, telegram_user_id=202)
 
     cfg_a = UserLLMConfig.from_preset(AllowedProvider.GOOGLE, "AIzaUserAKey11111111")
     await db.save_user_llm_config(100, cfg_a)
-    ctx = SimpleNamespace(bot_data={"db": db})
+    ctx = make_context(db=db)
 
     # User 202 triggers delete_confirm -> affects only 202 (no-op), User 100 remains untouched
-    await handle_llm_callback(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=202),
-            callback_query=SimpleNamespace(
-                data="llm:delete_confirm",
-                answer=AsyncMock(),
-                edit_message_text=AsyncMock(),
-            ),
-        ),
-        ctx,
-    )
+    await handle_llm_callback(make_callback_update("llm:delete_confirm", user_id=202), ctx)
     still_a = await db.get_user_llm_config(100)
     assert still_a is not None
     assert still_a.api_key.get_secret_value() == "AIzaUserAKey11111111"
@@ -764,11 +642,11 @@ async def test_language_code_path_traversal_is_blocked(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_cross_user_profile_and_onboarding_callbacks_are_isolated(tmp_path: Path) -> None:
-    settings = make_test_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
+async def test_cross_user_profile_and_onboarding_callbacks_are_isolated(
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
+) -> None:
     await db.update_user_locale(
         100,
         language_code="en-US",
@@ -785,21 +663,10 @@ async def test_cross_user_profile_and_onboarding_callbacks_are_isolated(tmp_path
         iana_timezone="Europe/London",
     )
 
-    i18n = I18nService(settings.i18n_locales_dir)
-    ctx = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
+    ctx = make_context(settings=settings, db=db, i18n=i18n)
 
     # User 202 changes their own schedule; User 100 must remain untouched
-    await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=202),
-            callback_query=SimpleNamespace(
-                data="prof:whour:3:11",
-                answer=AsyncMock(),
-                edit_message_text=AsyncMock(),
-            ),
-        ),
-        ctx,
-    )
+    await handle_callback_query(make_callback_update("prof:whour:3:11", user_id=202), ctx)
     user_100 = await db.get_user(100)
     user_202 = await db.get_user(202)
     assert user_100 is not None and user_202 is not None
@@ -942,19 +809,8 @@ async def test_revoke_triggers_google_token_revocation(
     revoke_mock = AsyncMock(return_value=True)
     monkeypatch.setattr("app.telegram.features.account.revoke_google_token", revoke_mock)
 
-    reply_html = AsyncMock()
-    ctx = SimpleNamespace(
-        args=["202"],
-        bot=SimpleNamespace(delete_my_commands=AsyncMock()),
-        bot_data={"settings": settings, "db": db},
-    )
-    await cmd_revoke(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(reply_html=reply_html, reply_text=AsyncMock()),
-        ),
-        ctx,
-    )
+    ctx = make_context(settings=settings, db=db, args=["202"])
+    await cmd_revoke(make_update(user_id=100), ctx)
     revoke_mock.assert_awaited_once_with("ref-202")
     assert await db.get_user(202) is None
     assert await db.get_oauth_tokens(202) is None
@@ -984,7 +840,7 @@ async def test_revoke_and_delete_data_cancel_only_target_user_retries(
 
     rq = RetryQueueService(retry_delays=(60,))
     i18n = I18nService(settings.i18n_locales_dir)
-    bot = SimpleNamespace(send_message=AsyncMock(), delete_my_commands=AsyncMock())
+    bot = RecordingBot()
     job_queue = SimpleNamespace(
         run_once=lambda *a, **kw: SimpleNamespace(schedule_removal=lambda: None)
     )
@@ -1006,15 +862,8 @@ async def test_revoke_and_delete_data_cancel_only_target_user_retries(
         "app.telegram.features.account.revoke_google_token", AsyncMock(return_value=True)
     )
     await cmd_revoke(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(reply_html=AsyncMock(), reply_text=AsyncMock()),
-        ),
-        SimpleNamespace(
-            args=["202"],
-            bot=bot,
-            bot_data={"settings": settings, "db": db, "retry_queue": rq},
-        ),
+        make_update(user_id=100),
+        make_context(bot=bot, settings=settings, db=db, retry_queue=rq, args=["202"]),
     )
 
     assert rq.active_count_for_user(202) == 0
@@ -1024,29 +873,16 @@ async def test_revoke_and_delete_data_cancel_only_target_user_retries(
 @pytest.mark.asyncio
 async def test_llm_setup_rejects_slash_commands_and_warns_on_delete_failure(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
 ) -> None:
     """Slash commands are rejected without deleting/probing; failed secret delete warns user."""
     from telegram.error import TelegramError
 
-    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-    i18n = I18nService(settings.i18n_locales_dir)
-    ctx = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
+    ctx = make_context(settings=settings, db=db, i18n=i18n)
 
-    await handle_llm_callback(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            callback_query=SimpleNamespace(
-                data="llm:pick:openai",
-                answer=AsyncMock(),
-                edit_message_text=AsyncMock(),
-            ),
-        ),
-        ctx,
-    )
+    await handle_llm_callback(make_callback_update("llm:pick:openai", user_id=100), ctx)
 
     probe_mock = AsyncMock(
         return_value=SimpleNamespace(status=KeyValidationStatus.INVALID_KEY, detail="401")
@@ -1056,15 +892,7 @@ async def test_llm_setup_rejects_slash_commands_and_warns_on_delete_failure(
     slash_del = AsyncMock()
     slash_reply = AsyncMock()
     await handle_llm_text_input(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(
-                text="/today",
-                delete=slash_del,
-                reply_text=slash_reply,
-                reply_html=AsyncMock(),
-            ),
-        ),
+        make_update("/today", user_id=100, delete=slash_del, reply_text=slash_reply),
         ctx,
     )
     slash_del.assert_not_awaited()
@@ -1074,14 +902,8 @@ async def test_llm_setup_rejects_slash_commands_and_warns_on_delete_failure(
     fail_del = AsyncMock(side_effect=TelegramError("Message can't be deleted"))
     warn_reply = AsyncMock()
     await handle_llm_text_input(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(
-                text="sk-secret-key-1234567890",
-                delete=fail_del,
-                reply_text=AsyncMock(),
-                reply_html=warn_reply,
-            ),
+        make_update(
+            "sk-secret-key-1234567890", user_id=100, delete=fail_del, reply_html=warn_reply
         ),
         ctx,
     )

@@ -9,13 +9,17 @@ import pytest
 from pydantic_ai.exceptions import ModelHTTPError
 
 from app.ai.errors import ModelUnavailableError
-from app.db import Database
 from app.google_health.client import GoogleHealthClient
 from app.i18n.service import I18nService
 from app.llm_types import AllowedProvider, UserLLMConfig
 from app.telegram.jobs import check_oauth_expiry_job, register_jobs, weekly_summary_dispatcher_job
 from app.telegram.retry import RetryQueueService
-from tests.conftest import TEST_FERNET_KEY, make_test_settings
+from tests.conftest import (
+    RecordingBot,
+    make_context,
+    make_db,
+    make_test_settings,
+)
 
 
 def _llm_cfg() -> UserLLMConfig:
@@ -32,6 +36,7 @@ def _llm_cfg() -> UserLLMConfig:
 async def test_multiuser_weekly_dispatcher_schedules_isolation_and_idempotency(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    i18n: I18nService,
 ) -> None:
     """Verify per-user timezones, custom schedules, disabled toggle, error isolation, and PR #16."""
     settings = make_test_settings(
@@ -40,13 +45,8 @@ async def test_multiuser_weekly_dispatcher_schedules_isolation_and_idempotency(
         google_client_secret="csec",
         google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
         oauth_testing_expiry_alert=False,
-        database_path=tmp_path / "test.db",
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-
-    # User 100 (Admin): America/Sao_Paulo (UTC-3), custom Monday 09:00
-    await db.ensure_admin_user(100)
+    db = await make_db(tmp_path, admin_id=100)
     await db.update_user_locale(
         100, language_code="en-US", language_name="English", iana_timezone="America/Sao_Paulo"
     )
@@ -113,24 +113,14 @@ async def test_multiuser_weekly_dispatcher_schedules_isolation_and_idempotency(
 
     monkeypatch.setattr("app.telegram.features.coach.generate_weekly_summary_text", fake_generate)
 
-    sent_messages: list[tuple[int, str]] = []
-
-    async def fake_send_message(**kwargs):
-        sent_messages.append((kwargs["chat_id"], kwargs["text"]))
-        return SimpleNamespace(message_id=1)
-
-    bot = SimpleNamespace(send_message=AsyncMock(side_effect=fake_send_message))
-    i18n = I18nService(settings.i18n_locales_dir)
+    bot = RecordingBot()
     gh_client = GoogleHealthClient(settings, db)
-    ctx = SimpleNamespace(
-        bot=bot,
-        job_queue=None,
-        bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n},
-    )
+    ctx = make_context(bot=bot, settings=settings, db=db, gh_client=gh_client, i18n=i18n)
 
     # Monday 2026-12-07 12:05 UTC = 09:05 Sao_Paulo = 21:05 Tokyo
     due_utc = datetime(2026, 12, 7, 12, 5, tzinfo=UTC)
     await weekly_summary_dispatcher_job(ctx, now_utc=due_utc)
+    sent_messages = [(m["chat_id"], m["text"]) for m in bot.sent_messages]
 
     # User 100 failed terminally -> gets 1 error notice AND last_weekly_summary_key marked (no 1-min spam loop)
     # User 202 succeeded -> gets summary, last_weekly_summary_key marked 2026-W50
@@ -145,13 +135,17 @@ async def test_multiuser_weekly_dispatcher_schedules_isolation_and_idempotency(
     assert u202 is not None and u202.last_weekly_summary_key == "2026-W50"
 
     # Second run in the same week does NOT resend to 100 or 202
-    sent_messages.clear()
+    bot.sent_messages.clear()
     await weekly_summary_dispatcher_job(ctx, now_utc=due_utc + timedelta(minutes=1))
-    assert all(cid not in (100, 202) for cid, _ in sent_messages)
+    assert all(m["chat_id"] not in (100, 202) for m in bot.sent_messages)
 
 
 @pytest.mark.asyncio
-async def test_oauth_expiry_alert_flag_controls_registration_and_execution(tmp_path: Path) -> None:
+async def test_oauth_expiry_alert_flag_controls_registration_and_execution(
+    tmp_path: Path,
+    i18n: I18nService,
+    bot: RecordingBot,
+) -> None:
     """Verify oauth_testing_expiry_alert=False skips job and registration."""
     settings_off = make_test_settings(
         tmp_path,
@@ -159,28 +153,15 @@ async def test_oauth_expiry_alert_flag_controls_registration_and_execution(tmp_p
         google_client_secret="csec",
         google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
         oauth_testing_expiry_alert=False,
-        database_path=tmp_path / "test.db",
     )
-    db = Database(settings_off.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-    await db.save_oauth_tokens(
-        100, access_token="a", refresh_token="r", expires_in_seconds=3600, scope="s"
-    )
+    db = await make_db(tmp_path, admin_id=100, with_oauth=True)
     six_days_ago = (datetime.now(UTC) - timedelta(days=6, hours=1)).isoformat()
     async with db._connect() as conn:
         await conn.execute("UPDATE oauth_tokens SET refresh_issued_at = ?", (six_days_ago,))
         await conn.commit()
 
-    bot = SimpleNamespace(send_message=AsyncMock())
-    i18n = I18nService(settings_off.i18n_locales_dir)
-    await check_oauth_expiry_job(
-        SimpleNamespace(
-            bot=bot,
-            bot_data={"settings": settings_off, "db": db, "i18n": i18n},
-        )
-    )
-    bot.send_message.assert_not_awaited()
+    await check_oauth_expiry_job(make_context(bot=bot, settings=settings_off, db=db, i18n=i18n))
+    assert bot.sent_messages == []
 
     job_queue_off = SimpleNamespace(run_repeating=lambda *a, **kw: None)
     calls_off: list[str] = []
@@ -204,14 +185,12 @@ async def test_oauth_expiry_alert_flag_controls_registration_and_execution(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_retry_invalid_key_message(tmp_path: Path) -> None:
+async def test_retry_invalid_key_message(i18n: I18nService, bot: RecordingBot) -> None:
     """Verify RetryQueue notifies users with INVALID_API_KEY message."""
     rq = RetryQueueService(retry_delays=(10,))
-    bot = SimpleNamespace(send_message=AsyncMock(), edit_message_text=AsyncMock())
     job_queue = SimpleNamespace(
         run_once=lambda *a, **kw: SimpleNamespace(schedule_removal=lambda: None)
     )
-    i18n = I18nService(tmp_path / "locales")
     op = AsyncMock(
         side_effect=[
             ModelUnavailableError("m", "503"),
@@ -231,13 +210,14 @@ async def test_retry_invalid_key_message(tmp_path: Path) -> None:
     task_id = next(iter(rq._tasks))
     # Queued retry hits 401 INVALID_API_KEY -> notifies with llm.invalid_key_runtime
     await rq.execute_task(task_id, bot=bot, job_queue=job_queue, i18n=i18n)
-    assert "rejected by the provider" in bot.edit_message_text.await_args.kwargs["text"]
+    assert "rejected by the provider" in bot.edited_messages[-1]["text"]
 
 
 @pytest.mark.asyncio
 async def test_weekly_summary_terminal_outcomes_and_active_retry_dedup(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    i18n: I18nService,
 ) -> None:
     """GoogleHealthAuthError, Forbidden, and retry on_terminal mark the week; active retry waits."""
     from telegram.error import Forbidden
@@ -250,10 +230,8 @@ async def test_weekly_summary_terminal_outcomes_and_active_retry_dedup(
         google_client_secret="csec",
         google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
         oauth_testing_expiry_alert=False,
-        database_path=tmp_path / "test.db",
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
+    db = await make_db(tmp_path, admin_id=None)
     for uid, is_admin_u in ((100, True), (201, False), (202, False)):
         if is_admin_u:
             await db.ensure_admin_user(uid)
@@ -328,6 +306,7 @@ async def test_weekly_summary_terminal_outcomes_and_active_retry_dedup(
 @pytest.mark.asyncio
 async def test_periodic_cleanup_job_protects_inflight_and_isolates_errors(
     tmp_path: Path,
+    i18n: I18nService,
 ) -> None:
     """periodic_cleanup_job protects in-flight drafts, isolates errors, and purges TTL state."""
     from app.telegram.jobs import periodic_cleanup_job
@@ -343,11 +322,8 @@ async def test_periodic_cleanup_job_protects_inflight_and_isolates_errors(
         google_client_secret="csec",
         google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
         oauth_testing_expiry_alert=False,
-        database_path=tmp_path / "test.db",
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
+    db = await make_db(tmp_path, admin_id=100)
     draft = await db.create_meal_draft(
         telegram_user_id=100,
         chat_id=100,
@@ -374,7 +350,6 @@ async def test_periodic_cleanup_job_protects_inflight_and_isolates_errors(
     )
 
     bot = SimpleNamespace(edit_message_text=AsyncMock(side_effect=RuntimeError("boom")))
-    i18n = I18nService(settings.i18n_locales_dir)
     bot_data = {
         "settings": settings,
         "db": db,
@@ -383,7 +358,7 @@ async def test_periodic_cleanup_job_protects_inflight_and_isolates_errors(
         IN_FLIGHT_DRAFT_IDS_KEY: {draft.id},
         WEEKLY_TIME_STATES_KEY: {100: (datetime.now(UTC) - timedelta(minutes=15), 2)},
     }
-    await periodic_cleanup_job(SimpleNamespace(bot=bot, bot_data=bot_data))
+    await periodic_cleanup_job(make_context(bot=bot, bot_data=bot_data))
 
     on_terminal.assert_awaited_once_with("expired")
     assert await db.get_meal_draft(draft.id) is not None
@@ -394,6 +369,8 @@ async def test_periodic_cleanup_job_protects_inflight_and_isolates_errors(
 async def test_weekly_summary_queue_full_marks_week_complete(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    i18n: I18nService,
+    bot: RecordingBot,
 ) -> None:
     """When retry_queue rejects a weekly summary as queue_full, the week is marked complete."""
     settings = make_test_settings(
@@ -402,25 +379,17 @@ async def test_weekly_summary_queue_full_marks_week_complete(
         google_client_secret="csec",
         google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
         oauth_testing_expiry_alert=False,
-        database_path=tmp_path / "test.db",
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
+    db = await make_db(tmp_path, admin_id=100, with_oauth=True)
     await db.update_user_locale(
         100, language_code="en-US", language_name="English", iana_timezone="UTC"
     )
     await db.update_user_weekly_summary(100, enabled=True, day_of_week=0, hour=9, minute=0)
     await db.save_user_llm_config(100, _llm_cfg())
-    await db.save_oauth_tokens(
-        100, access_token="a100", refresh_token="r100", expires_in_seconds=3600, scope="s"
-    )
 
-    bot = SimpleNamespace(send_message=AsyncMock(), edit_message_text=AsyncMock())
     job_queue = SimpleNamespace(
         run_once=lambda *a, **kw: SimpleNamespace(schedule_removal=lambda: None)
     )
-    i18n = I18nService(settings.i18n_locales_dir)
     gh_client = GoogleHealthClient(settings, db)
     rq = RetryQueueService(max_pending_per_user=1, retry_delays=(60,))
     await rq.run_with_retry(
@@ -436,16 +405,14 @@ async def test_weekly_summary_queue_full_marks_week_complete(
     fetch_spy = AsyncMock(side_effect=ModelUnavailableError("m", "503"))
     monkeypatch.setattr("app.telegram.jobs.fetch_and_generate_weekly_summary", fetch_spy)
 
-    ctx = SimpleNamespace(
+    ctx = make_context(
         bot=bot,
         job_queue=job_queue,
-        bot_data={
-            "settings": settings,
-            "db": db,
-            "gh_client": gh_client,
-            "i18n": i18n,
-            "retry_queue": rq,
-        },
+        settings=settings,
+        db=db,
+        gh_client=gh_client,
+        i18n=i18n,
+        retry_queue=rq,
     )
     due_utc = datetime(2026, 12, 7, 9, 5, tzinfo=UTC)
     await weekly_summary_dispatcher_job(ctx, now_utc=due_utc)
@@ -460,6 +427,8 @@ async def test_weekly_summary_queue_full_marks_week_complete(
 async def test_weekly_summary_retry_refreshes_state_and_aborts_if_disabled_or_unconfigured(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    i18n: I18nService,
+    bot: RecordingBot,
 ) -> None:
     """Weekly summary retry re-checks DB state and skips LLM if disabled or LLM config deleted."""
     settings = make_test_settings(
@@ -468,10 +437,8 @@ async def test_weekly_summary_retry_refreshes_state_and_aborts_if_disabled_or_un
         google_client_secret="csec",
         google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
         oauth_testing_expiry_alert=False,
-        database_path=tmp_path / "test.db",
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
+    db = await make_db(tmp_path, admin_id=None)
     for uid, is_admin_u in ((100, True), (202, False)):
         if is_admin_u:
             await db.ensure_admin_user(uid)
@@ -490,26 +457,19 @@ async def test_weekly_summary_retry_refreshes_state_and_aborts_if_disabled_or_un
     fetch_spy = AsyncMock(side_effect=ModelUnavailableError("m", "503"))
     monkeypatch.setattr("app.telegram.jobs.fetch_and_generate_weekly_summary", fetch_spy)
 
-    bot = SimpleNamespace(
-        send_message=AsyncMock(return_value=SimpleNamespace(message_id=10)),
-        edit_message_text=AsyncMock(),
-    )
     job_queue = SimpleNamespace(
         run_once=lambda *a, **kw: SimpleNamespace(schedule_removal=lambda: None)
     )
-    i18n = I18nService(settings.i18n_locales_dir)
     gh_client = GoogleHealthClient(settings, db)
     rq = RetryQueueService(retry_delays=(60,))
-    ctx = SimpleNamespace(
+    ctx = make_context(
         bot=bot,
         job_queue=job_queue,
-        bot_data={
-            "settings": settings,
-            "db": db,
-            "gh_client": gh_client,
-            "i18n": i18n,
-            "retry_queue": rq,
-        },
+        settings=settings,
+        db=db,
+        gh_client=gh_client,
+        i18n=i18n,
+        retry_queue=rq,
     )
 
     due_utc = datetime(2026, 12, 7, 9, 5, tzinfo=UTC)

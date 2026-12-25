@@ -13,7 +13,6 @@ from telegram.constants import ChatAction
 from telegram.error import BadRequest, NetworkError, RetryAfter
 
 from app.barcode import BarcodeLookupResult, BarcodeLookupStatus, BarcodeProduct
-from app.db import Database
 from app.google_health.models import DailyHealthSummary, WeeklyHealthSummary
 from app.i18n.service import I18nService
 from app.telegram.callbacks import handle_callback_query
@@ -23,7 +22,14 @@ from app.telegram.features.onboarding_gate import resolve_user_i18n
 from app.telegram.messaging import delete_message_safe
 from app.telegram.progress import ProgressTracker, keep_typing
 from app.telegram.retry import RetryQueueService
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, RecordingBot, make_test_settings
+from tests.conftest import (
+    RecordingBot,
+    make_callback_update,
+    make_context,
+    make_db,
+    make_test_settings,
+    make_update,
+)
 
 
 @pytest.mark.asyncio
@@ -161,46 +167,31 @@ async def test_progress_tracker_deletes_on_permanent_error_and_tolerates_send_fa
 @pytest.mark.asyncio
 async def test_today_and_pure_barcode_use_typing_without_progress_bubble(
     tmp_path: Path,
+    i18n: I18nService,
+    bot: RecordingBot,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Deterministic /today and pure /barcode must keep typing active without sending progress bubbles."""
     settings = make_test_settings(
-        tmp_path,
-        telegram_bot_token="123:test",
-        admin_telegram_user_id=555,
-        database_path=tmp_path / "test.db",
-        i18n_locales_dir=tmp_path / "i18n" / "locales",
+        tmp_path, telegram_bot_token="123:test", admin_telegram_user_id=555
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    user = await db.ensure_admin_user(555)
-    i18n = I18nService(settings.i18n_locales_dir)
-    bot = RecordingBot()
+    db = await make_db(tmp_path, admin_id=555)
+    user = await db.get_user(555)
+    assert user is not None
 
     async def slow_summary(*_args: Any, **_kwargs: Any) -> DailyHealthSummary:
         await asyncio.sleep(0.01)
         return DailyHealthSummary(day=date(2026, 12, 15))
 
     monkeypatch.setattr("app.telegram.features.coach.get_daily_summary", slow_summary)
-    today_msg = SimpleNamespace(
-        chat=SimpleNamespace(send_action=AsyncMock()),
-        reply_html=AsyncMock(),
-        reply_text=AsyncMock(),
-    )
+    today_update = make_update(user_id=555)
     await cmd_today(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=555),
-            effective_chat=SimpleNamespace(id=555),
-            message=today_msg,
-        ),
-        SimpleNamespace(
-            bot=bot,
-            bot_data={"db": db, "i18n": i18n, "gh_client": SimpleNamespace()},
-        ),
+        today_update,
+        make_context(bot=bot, db=db, i18n=i18n, gh_client=SimpleNamespace()),
     )
     assert len(bot.chat_actions) >= 1
     assert bot.sent_messages == []
-    today_msg.reply_html.assert_awaited_once()
+    today_update.message.reply_html.assert_awaited_once()
 
     bot.chat_actions.clear()
     monkeypatch.setattr(
@@ -226,19 +217,14 @@ async def test_today_and_pure_barcode_use_typing_without_progress_bubble(
             )
         ),
     )
-    barcode_msg = SimpleNamespace(
+    barcode_update = make_update(
+        user_id=555,
         message_id=22,
-        chat=SimpleNamespace(send_action=AsyncMock()),
         reply_html=AsyncMock(return_value=SimpleNamespace(message_id=333)),
-        reply_text=AsyncMock(),
     )
     await process_barcode_photo(
-        update=SimpleNamespace(
-            effective_user=SimpleNamespace(id=555),
-            effective_chat=SimpleNamespace(id=555),
-            message=barcode_msg,
-        ),
-        context=SimpleNamespace(bot=bot, bot_data={"settings": settings, "db": db, "i18n": i18n}),
+        update=barcode_update,
+        context=make_context(bot=bot, settings=settings, db=db, i18n=i18n),
         settings=settings,
         db=db,
         user=user,
@@ -248,39 +234,26 @@ async def test_today_and_pure_barcode_use_typing_without_progress_bubble(
     )
     assert len(bot.chat_actions) >= 1
     assert bot.sent_messages == []
-    barcode_msg.reply_html.assert_awaited_once()
+    barcode_update.message.reply_html.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_resolve_user_i18n_shows_and_deletes_bubble_only_on_cache_miss(
     tmp_path: Path,
+    i18n: I18nService,
+    bot: RecordingBot,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """resolve_user_i18n must show/delete a silent bubble on cold locale regeneration and skip on cache hit."""
     settings = make_test_settings(
-        tmp_path,
-        telegram_bot_token="123:test",
-        admin_telegram_user_id=555,
-        database_path=tmp_path / "test.db",
-        i18n_locales_dir=tmp_path / "i18n" / "locales",
+        tmp_path, telegram_bot_token="123:test", admin_telegram_user_id=555
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(555)
-    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
+    db = await make_db(tmp_path, admin_id=555, with_llm=True)
     user = await db.update_user_locale(
         555, language_code="pt-BR", language_name="Portuguese (Brazil)", iana_timezone="UTC"
     )
-    i18n = I18nService(settings.i18n_locales_dir)
-    bot = RecordingBot()
-    ctx = SimpleNamespace(
-        bot=bot,
-        bot_data={"settings": settings, "db": db, "i18n": i18n},
-    )
-    update = SimpleNamespace(
-        effective_chat=SimpleNamespace(id=555),
-        message=SimpleNamespace(message_id=99, chat=SimpleNamespace(send_action=AsyncMock())),
-    )
+    ctx = make_context(bot=bot, settings=settings, db=db, i18n=i18n)
+    update = make_update(user_id=555, message_id=99)
 
     monkeypatch.setattr(i18n, "has_cached_locale", lambda _code: False)
     ensure_spy = AsyncMock(return_value=i18n.for_user("en-US"))
@@ -302,22 +275,15 @@ async def test_resolve_user_i18n_shows_and_deletes_bubble_only_on_cache_miss(
 @pytest.mark.asyncio
 async def test_prof_strategy_uses_progress_bubble_and_hands_off_on_503(
     tmp_path: Path,
+    i18n: I18nService,
+    bot: RecordingBot,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """prof:strategy must use strategy.running in ProgressTracker and hand it off on 503."""
     settings = make_test_settings(
-        tmp_path,
-        telegram_bot_token="123:test",
-        admin_telegram_user_id=555,
-        database_path=tmp_path / "test.db",
-        i18n_locales_dir=tmp_path / "i18n" / "locales",
+        tmp_path, telegram_bot_token="123:test", admin_telegram_user_id=555
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(555)
-    await db.save_user_llm_config(555, TEST_LLM_CONFIG)
-    i18n = I18nService(settings.i18n_locales_dir)
-    bot = RecordingBot()
+    db = await make_db(tmp_path, admin_id=555, with_llm=True)
     retry_queue = RetryQueueService()
 
     monkeypatch.setattr(
@@ -333,33 +299,16 @@ async def test_prof_strategy_uses_progress_bubble_and_hands_off_on_503(
         AsyncMock(side_effect=ModelUnavailableError("m", "503")),
     )
 
-    cb_ctx = SimpleNamespace(
+    cb_ctx = make_context(
         bot=bot,
         job_queue=None,
-        bot_data={
-            "settings": settings,
-            "db": db,
-            "gh_client": SimpleNamespace(),
-            "i18n": i18n,
-            "retry_queue": retry_queue,
-        },
+        settings=settings,
+        db=db,
+        gh_client=SimpleNamespace(),
+        i18n=i18n,
+        retry_queue=retry_queue,
     )
-    await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=555),
-            effective_chat=SimpleNamespace(id=555),
-            message=None,
-            callback_query=SimpleNamespace(
-                data="prof:strategy",
-                answer=AsyncMock(),
-                message=SimpleNamespace(
-                    chat=SimpleNamespace(send_action=AsyncMock()),
-                    reply_text=AsyncMock(),
-                ),
-            ),
-        ),
-        cb_ctx,
-    )
+    await handle_callback_query(make_callback_update("prof:strategy", user_id=555), cb_ctx)
     # Only 1 message sent (silent strategy.running bubble), then edited into retry card
     assert len(bot.sent_messages) == 1
     assert bot.sent_messages[0]["text"] == i18n.msg("strategy.running")
