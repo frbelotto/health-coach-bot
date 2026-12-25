@@ -3,21 +3,46 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
-from telegram.ext import ApplicationHandlerStop
+from pydantic_ai import BinaryContent
+from pydantic_ai.messages import ModelRequest, UserPromptPart
+from telegram.error import TelegramError
+from telegram.ext import ApplicationHandlerStop, CommandHandler
 
 import app.main as main_module
+from app.ai.errors import ModelUnavailableError
 from app.ai.factory import build_model
+from app.ai.history import (
+    HEALTH_SNAPSHOT_PREFIX,
+    OMITTED_MEDIA_PLACEHOLDER,
+    OMITTED_SNAPSHOT_PLACEHOLDER,
+    PROFILE_CONTEXT_PREFIX,
+    sanitize_history_for_storage,
+)
+from app.ai.prompts import (
+    ANALYZER_SYSTEM_PROMPT,
+    COACH_SYSTEM_PROMPT,
+    build_analyzer_system_prompt,
+    build_coach_system_prompt,
+)
 from app.config import Settings
 from app.db import Database, hash_invite_token
+from app.google_health.client import GoogleHealthClient
+from app.google_health.models import (
+    BodyMetricsSnapshot,
+    DailyHealthSummary,
+    ExerciseSummary,
+    SleepSummary,
+)
 from app.i18n.service import I18nService, normalize_language_code
 from app.llm_types import AllowedProvider, KeyValidationStatus, UserLLMConfig
+from app.main import build_telegram_application
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.features.account import cmd_start
 from app.telegram.features.admin_users import cmd_invite, cmd_revoke, cmd_users
@@ -25,8 +50,9 @@ from app.telegram.features.coach import cmd_today
 from app.telegram.features.llm_setup import handle_llm_callback, handle_llm_text_input
 from app.telegram.features.onboarding_gate import handle_onboarding_message
 from app.telegram.features.profile import cmd_profile
-from app.telegram.formatters import format_profile
+from app.telegram.formatters import format_daily_summary, format_profile
 from app.telegram.handlers import handle_text
+from app.telegram.retry import RetryQueueService
 from app.telegram.state import get_or_create_onboarding_state as get_user_onboarding_state
 from tests.conftest import (
     TEST_FERNET_KEY,
@@ -35,6 +61,7 @@ from tests.conftest import (
     make_callback_update,
     make_context,
     make_db,
+    make_i18n,
     make_test_settings,
     make_update,
 )
@@ -69,9 +96,7 @@ async def test_startup_fails_fast_without_encryption_key(
 
 @pytest.mark.asyncio
 async def test_oauth_tokens_never_stored_in_plaintext(tmp_path: Path) -> None:
-    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(777)
+    db = await make_db(tmp_path, admin_id=777)
 
     secret_acc = "ya29.super-secret-access-token"
     secret_ref = "1//0g-super-secret-refresh-token"
@@ -248,9 +273,7 @@ async def test_invite_token_stores_only_sha256_hash_and_uniform_error_oracle(
 @pytest.mark.asyncio
 async def test_concurrent_invite_redemption_race_and_capacity_cap(tmp_path: Path) -> None:
     settings = make_test_settings(tmp_path, max_users=3)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)  # user 1 of 3
+    db = await make_db(tmp_path, admin_id=100, db_path=settings.database_path)  # user 1 of 3
 
     # Race 1: Two users attempt to redeem the SAME single-use token concurrently
     same_raw, _ = await db.create_invite_token(created_by=100, ttl_days=7)
@@ -282,9 +305,7 @@ async def test_concurrent_invite_redemption_race_and_capacity_cap(tmp_path: Path
 
 @pytest.mark.asyncio
 async def test_existing_member_does_not_burn_unused_invite(tmp_path: Path) -> None:
-    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
+    db = await make_db(tmp_path, admin_id=100)
     raw_token, _ = await db.create_invite_token(created_by=100, ttl_days=7)
 
     status, _ = await db.redeem_invite_token(raw_token, telegram_user_id=100)
@@ -300,9 +321,7 @@ async def test_existing_member_does_not_burn_unused_invite(tmp_path: Path) -> No
 @pytest.mark.asyncio
 async def test_cascade_purge_and_cross_tenant_idor_protection(tmp_path: Path) -> None:
     settings = make_test_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
+    db = await make_db(tmp_path, admin_id=100, db_path=settings.database_path)
 
     t_a, _ = await db.create_invite_token(created_by=100)
     t_b, _ = await db.create_invite_token(created_by=100)
@@ -456,7 +475,7 @@ async def test_sqlite_posix_permissions_enforced(tmp_path: Path) -> None:
 
 
 # ------------------------------------------------------------------
-# 5. Slice 2 — SSRF Prevention, BYOK Key Isolation & Secret Hygiene
+# 5. SSRF Prevention, BYOK Key Isolation & Secret Hygiene
 # ------------------------------------------------------------------
 
 
@@ -509,9 +528,7 @@ async def test_concurrent_multi_user_byok_isolation_and_zero_env_mutation(
     ):
         monkeypatch.delenv(env_var, raising=False)
 
-    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
+    db = await make_db(tmp_path, admin_id=100)
     t_b, _ = await db.create_invite_token(created_by=100)
     await db.redeem_invite_token(t_b, telegram_user_id=202)
 
@@ -606,7 +623,7 @@ async def test_cross_user_llm_callback_cannot_modify_other_user_config(db: Datab
 
 
 # ------------------------------------------------------------------
-# 6. Slice 3 — Locale Path Traversal, Cross-User Profile/Onboarding & XSS
+# 6. Locale Path Traversal, Cross-User Profile/Onboarding & HTML Escaping
 # ------------------------------------------------------------------
 
 
@@ -685,9 +702,9 @@ async def test_cross_user_profile_and_onboarding_callbacks_are_isolated(
 
 @pytest.mark.asyncio
 async def test_profile_rendering_escapes_malicious_html(tmp_path: Path) -> None:
-    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    user = await db.ensure_admin_user(100)
+    db = await make_db(tmp_path, admin_id=100)
+    user = await db.get_user(100)
+    assert user is not None
     profile = await db.upsert_user_profile(
         100,
         goal="<script>alert(1)</script>",
@@ -695,7 +712,7 @@ async def test_profile_rendering_escapes_malicious_html(tmp_path: Path) -> None:
         restrictions="<b>peanuts</b>",
         notes="test & <tag>",
     )
-    i18n = I18nService(tmp_path / "locales").for_user("en-US")
+    i18n = make_i18n(tmp_path).for_user("en-US")
     rendered = format_profile(profile, i18n=i18n, user=user)
     assert "<script>" not in rendered
     assert "<img" not in rendered
@@ -703,83 +720,172 @@ async def test_profile_rendering_escapes_malicious_html(tmp_path: Path) -> None:
     assert "&lt;img src=x onerror=&quot;alert(2)&quot;&gt;" in rendered
 
 
-# ---------------------------------------------------------------------------
-# Slice 4 Security Tests: OAuth CSRF/Hijack, XSS redirect_uri, Revocation
-# ---------------------------------------------------------------------------
+def test_format_daily_summary_adaptive_body_and_html_escaping(tmp_path: Path) -> None:
+    """Verify format_daily_summary omits empty Body & Recovery and escapes dynamic text."""
+    i18n = make_i18n(tmp_path)
+
+    minimal_out = format_daily_summary(
+        DailyHealthSummary(day=date(2026, 12, 7), calories_consumed_kcal=1500.0), i18n=i18n
+    )
+    assert "Body and Recovery" not in minimal_out and "1500 kcal" in minimal_out
+
+    full = DailyHealthSummary(
+        day=date(2026, 12, 7),
+        calories_consumed_kcal=2000.0,
+        protein_grams=145.0,
+        carbs_grams=180.0,
+        fat_grams=65.0,
+        fiber_grams=30.0,
+        sugar_grams=25.0,
+        saturated_fat_grams=8.0,
+        sodium_mg=1400.0,
+        hydration_ml=2500.0,
+        steps=9500,
+        total_calories_kcal=2400.0,
+        active_calories_kcal=500.0,
+        calorie_balance_kcal=-400.0,
+        active_zone_minutes=38,
+        sedentary_minutes=300,
+        sleep_sessions=[
+            SleepSummary(
+                date_label="2026-12-07",
+                total_minutes_asleep=420,
+                minutes_in_bed=480,
+                deep_minutes=80,
+                rem_minutes=90,
+                bedtime_local="23:00",
+                wake_time_local="07:00",
+                efficiency_pct=88,
+            )
+        ],
+        exercises=[
+            ExerciseSummary(
+                date_label="2026-12-07",
+                exercise_type="Run",
+                display_name="<script>Run</script>",
+                duration_minutes=45,
+                calories_kcal=450.0,
+                avg_heart_rate_bpm=155,
+                distance_km=7.2,
+            )
+        ],
+        resting_heart_rate_bpm=56,
+        hrv_ms=48.2,
+        body_snapshot=BodyMetricsSnapshot(
+            latest_weight_kg=79.5,
+            weight_7d_avg_kg=79.8,
+            weight_30d_delta_kg=-1.5,
+            latest_body_fat_pct=18.2,
+            bmi=24.5,
+            latest_vo2_max=45.0,
+            latest_cardio_fitness_level="Good",
+        ),
+    )
+    full_out = format_daily_summary(full, i18n=i18n)
+    assert "<script>" not in full_out
+    for expected in (
+        "Body and Recovery",
+        "&lt;script&gt;Run&lt;/script&gt;",
+        "2400 kcal",
+        "-400 kcal",
+        "56 bpm",
+        "48.2 ms",
+        "79.5 kg",
+        "24.5",
+        "45.0 (Good)",
+    ):
+        assert expected in full_out
 
 
-@pytest.mark.asyncio
-async def test_oauth_state_cross_user_hijack_and_revoked_user_rejected(tmp_path: Path) -> None:
-    """Verify OAuth state cannot be replayed or completed for a revoked/deleted user."""
-    from fastapi.testclient import TestClient
+# ------------------------------------------------------------------
+# 7. Storage Sanitization, Prompt Boundaries & App Handler Wiring
+# ------------------------------------------------------------------
 
-    from app.oauth_server import create_oauth_app
 
+def test_sanitize_history_for_storage_strips_binary_content() -> None:
+    """Verify audio BinaryContent and injected health/profile snapshots are stripped before persistence."""
+    audio_part = BinaryContent(data=b"raw-ogg-bytes", media_type="audio/ogg")
+    req = ModelRequest(
+        parts=[
+            UserPromptPart(
+                content=[
+                    f"{PROFILE_CONTEXT_PREFIX} Goal: Lose fat]",
+                    f"{HEALTH_SNAPSHOT_PREFIX} (2026-12-07)]: {{}}",
+                    "Voice question",
+                    audio_part,
+                ]
+            )
+        ]
+    )
+
+    sanitized = sanitize_history_for_storage([req])
+    assert len(sanitized) == 1
+    sanitized_req = sanitized[0]
+    assert isinstance(sanitized_req, ModelRequest)
+    part = sanitized_req.parts[0]
+    assert isinstance(part, UserPromptPart)
+    assert part.content == [
+        OMITTED_SNAPSHOT_PLACEHOLDER,
+        OMITTED_SNAPSHOT_PLACEHOLDER,
+        "Voice question",
+        OMITTED_MEDIA_PLACEHOLDER,
+    ]
+
+
+def test_prompt_language_injection() -> None:
+    """Verify explicit language injection and coaching boundaries in system prompts."""
+    analyzer_prompt = build_analyzer_system_prompt("pt-BR")
+    coach_prompt = build_coach_system_prompt("es-ES")
+    assert "pt-BR" in analyzer_prompt
+    assert "coach_tip" in ANALYZER_SYSTEM_PROMPT
+    assert "es-ES" in coach_prompt
+    assert "update_user_profile_context" in coach_prompt
+    assert "CANNOT modify native goals" in COACH_SYSTEM_PROMPT
+    assert "NO HTML tags" in coach_prompt
+
+
+def test_telegram_app_registers_expected_commands_and_onboarding_gate(tmp_path: Path) -> None:
+    """Verify core commands and the group -1 onboarding gate are registered."""
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     settings = make_test_settings(
         tmp_path,
-        google_client_id="cid",
-        google_client_secret="csec",
-        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
+        telegram_bot_token="123456:fake-token-for-test",
+        admin_telegram_user_id=555,
         database_path=tmp_path / "test.db",
     )
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-    raw_tok, _ = await db.create_invite_token(created_by=100, label="member")
-    await db.redeem_invite_token(
-        raw_tok, telegram_user_id=202, username="member", display_name="Member"
-    )
-    await db.save_oauth_state("state-202", 202, ttl_minutes=15)
+    i18n = I18nService(settings.i18n_locales_dir)
+    gh_client = GoogleHealthClient(settings, db)
+    app = build_telegram_application(settings, db, gh_client, i18n)
 
-    # Revoke member 202 before callback arrives
-    await db.delete_user_completely(202)
+    registered_commands = {
+        cmd
+        for handler in app.handlers[0]
+        if isinstance(handler, CommandHandler)
+        for cmd in handler.commands
+    }
+    assert {
+        "start",
+        "barcode",
+        "auth",
+        "disconnect",
+        "delete_data",
+        "today",
+        "summary",
+        "profile",
+        "cancel",
+        "llm",
+        "invite",
+        "users",
+        "revoke",
+        "announce",
+    } == registered_commands
+    assert -1 in app.handlers
+    assert len(app.handlers[-1]) == 2
 
-    app = create_oauth_app(settings, db, i18n=I18nService(settings.i18n_locales_dir))
-    with TestClient(app) as client:
-        resp = client.get("/oauth/callback", params={"code": "code-202", "state": "state-202"})
-        assert resp.status_code == 400
-        # Replay attempt also fails
-        replay = client.get("/oauth/callback", params={"code": "code-202", "state": "state-202"})
-        assert replay.status_code == 400
 
-    assert await db.get_oauth_tokens(100) is None
-    assert await db.get_oauth_tokens(202) is None
-
-
-@pytest.mark.asyncio
-async def test_account_not_linked_unsafe_redirect_uri_xss_blocked(tmp_path: Path) -> None:
-    """Verify non-https redirect_uri values from Google error payloads are never rendered as href."""
-    import httpx2
-
-    from app.google_health.client import GoogleHealthClient
-    from app.google_health.scoped import GoogleHealthAccountNotLinkedError
-
-    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
-
-    def handler(_request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(
-            400,
-            json={
-                "error": {
-                    "code": 400,
-                    "details": [
-                        {
-                            "reason": "ACCOUNT_NOT_LINKED",
-                            "metadata": {"redirect_uri": "javascript:alert(1)"},
-                        }
-                    ],
-                }
-            },
-        )
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
-        gh = GoogleHealthClient(settings, db, http_client=http_client)
-        with pytest.raises(GoogleHealthAccountNotLinkedError) as exc_info:
-            await gh.verify_account_linked("acc-tok")
-
-    assert exc_info.value.redirect_uri is None
+# ------------------------------------------------------------------
+# 8. Revocation, Retry Cancellation & Secret Input Guardrails
+# ------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -788,12 +894,8 @@ async def test_revoke_triggers_google_token_revocation(
     tmp_path: Path,
 ) -> None:
     """Verify admin /revoke revokes the target member's Google OAuth token before DB purge."""
-    from app.telegram.features.admin_users import cmd_revoke
-
-    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
+    settings = make_test_settings(tmp_path)
+    db = await make_db(tmp_path, admin_id=100, db_path=settings.database_path)
     raw_tok, _ = await db.create_invite_token(created_by=100, label="member")
     await db.redeem_invite_token(
         raw_tok, telegram_user_id=202, username="member", display_name="Member"
@@ -816,25 +918,14 @@ async def test_revoke_triggers_google_token_revocation(
     assert await db.get_oauth_tokens(202) is None
 
 
-# ---------------------------------------------------------------------------
-# Slice 5 Security Tests: Cross-User Retry Cancellation
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.asyncio
 async def test_revoke_and_delete_data_cancel_only_target_user_retries(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     """Verify /revoke cancels target's retries without touching admin."""
-    from app.ai.errors import ModelUnavailableError
-    from app.telegram.features.admin_users import cmd_revoke
-    from app.telegram.retry import RetryQueueService
-
-    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
+    settings = make_test_settings(tmp_path)
+    db = await make_db(tmp_path, admin_id=100, db_path=settings.database_path)
     raw_tok, _ = await db.create_invite_token(created_by=100, label="member")
     await db.redeem_invite_token(raw_tok, telegram_user_id=202, username="member")
 
@@ -878,8 +969,6 @@ async def test_llm_setup_rejects_slash_commands_and_warns_on_delete_failure(
     i18n: I18nService,
 ) -> None:
     """Slash commands are rejected without deleting/probing; failed secret delete warns user."""
-    from telegram.error import TelegramError
-
     ctx = make_context(settings=settings, db=db, i18n=i18n)
 
     await handle_llm_callback(make_callback_update("llm:pick:openai", user_id=100), ctx)

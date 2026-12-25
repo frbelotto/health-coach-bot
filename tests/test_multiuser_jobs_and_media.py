@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from pydantic_ai.exceptions import ModelHTTPError
+from telegram.error import Forbidden, RetryAfter
 
 from app.ai.errors import ModelUnavailableError
 from app.google_health.client import GoogleHealthClient
@@ -220,8 +221,6 @@ async def test_weekly_summary_terminal_outcomes_and_active_retry_dedup(
     i18n: I18nService,
 ) -> None:
     """GoogleHealthAuthError, Forbidden, and retry on_terminal mark the week; active retry waits."""
-    from telegram.error import Forbidden
-
     from app.google_health.scoped import GoogleHealthAuthError
 
     settings = make_test_settings(
@@ -490,3 +489,97 @@ async def test_weekly_summary_retry_refreshes_state_and_aborts_if_disabled_or_un
     fetch_spy.assert_not_awaited()
     assert (await db.get_user(100)).last_weekly_summary_key == "2026-W50"
     assert (await db.get_user(202)).last_weekly_summary_key == "2026-W50"
+
+
+@pytest.mark.asyncio
+async def test_oauth_expiry_alert_fires_on_day_6_once(tmp_path: Path, i18n: I18nService) -> None:
+    db = await make_db(tmp_path, admin_id=777)
+    await db.save_oauth_tokens(
+        777,
+        access_token="acc",
+        refresh_token="ref",
+        expires_in_seconds=3600,
+        scope="scope1",
+    )
+
+    # Backdate refresh_issued_at to 6 days ago
+    six_days_ago = (datetime.now(UTC) - timedelta(days=6, hours=1)).isoformat()
+    async with db._connect() as conn:
+        await conn.execute("UPDATE oauth_tokens SET refresh_issued_at = ?", (six_days_ago,))
+        await conn.commit()
+
+    settings = make_test_settings(
+        tmp_path,
+        admin_telegram_user_id=777,
+        google_client_id="client-id",
+        oauth_testing_expiry_alert=True,
+    )
+    bot_mock = SimpleNamespace(send_message=AsyncMock())
+    ctx = make_context(bot=bot_mock, settings=settings, db=db, i18n=i18n)
+
+    await check_oauth_expiry_job(ctx)
+    assert bot_mock.send_message.await_count == 1
+
+    # Second run must not resend the same alert in the same cycle
+    await check_oauth_expiry_job(ctx)
+    assert bot_mock.send_message.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_oauth_expiry_alert_24h_ttl_forbidden_and_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    i18n: I18nService,
+) -> None:
+    """check_oauth_expiry_job uses 24h TTL, marks Forbidden sent, and continues after RetryAfter."""
+    db = await make_db(tmp_path, admin_id=777)
+    t1, _ = await db.create_invite_token(created_by=777, label="u2")
+    await db.redeem_invite_token(t1, telegram_user_id=778)
+    t2, _ = await db.create_invite_token(created_by=777, label="u3")
+    await db.redeem_invite_token(t2, telegram_user_id=779)
+    six_days_ago = (datetime.now(UTC) - timedelta(days=6, hours=1)).isoformat()
+    for uid in (777, 778, 779):
+        await db.save_oauth_tokens(
+            uid,
+            access_token=f"a{uid}",
+            refresh_token=f"r{uid}",
+            expires_in_seconds=3600,
+            scope="scope1",
+        )
+    async with db._connect() as conn:
+        await conn.execute("UPDATE oauth_tokens SET refresh_issued_at = ?", (six_days_ago,))
+        await conn.commit()
+
+    observed_ttls: list[int] = []
+    orig_save_state = db.save_oauth_state
+
+    async def spy_save_state(state: str, uid: int, ttl_minutes: int = 15) -> None:
+        observed_ttls.append(ttl_minutes)
+        await orig_save_state(state, uid, ttl_minutes=ttl_minutes)
+
+    monkeypatch.setattr(db, "save_oauth_state", spy_save_state)
+    monkeypatch.setattr("app.telegram.jobs.asyncio.sleep", AsyncMock())
+
+    async def fake_send(**kwargs):
+        cid = kwargs["chat_id"]
+        if cid == 777:
+            raise Forbidden("blocked")
+        if cid == 778:
+            raise RetryAfter(1)
+        return SimpleNamespace(message_id=1)
+
+    settings = make_test_settings(
+        tmp_path,
+        admin_telegram_user_id=777,
+        google_client_id="client-id",
+        oauth_testing_expiry_alert=True,
+    )
+    bot_mock = SimpleNamespace(send_message=AsyncMock(side_effect=fake_send))
+    ctx = make_context(bot=bot_mock, settings=settings, db=db, i18n=i18n)
+
+    await check_oauth_expiry_job(ctx)
+
+    assert observed_ttls == [24 * 60, 24 * 60, 24 * 60]
+    assert (await db.get_oauth_tokens(777)).expiry_alert_sent is True
+    assert (await db.get_oauth_tokens(778)).expiry_alert_sent is False
+    assert (await db.get_oauth_tokens(779)).expiry_alert_sent is True

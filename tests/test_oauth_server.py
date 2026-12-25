@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -11,7 +12,7 @@ from fastapi.testclient import TestClient
 from app.google_health.client import GoogleHealthClient
 from app.google_health.scoped import GoogleHealthAccountNotLinkedError
 from app.i18n.service import I18nService
-from app.oauth_server import create_oauth_app, exchange_code_for_tokens
+from app.oauth_server import GOOGLE_HEALTH_SCOPES, create_oauth_app, exchange_code_for_tokens
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.features.account import cmd_auth, cmd_delete_data, cmd_disconnect
 from tests.conftest import (
@@ -264,7 +265,7 @@ async def test_oauth_app_security_headers_healthz_error_state_and_xss_escape(
     tmp_path: Path,
     i18n: I18nService,
 ) -> None:
-    """Verify CSP/X-Frame-Options, openapi disabled, /healthz 503, error state consumption, and XSS escape."""
+    """Verify strict security headers, openapi disabled, /healthz 503, error state consumption, and XSS escape."""
     settings = make_test_settings(
         tmp_path,
         admin_telegram_user_id=111,
@@ -291,9 +292,13 @@ async def test_oauth_app_security_headers_healthz_error_state_and_xss_escape(
         )
         assert resp.status_code == 400
         assert "<script>" not in resp.text
-        assert "authorization_denied" in resp.text
-        assert resp.headers["X-Frame-Options"] == "DENY"
-        assert "frame-ancestors 'none'" in resp.headers["Content-Security-Policy"]
+        assert "alert(1)" not in resp.text
+        assert "<code>authorization_denied</code>" in resp.text
+        assert resp.headers.get("cache-control") == "no-store"
+        assert resp.headers.get("x-content-type-options") == "nosniff"
+        assert resp.headers.get("referrer-policy") == "no-referrer"
+        assert resp.headers.get("x-frame-options") == "DENY"
+        assert "frame-ancestors 'none'" in resp.headers.get("content-security-policy", "")
 
     assert await db.consume_oauth_state("state-to-consume-on-error") is None
 
@@ -303,10 +308,6 @@ async def test_exchange_code_partial_scopes_and_preserves_refresh_issued_at(
     tmp_path: Path,
 ) -> None:
     """Partial scopes are accepted with missing_scopes returned; reused refresh keeps refresh_issued_at."""
-    from datetime import UTC, datetime, timedelta
-
-    from app.oauth_server import GOOGLE_HEALTH_SCOPES
-
     settings = make_test_settings(
         tmp_path,
         admin_telegram_user_id=111,
@@ -411,3 +412,64 @@ async def test_exchange_code_does_not_revoke_existing_refresh_token_on_unlinked_
     assert len(revoked_bodies) == 1
     assert "brand-new-unlinked-acc" in revoked_bodies[0]
     assert "existing-ref-do-not-revoke" not in revoked_bodies[0]
+
+
+@pytest.mark.asyncio
+async def test_oauth_state_cross_user_hijack_and_revoked_user_rejected(tmp_path: Path) -> None:
+    """Verify OAuth state cannot be replayed or completed for a revoked/deleted user."""
+    settings = make_test_settings(
+        tmp_path,
+        google_client_id="cid",
+        google_client_secret="csec",
+        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
+    )
+    db = await make_db(tmp_path, admin_id=100, db_path=settings.database_path)
+    raw_tok, _ = await db.create_invite_token(created_by=100, label="member")
+    await db.redeem_invite_token(
+        raw_tok, telegram_user_id=202, username="member", display_name="Member"
+    )
+    await db.save_oauth_state("state-202", 202, ttl_minutes=15)
+
+    # Revoke member 202 before callback arrives
+    await db.delete_user_completely(202)
+
+    app = create_oauth_app(settings, db, i18n=I18nService(settings.i18n_locales_dir))
+    with TestClient(app) as client:
+        resp = client.get("/oauth/callback", params={"code": "code-202", "state": "state-202"})
+        assert resp.status_code == 400
+        # Replay attempt also fails
+        replay = client.get("/oauth/callback", params={"code": "code-202", "state": "state-202"})
+        assert replay.status_code == 400
+
+    assert await db.get_oauth_tokens(100) is None
+    assert await db.get_oauth_tokens(202) is None
+
+
+@pytest.mark.asyncio
+async def test_account_not_linked_unsafe_redirect_uri_xss_blocked(tmp_path: Path) -> None:
+    """Verify non-https redirect_uri values from Google error payloads are never rendered as href."""
+    settings = make_test_settings(tmp_path)
+    db = await make_db(tmp_path, admin_id=None, db_path=settings.database_path)
+
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            400,
+            json={
+                "error": {
+                    "code": 400,
+                    "details": [
+                        {
+                            "reason": "ACCOUNT_NOT_LINKED",
+                            "metadata": {"redirect_uri": "javascript:alert(1)"},
+                        }
+                    ],
+                }
+            },
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        gh = GoogleHealthClient(settings, db, http_client=http_client)
+        with pytest.raises(GoogleHealthAccountNotLinkedError) as exc_info:
+            await gh.verify_account_linked("acc-tok")
+
+    assert exc_info.value.redirect_uri is None
