@@ -9,7 +9,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.db import Database
-from app.google_health.client import GoogleHealthAccountNotLinkedError, GoogleHealthClient
+from app.google_health.client import GoogleHealthClient
+from app.google_health.scoped import GoogleHealthAccountNotLinkedError
 from app.i18n.service import I18nService
 from app.oauth_server import create_oauth_app, exchange_code_for_tokens
 from app.telegram.callbacks import handle_callback_query

@@ -456,7 +456,7 @@ async def test_coach_tools_handle_google_health_api_error_gracefully(
     )
     from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-    from app.google_health.client import GoogleHealthAPIError
+    from app.google_health.scoped import GoogleHealthAPIError
 
     db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()

@@ -11,8 +11,7 @@ from telegram.ext import ContextTypes
 
 from app.config import Settings
 from app.db import Database, UserRecord
-from app.google_health.oauth import revoke_google_token
-from app.oauth_server import build_authorization_url
+from app.google_health.oauth import build_authorization_url, revoke_google_token
 from app.telegram.auth import extract_invite_token, handle_invite_redemption
 from app.telegram.concurrency import get_user_locks
 from app.telegram.deps import I18nLike, get_authorized_and_i18n, refresh_user_and_i18n

@@ -11,8 +11,9 @@ from telegram.ext import ContextTypes
 
 from app.ai.coach import generate_weekly_summary_text, run_strategy_reality_check
 from app.db import Database, UserRecord
-from app.google_health.client import GoogleHealthAPIError, GoogleHealthAuthError, GoogleHealthClient
+from app.google_health.client import GoogleHealthClient
 from app.google_health.queries import get_daily_summary, get_health_range_summary
+from app.google_health.scoped import GoogleHealthAPIError, GoogleHealthAuthError
 from app.telegram.concurrency import get_user_locks
 from app.telegram.deps import (
     I18nLike,

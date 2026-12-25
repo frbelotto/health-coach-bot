@@ -26,7 +26,6 @@ from app.ai.prompts import (
 )
 from app.config import Settings
 from app.db import Database
-from app.google_health.client import GoogleHealthAPIError
 from app.google_health.models import (
     BodyMetricsSnapshot,
     DailyHealthSummary,
@@ -34,6 +33,7 @@ from app.google_health.models import (
     MealType,
     SleepSummary,
 )
+from app.google_health.scoped import GoogleHealthAPIError
 from app.i18n.service import I18nService
 from app.oauth_server import create_oauth_app
 from app.telegram.callbacks import handle_callback_query

@@ -676,7 +676,7 @@ async def test_graceful_403_degradation_and_lightweight_meal_context(tmp_path: P
 @pytest.mark.asyncio
 async def test_401_forces_refresh_and_persistent_401_raises_auth_error(tmp_path: Path) -> None:
     """HTTP 401 forces refresh even when local expires_at is future; persistent 401 raises AuthError."""
-    from app.google_health.client import GoogleHealthAuthError
+    from app.google_health.scoped import GoogleHealthAuthError
 
     db = Database(tmp_path / "test401.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
@@ -744,7 +744,7 @@ async def test_401_forces_refresh_and_persistent_401_raises_auth_error(tmp_path:
 @pytest.mark.asyncio
 async def test_refresh_does_not_resurrect_deleted_oauth_tokens(tmp_path: Path) -> None:
     """If tokens were deleted before acquiring refresh lock, refresh raises not_connected."""
-    from app.google_health.client import GoogleHealthAuthError
+    from app.google_health.scoped import GoogleHealthAuthError
 
     db = Database(tmp_path / "deltok.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
@@ -777,7 +777,7 @@ async def test_daily_rollup_chunks_total_calories_to_14_day_windows_and_no_post_
     tmp_path: Path,
 ) -> None:
     """30-day total-calories rollups split into <=14-day chunks; POST writes never retry on 502."""
-    from app.google_health.client import GoogleHealthAPIError
+    from app.google_health.scoped import GoogleHealthAPIError
 
     _settings, db, gh_client = await make_connected_gh_db(
         tmp_path,
@@ -830,7 +830,7 @@ async def test_daily_rollup_chunks_total_calories_to_14_day_windows_and_no_post_
 @pytest.mark.asyncio
 async def test_create_nutrition_log_handles_null_response_field(tmp_path: Path) -> None:
     """create_nutrition_log raises GoogleHealthAPIError (not AttributeError) when response is null."""
-    from app.google_health.client import GoogleHealthAPIError
+    from app.google_health.scoped import GoogleHealthAPIError
 
     def handler(_request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(200, json={"done": True, "response": None})
@@ -853,8 +853,9 @@ async def test_create_nutrition_log_handles_null_response_field(tmp_path: Path) 
 
 def test_build_session_interval_dst_safe_and_compact_7d_food_dedup() -> None:
     """build_session_interval uses UTC duration across DST transitions and compact_7d deduplicates >35-char names."""
+    from app.ai.context import compact_7d_nutrition_history
     from app.google_health.models import build_session_interval
-    from app.google_health.queries import compact_7d_nutrition_history
+    from app.google_health.parsers import parse_meal_log_point
 
     ny = ZoneInfo("America/New_York")
     # Fall-back: 2026-11-01 01:50 EDT (-04:00) + 20m -> 06:10Z (01:10 EST -05:00)
@@ -893,7 +894,8 @@ def test_build_session_interval_dst_safe_and_compact_7d_food_dedup() -> None:
             }
         },
     ]
-    compacted = compact_7d_nutrition_history(points, target_date=date(2026, 12, 4), tz=ny)
+    parsed = [item for p in points if (item := parse_meal_log_point(p, ny)) is not None]
+    compacted = compact_7d_nutrition_history(parsed, target_date=date(2026, 12, 4))
     assert compacted.count(long_name[:35]) == 1
 
 
@@ -951,43 +953,47 @@ async def test_request_401_on_final_retry_attempt_still_retries_with_refreshed_t
 
 @pytest.mark.asyncio
 async def test_client_wraps_invalid_json_in_domain_error(tmp_path: Path) -> None:
-    """Invalid JSON bodies on 200 responses raise domain errors, never JSONDecodeError."""
-    from app.google_health.client import GoogleHealthAPIError, GoogleHealthAuthError
-
-    def html_handler(_request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(200, content=b"<html>bad gateway</html>")
+    """Invalid or non-object JSON bodies on 200 responses raise domain errors."""
+    from app.google_health.scoped import GoogleHealthAPIError, GoogleHealthAuthError
 
     tz = ZoneInfo("UTC")
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(html_handler)) as http_client:
-        _settings, db, gh_client = await make_connected_gh_db(
-            tmp_path,
-            http_client=http_client,
-            access_token="expired-token",
-            refresh_token="refresh-tok",
-            expires_in_seconds=-60,
-            scope="all",
-        )
-        stale_record = await db.get_oauth_tokens(777)
-        assert stale_record is not None
-        with pytest.raises(GoogleHealthAuthError) as auth_exc:
-            await gh_client._refresh_access_token(stale_record)  # noqa: SLF001
-        assert auth_exc.value.error_key == "missing_access_token"
+    for idx, body in enumerate((b"<html>bad gateway</html>", b"[]", b"null")):
+        case_dir = tmp_path / f"case_{idx}"
+        case_dir.mkdir()
 
-        await db.save_oauth_tokens(
-            777,
-            access_token="valid-token",
-            refresh_token="refresh-tok",
-            expires_in_seconds=3600,
-            scope="all",
-        )
-        with pytest.raises(GoogleHealthAPIError) as api_exc:
-            await gh_client.for_user(777).daily_rollup(
-                "steps",
-                start_local=datetime(2026, 12, 1, 0, 0, tzinfo=tz),
-                end_local=datetime(2026, 12, 2, 0, 0, tzinfo=tz),
+        def _handler(_request: httpx2.Request, raw: bytes = body) -> httpx2.Response:
+            return httpx2.Response(200, content=raw)
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(_handler)) as http_client:
+            _settings, db, gh_client = await make_connected_gh_db(
+                case_dir,
+                http_client=http_client,
+                access_token="expired-token",
+                refresh_token="refresh-tok",
+                expires_in_seconds=-60,
+                scope="all",
             )
-        assert api_exc.value.status_code == 200
-        assert "Invalid JSON" in api_exc.value.message
+            stale_record = await db.get_oauth_tokens(777)
+            assert stale_record is not None
+            with pytest.raises(GoogleHealthAuthError) as auth_exc:
+                await gh_client._refresh_access_token(stale_record)  # noqa: SLF001
+            assert auth_exc.value.error_key == "missing_access_token"
+
+            await db.save_oauth_tokens(
+                777,
+                access_token="valid-token",
+                refresh_token="refresh-tok",
+                expires_in_seconds=3600,
+                scope="all",
+            )
+            with pytest.raises(GoogleHealthAPIError) as api_exc:
+                await gh_client.for_user(777).daily_rollup(
+                    "steps",
+                    start_local=datetime(2026, 12, 1, 0, 0, tzinfo=tz),
+                    end_local=datetime(2026, 12, 2, 0, 0, tzinfo=tz),
+                )
+            assert api_exc.value.status_code == 200
+            assert "Invalid JSON" in api_exc.value.message
 
 
 @pytest.mark.asyncio
@@ -997,7 +1003,7 @@ async def test_range_summary_partial_403_does_not_mask_total_outage(
     """A 403 on weight must not mask 500 errors across every other attempted query."""
     from unittest.mock import AsyncMock
 
-    from app.google_health.client import GoogleHealthAPIError
+    from app.google_health.scoped import GoogleHealthAPIError
 
     monkeypatch.setattr("app.google_health.client.asyncio.sleep", AsyncMock())
 
@@ -1031,8 +1037,8 @@ async def test_gather_cancels_siblings_immediately_on_auth_or_cancelled_error() 
     import asyncio
     import time
 
-    from app.google_health.client import GoogleHealthAuthError
     from app.google_health.queries import _gather_cancelling_on_auth_error
+    from app.google_health.scoped import GoogleHealthAuthError
 
     slow_cancelled = asyncio.Event()
 

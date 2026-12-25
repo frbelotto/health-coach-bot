@@ -884,7 +884,8 @@ async def test_account_not_linked_unsafe_redirect_uri_xss_blocked(tmp_path: Path
     """Verify non-https redirect_uri values from Google error payloads are never rendered as href."""
     import httpx2
 
-    from app.google_health.client import GoogleHealthAccountNotLinkedError, GoogleHealthClient
+    from app.google_health.client import GoogleHealthClient
+    from app.google_health.scoped import GoogleHealthAccountNotLinkedError
 
     db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()

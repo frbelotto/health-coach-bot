@@ -242,7 +242,7 @@ async def test_weekly_summary_terminal_outcomes_and_active_retry_dedup(
     """GoogleHealthAuthError, Forbidden, and retry on_terminal mark the week; active retry waits."""
     from telegram.error import Forbidden
 
-    from app.google_health.client import GoogleHealthAuthError
+    from app.google_health.scoped import GoogleHealthAuthError
 
     settings = make_test_settings(
         tmp_path,

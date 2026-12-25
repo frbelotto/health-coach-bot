@@ -2,9 +2,93 @@
 
 from __future__ import annotations
 
+from datetime import date, timedelta
+
 from app.ai.history import RECENT_TIPS_PREFIX, STRATEGY_CONTEXT_PREFIX
 from app.db import RecentCoachTip, UserProfileRecord
-from app.google_health.models import DailyHealthSummary, WeeklyHealthSummary
+from app.google_health.models import DailyHealthSummary, MealLogSummary, WeeklyHealthSummary
+
+
+def _compact_meal_bucket(meal_type: str, time_label: str) -> str:
+    """Map Google Health mealType + local HH:MM into a short readable bucket."""
+    mapping = {
+        "BREAKFAST": "Breakfast",
+        "LUNCH": "Lunch",
+        "DINNER": "Dinner",
+        "SNACK": "Snack",
+    }
+    label = mapping.get(meal_type.upper(), "")
+    if label:
+        return f"{label} ({time_label})"
+    return time_label
+
+
+def compact_7d_nutrition_history(
+    parsed_meals: list[tuple[date, MealLogSummary]],
+    *,
+    target_date: date,
+    max_chars: int = 1500,
+) -> str:
+    """Compact 7 days of parsed meal logs into ~300-400 tokens.
+
+    Intent:
+        Give meal analysis visibility into weekly eating patterns (including
+        meals logged directly in Fitbit / Google Health outside the bot) while
+        staying safely within BYOK free-tier TPM limits.
+
+    Constraints:
+        - Days ``-6`` to ``-2``: 1 compact daily summary line per day.
+        - Yesterday and Today: meals grouped by date and meal bucket.
+        - Hard-capped at ``max_chars``.
+    """
+    if not parsed_meals:
+        return ""
+
+    by_day: dict[date, list[MealLogSummary]] = {}
+    start_day = target_date - timedelta(days=6)
+    for day_d, meal in parsed_meals:
+        if start_day <= day_d <= target_date:
+            by_day.setdefault(day_d, []).append(meal)
+
+    if not by_day:
+        return ""
+
+    lines: list[str] = ["7-Day Nutrition History (Google Health):"]
+    yesterday = target_date - timedelta(days=1)
+
+    for day_d in sorted(by_day):
+        meals = sorted(by_day[day_d], key=lambda m: m.time_label)
+        if day_d < yesterday:
+            kcal = sum(m.calories_kcal for m in meals)
+            prot = sum(m.protein_grams for m in meals)
+            carbs = sum(m.carbs_grams for m in meals)
+            fat = sum(m.fat_grams for m in meals)
+            foods: list[str] = []
+            for m in meals:
+                short = m.food_name.strip()[:35]
+                if short and short not in foods:
+                    foods.append(short)
+                if len(foods) >= 6:
+                    break
+            foods_str = ", ".join(foods)
+            lines.append(
+                f"- {day_d.isoformat()}: {kcal:.0f} kcal | P:{prot:.0f}g C:{carbs:.0f}g F:{fat:.0f}g"
+                + (f" ({foods_str})" if foods_str else "")
+            )
+        else:
+            day_tag = "Today" if day_d == target_date else "Yesterday"
+            lines.append(f"- {day_tag} ({day_d.isoformat()}):")
+            for m in meals:
+                bucket = _compact_meal_bucket(m.meal_type, m.time_label)
+                lines.append(
+                    f"  * {bucket}: {m.food_name[:60]} — "
+                    f"{m.calories_kcal:.0f} kcal (P:{m.protein_grams:.0f}g C:{m.carbs_grams:.0f}g F:{m.fat_grams:.0f}g)"
+                )
+
+    result = "\n".join(lines)
+    if len(result) > max_chars:
+        result = result[: max(max_chars - 3, 0)].rstrip() + "..."
+    return result
 
 
 def format_profile_for_prompt(profile: UserProfileRecord | None) -> str:

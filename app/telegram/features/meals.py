@@ -20,7 +20,7 @@ from app.ai.analyzer import (
     refine_meal,
 )
 from app.ai.coach import run_coach_chat
-from app.ai.context import format_meal_coach_context
+from app.ai.context import compact_7d_nutrition_history, format_meal_coach_context
 from app.ai.models import IntentKind, MealAnalysisResult
 from app.ai.personas import CoachBehaviorConfig
 from app.ai.router import classify_intent
@@ -33,14 +33,14 @@ from app.barcode import (
 )
 from app.config import Settings
 from app.db import Database, MealDraftRecord, UserRecord
-from app.google_health.client import (
-    GoogleHealthAPIError,
-    GoogleHealthAuthError,
-    GoogleHealthClient,
-    ScopedGoogleHealthClient,
-)
+from app.google_health.client import GoogleHealthClient
 from app.google_health.models import build_hydration_log_payload, build_nutrition_log_payload
 from app.google_health.queries import get_meal_context_bundle, get_today_meal_context
+from app.google_health.scoped import (
+    GoogleHealthAPIError,
+    GoogleHealthAuthError,
+    ScopedGoogleHealthClient,
+)
 from app.llm_types import UserLLMConfig
 from app.telegram.concurrency import get_user_locks
 from app.telegram.deps import (
@@ -202,8 +202,13 @@ async def _build_meal_context(
     if gh_client is None:
         today_summary, recent_7d_nutrition = None, None
     elif include_history:
-        today_summary, recent_7d_nutrition = await get_meal_context_bundle(
+        today_summary, recent_7d_meals = await get_meal_context_bundle(
             gh_client, target_date=target_date, tz=i18n.tz, include_7d_history=True
+        )
+        recent_7d_nutrition = (
+            compact_7d_nutrition_history(recent_7d_meals, target_date=target_date) or None
+            if recent_7d_meals
+            else None
         )
     else:
         today_summary = await get_today_meal_context(gh_client, target_date=target_date, tz=i18n.tz)

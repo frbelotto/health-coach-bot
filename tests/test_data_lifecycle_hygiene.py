@@ -13,7 +13,7 @@ from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, UserPro
 
 from app.ai.models import MealAnalysisResult
 from app.db import Database, hash_oauth_state
-from app.google_health.client import GoogleHealthAPIError
+from app.google_health.scoped import GoogleHealthAPIError
 from app.i18n.service import TEMPLATES_DIR, I18nService
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.features.meals import handle_photo

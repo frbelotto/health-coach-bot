@@ -4,9 +4,8 @@ import contextlib
 import html
 import logging
 import re
-import secrets
 from collections.abc import Awaitable, Callable
-from urllib.parse import urlencode
+from typing import Any
 
 import httpx2
 from fastapi import FastAPI, HTTPException, Query
@@ -14,18 +13,17 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from app.config import Settings
 from app.db import Database
-from app.google_health.client import (
-    GoogleHealthAccountNotLinkedError,
-    GoogleHealthAPIError,
-    GoogleHealthAuthError,
-    GoogleHealthClient,
-)
+from app.google_health.client import GoogleHealthClient
 from app.google_health.oauth import (
-    GOOGLE_AUTH_URL,
     GOOGLE_HEALTH_SCOPES,
     GOOGLE_TOKEN_URL,
     extract_oauth_error_code,
     revoke_google_token,
+)
+from app.google_health.scoped import (
+    GoogleHealthAccountNotLinkedError,
+    GoogleHealthAPIError,
+    GoogleHealthAuthError,
 )
 from app.i18n.service import I18nService, i18n_for_user
 
@@ -41,6 +39,8 @@ OAUTH_SECURITY_HEADERS = {
 }
 _SAFE_OAUTH_ERROR_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _CODE_TAG_RE = re.compile(r"&lt;(/?)code&gt;")
+
+OAuthCompleteCallback = Callable[[int, str, str | None, list[str] | None], Awaitable[None]]
 
 
 def _escape_oauth_text(text: str, *, allow_code: bool = False) -> str:
@@ -68,28 +68,148 @@ def _sanitize_oauth_error_code(raw_error: str) -> str:
     return "authorization_denied"
 
 
-async def build_authorization_url(
+def _render_oauth_html(title: str, body_html: str, *, status_code: int = 200) -> HTMLResponse:
+    """Render a complete HTML response with strict security headers."""
+    safe_title = html.escape(title)
+    return HTMLResponse(
+        content=(
+            "<!DOCTYPE html>"
+            f"<html><head><meta charset='utf-8'><title>{safe_title}</title></head>"
+            "<body style='font-family: -apple-system, sans-serif; padding: 24px;'>"
+            f"{body_html}"
+            "</body></html>"
+        ),
+        status_code=status_code,
+        headers=OAUTH_SECURITY_HEADERS,
+    )
+
+
+def _render_oauth_page(
+    title: str,
+    heading: str,
+    paragraphs: tuple[tuple[str, bool], ...],
+    *,
+    extra_html: str = "",
+    status_code: int = 400,
+) -> HTMLResponse:
+    """Render a heading plus escaped paragraphs for an OAuth callback status page."""
+    parts = [f"<h2>{_escape_oauth_text(heading)}</h2>"]
+    parts.extend(
+        f"<p>{_escape_oauth_text(text, allow_code=allow_code)}</p>"
+        for text, allow_code in paragraphs
+    )
+    if extra_html:
+        parts.append(extra_html)
+    return _render_oauth_html(title, "".join(parts), status_code=status_code)
+
+
+def _render_not_linked_page(title: str, user_i18n: Any, redirect_uri: str | None) -> HTMLResponse:
+    """Render the ACCOUNT_NOT_LINKED error page with a safe HTTPS onboarding link when present."""
+    safe_uri = (
+        redirect_uri
+        if isinstance(redirect_uri, str) and redirect_uri.startswith("https://")
+        else None
+    )
+    link_html = (
+        f'<p><a href="{html.escape(safe_uri, quote=True)}" rel="noopener noreferrer">'
+        f"{html.escape(safe_uri)}</a></p>"
+        if safe_uri
+        else ""
+    )
+    return _render_oauth_page(
+        title,
+        user_i18n.msg("oauth_page.error_not_linked_heading"),
+        ((user_i18n.msg("oauth_page.error_not_linked_body"), True),),
+        extra_html=link_html,
+        status_code=400,
+    )
+
+
+async def _notify_oauth_complete(
+    callback: OAuthCompleteCallback | None,
+    telegram_user_id: int,
+    status: str,
+    redirect_uri: str | None,
+    missing_scopes: list[str] | None,
+) -> None:
+    """Invoke the optional OAuth completion callback without failing the HTTP response."""
+    if callback is None:
+        return
+    try:
+        await callback(telegram_user_id, status, redirect_uri, missing_scopes)
+    except Exception as notify_exc:
+        logger.warning(
+            "Failed to notify user %s of OAuth %s: %s",
+            telegram_user_id,
+            status,
+            notify_exc,
+        )
+
+
+async def _post_token_exchange(
+    client: httpx2.AsyncClient, payload: dict[str, str]
+) -> dict[str, Any]:
+    """POST the authorization_code exchange payload and validate a JSON object response."""
+    resp = await client.post(GOOGLE_TOKEN_URL, data=payload)
+    if resp.status_code >= 400:
+        error_code = extract_oauth_error_code(resp)
+        logger.error(
+            "OAuth authorization code exchange failed (status=%s, error=%s)",
+            resp.status_code,
+            error_code,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="Failed to exchange authorization code with Google OAuth.",
+        )
+    data = resp.json()
+    if not isinstance(data, dict):
+        raise HTTPException(
+            status_code=400,
+            detail="Failed to exchange authorization code with Google OAuth.",
+        )
+    return data
+
+
+async def _verify_and_persist_tokens(
+    *,
+    client: httpx2.AsyncClient,
     settings: Settings,
     db: Database,
+    gh_client: GoogleHealthClient | None,
     telegram_user_id: int,
-    *,
-    ttl_minutes: int = 15,
-) -> str:
-    """Build OAuth 2.0 authorization URL with per-user anti-CSRF state persisted in SQLite."""
-    state = secrets.token_urlsafe(24)
-    await db.save_oauth_state(state, telegram_user_id, ttl_minutes=ttl_minutes)
+    access_token: str,
+    refresh_token: str,
+    new_refresh_token: str | None,
+    expires_in: int,
+    scope: str,
+) -> None:
+    """Verify Google Health linkage and persist tokens, revoking newly minted tokens on failure."""
+    verifier = gh_client or GoogleHealthClient(settings, db, http_client=client)
+    try:
+        await verifier.verify_account_linked(access_token)
+    except GoogleHealthAccountNotLinkedError:
+        await revoke_google_token(str(new_refresh_token or access_token), http_client=client)
+        raise
 
-    params = {
-        "client_id": settings.google_client_id,
-        "redirect_uri": settings.google_redirect_uri,
-        "response_type": "code",
-        "scope": " ".join(GOOGLE_HEALTH_SCOPES),
-        "access_type": "offline",
-        "prompt": "consent",
-        "include_granted_scopes": "true",
-        "state": state,
-    }
-    return f"{GOOGLE_AUTH_URL}?{urlencode(params)}"
+    lock_ctx = (
+        gh_client.refresh_lock(telegram_user_id)
+        if gh_client is not None
+        else contextlib.nullcontext()
+    )
+    try:
+        async with lock_ctx:
+            await db.save_oauth_tokens(
+                telegram_user_id,
+                access_token=access_token,
+                refresh_token=refresh_token,
+                expires_in_seconds=expires_in,
+                scope=scope,
+                reset_refresh_issued_at=bool(new_refresh_token),
+            )
+    except Exception:
+        await revoke_google_token(str(new_refresh_token or access_token), http_client=client)
+        raise
 
 
 async def exchange_code_for_tokens(
@@ -124,23 +244,9 @@ async def exchange_code_for_tokens(
         gh_client.http_client if gh_client is not None else httpx2.AsyncClient(timeout=20.0)
     )
     try:
-        resp = await client.post(GOOGLE_TOKEN_URL, data=payload)
-        if resp.status_code >= 400:
-            error_code = extract_oauth_error_code(resp)
-            logger.error(
-                "OAuth authorization code exchange failed (status=%s, error=%s)",
-                resp.status_code,
-                error_code,
-            )
-            raise HTTPException(
-                status_code=400,
-                detail="Failed to exchange authorization code with Google OAuth.",
-            )
-        data = resp.json()
-
+        data = await _post_token_exchange(client, payload)
         access_token = data.get("access_token")
         new_refresh_token = data.get("refresh_token")
-        received_new_refresh = bool(new_refresh_token)
         refresh_token = new_refresh_token
         expires_in = int(data.get("expires_in", 3600))
         scope = str(data.get("scope", " ".join(GOOGLE_HEALTH_SCOPES)))
@@ -162,58 +268,22 @@ async def exchange_code_for_tokens(
                     detail="Google did not return a refresh_token. Retry with prompt=consent.",
                 )
 
-        verifier = gh_client or GoogleHealthClient(settings, db, http_client=client)
-        try:
-            await verifier.verify_account_linked(str(access_token))
-        except GoogleHealthAccountNotLinkedError:
-            await revoke_google_token(
-                str(new_refresh_token or access_token),
-                http_client=client,
-            )
-            raise
-
-        lock_ctx = (
-            gh_client.refresh_lock(telegram_user_id)
-            if gh_client is not None
-            else contextlib.nullcontext()
+        await _verify_and_persist_tokens(
+            client=client,
+            settings=settings,
+            db=db,
+            gh_client=gh_client,
+            telegram_user_id=telegram_user_id,
+            access_token=str(access_token),
+            refresh_token=str(refresh_token),
+            new_refresh_token=str(new_refresh_token) if new_refresh_token else None,
+            expires_in=expires_in,
+            scope=scope,
         )
-        try:
-            async with lock_ctx:
-                await db.save_oauth_tokens(
-                    telegram_user_id,
-                    access_token=str(access_token),
-                    refresh_token=str(refresh_token),
-                    expires_in_seconds=expires_in,
-                    scope=scope,
-                    reset_refresh_issued_at=received_new_refresh,
-                )
-        except Exception:
-            await revoke_google_token(
-                str(new_refresh_token or access_token),
-                http_client=client,
-            )
-            raise
-
         return missing_scopes
     finally:
         if owns_client:
             await client.aclose()
-
-
-def _render_oauth_html(title: str, body_html: str, *, status_code: int = 200) -> HTMLResponse:
-    """Render a complete HTML response with strict security headers."""
-    safe_title = html.escape(title)
-    return HTMLResponse(
-        content=(
-            "<!DOCTYPE html>"
-            f"<html><head><meta charset='utf-8'><title>{safe_title}</title></head>"
-            "<body style='font-family: -apple-system, sans-serif; padding: 24px;'>"
-            f"{body_html}"
-            "</body></html>"
-        ),
-        status_code=status_code,
-        headers=OAUTH_SECURITY_HEADERS,
-    )
 
 
 def create_oauth_app(
@@ -221,8 +291,7 @@ def create_oauth_app(
     db: Database,
     i18n: I18nService | None = None,
     gh_client: GoogleHealthClient | None = None,
-    on_oauth_complete: Callable[[int, str, str | None, list[str] | None], Awaitable[None]]
-    | None = None,
+    on_oauth_complete: OAuthCompleteCallback | None = None,
     healthcheck: Callable[[], Awaitable[bool]] | None = None,
 ) -> FastAPI:
     """Create local FastAPI OAuth app (exposed via Tailscale Funnel on /oauth/callback)."""
@@ -252,46 +321,29 @@ def create_oauth_app(
             if state:
                 await db.consume_oauth_state(state)
             safe_error = _sanitize_oauth_error_code(error)
-            return _render_oauth_html(
+            return _render_oauth_page(
                 page_title,
+                active_i18n.msg("oauth_page.error_denied_heading"),
                 (
-                    f"<h2>{_escape_oauth_text(active_i18n.msg('oauth_page.error_denied_heading'))}</h2>"
-                    f"<p>{_escape_oauth_text(active_i18n.msg('oauth_page.error_denied_detail', error=safe_error), allow_code=True)}</p>"
-                    f"<p>{_escape_oauth_text(active_i18n.msg('oauth_page.error_denied_hint'), allow_code=True)}</p>"
+                    (active_i18n.msg("oauth_page.error_denied_detail", error=safe_error), True),
+                    (active_i18n.msg("oauth_page.error_denied_hint"), True),
                 ),
-                status_code=400,
             )
 
         if not code or not state:
-            return _render_oauth_html(
+            return _render_oauth_page(
                 page_title,
-                (
-                    f"<h2>{_escape_oauth_text(active_i18n.msg('oauth_page.error_missing_params_heading'))}</h2>"
-                    f"<p>{_escape_oauth_text(active_i18n.msg('oauth_page.error_missing_params_body'), allow_code=True)}</p>"
-                ),
-                status_code=400,
+                active_i18n.msg("oauth_page.error_missing_params_heading"),
+                ((active_i18n.msg("oauth_page.error_missing_params_body"), True),),
             )
 
         telegram_user_id = await db.consume_oauth_state(state)
-        if telegram_user_id is None:
-            return _render_oauth_html(
+        user = await db.get_user(telegram_user_id) if telegram_user_id is not None else None
+        if telegram_user_id is None or user is None:
+            return _render_oauth_page(
                 page_title,
-                (
-                    f"<h2>{_escape_oauth_text(active_i18n.msg('oauth_page.error_invalid_state_heading'))}</h2>"
-                    f"<p>{_escape_oauth_text(active_i18n.msg('oauth_page.error_invalid_state_body'), allow_code=True)}</p>"
-                ),
-                status_code=400,
-            )
-
-        user = await db.get_user(telegram_user_id)
-        if user is None:
-            return _render_oauth_html(
-                page_title,
-                (
-                    f"<h2>{_escape_oauth_text(active_i18n.msg('oauth_page.error_invalid_state_heading'))}</h2>"
-                    f"<p>{_escape_oauth_text(active_i18n.msg('oauth_page.error_invalid_state_body'), allow_code=True)}</p>"
-                ),
-                status_code=400,
+                active_i18n.msg("oauth_page.error_invalid_state_heading"),
+                ((active_i18n.msg("oauth_page.error_invalid_state_body"), True),),
             )
 
         user_i18n = i18n_for_user(active_i18n, user)
@@ -310,40 +362,10 @@ def create_oauth_app(
                 "Google Health account not linked for user=%s during OAuth callback",
                 telegram_user_id,
             )
-            if on_oauth_complete is not None:
-                try:
-                    await on_oauth_complete(
-                        telegram_user_id,
-                        "account_not_linked",
-                        exc.redirect_uri,
-                        None,
-                    )
-                except Exception as notify_exc:
-                    logger.warning(
-                        "Failed to notify user %s of unlinked account: %s",
-                        telegram_user_id,
-                        notify_exc,
-                    )
-            safe_uri = (
-                exc.redirect_uri
-                if isinstance(exc.redirect_uri, str) and exc.redirect_uri.startswith("https://")
-                else None
+            await _notify_oauth_complete(
+                on_oauth_complete, telegram_user_id, "account_not_linked", exc.redirect_uri, None
             )
-            link_html = (
-                f'<p><a href="{html.escape(safe_uri, quote=True)}" rel="noopener noreferrer">'
-                f"{html.escape(safe_uri)}</a></p>"
-                if safe_uri
-                else ""
-            )
-            return _render_oauth_html(
-                user_title,
-                (
-                    f"<h2>{_escape_oauth_text(user_i18n.msg('oauth_page.error_not_linked_heading'))}</h2>"
-                    f"<p>{_escape_oauth_text(user_i18n.msg('oauth_page.error_not_linked_body'), allow_code=True)}</p>"
-                    f"{link_html}"
-                ),
-                status_code=400,
-            )
+            return _render_not_linked_page(user_title, user_i18n, exc.redirect_uri)
         except (
             HTTPException,
             GoogleHealthAuthError,
@@ -356,41 +378,25 @@ def create_oauth_app(
             logger.warning(
                 "OAuth callback token exchange failed for user=%s: %s", telegram_user_id, exc
             )
-            return _render_oauth_html(
+            return _render_oauth_page(
                 user_title,
-                (
-                    f"<h2>{_escape_oauth_text(user_i18n.msg('oauth_page.error_exchange_failed_heading'))}</h2>"
-                    f"<p>{_escape_oauth_text(user_i18n.msg('oauth_page.error_exchange_failed_body'), allow_code=True)}</p>"
-                ),
-                status_code=400,
+                user_i18n.msg("oauth_page.error_exchange_failed_heading"),
+                ((user_i18n.msg("oauth_page.error_exchange_failed_body"), True),),
             )
 
-        if on_oauth_complete is not None:
-            try:
-                await on_oauth_complete(
-                    telegram_user_id,
-                    "connected",
-                    None,
-                    missing_scopes,
-                )
-            except Exception as notify_exc:
-                logger.warning(
-                    "Failed to notify user %s of OAuth success: %s", telegram_user_id, notify_exc
-                )
-
-        partial_note_html = (
-            f"<p>{_escape_oauth_text(user_i18n.msg('oauth_page.partial_scopes_note'), allow_code=True)}</p>"
-            if missing_scopes
-            else ""
+        await _notify_oauth_complete(
+            on_oauth_complete, telegram_user_id, "connected", None, missing_scopes
         )
-        return _render_oauth_html(
+        paragraphs: list[tuple[str, bool]] = [
+            (user_i18n.msg("oauth_page.success_body_stored"), False),
+        ]
+        if missing_scopes:
+            paragraphs.append((user_i18n.msg("oauth_page.partial_scopes_note"), True))
+        paragraphs.append((user_i18n.msg("oauth_page.success_body_close"), False))
+        return _render_oauth_page(
             user_title,
-            (
-                f"<h2>{_escape_oauth_text(user_i18n.msg('oauth_page.success_heading'))}</h2>"
-                f"<p>{_escape_oauth_text(user_i18n.msg('oauth_page.success_body_stored'))}</p>"
-                f"{partial_note_html}"
-                f"<p>{_escape_oauth_text(user_i18n.msg('oauth_page.success_body_close'))}</p>"
-            ),
+            user_i18n.msg("oauth_page.success_heading"),
+            tuple(paragraphs),
             status_code=200,
         )
 

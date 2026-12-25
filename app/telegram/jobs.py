@@ -14,8 +14,8 @@ from app.ai.errors import AIErrorAction, classify_ai_error
 from app.config import Settings
 from app.db import Database, UserRecord
 from app.google_health.client import GoogleHealthClient
+from app.google_health.oauth import build_authorization_url
 from app.i18n.service import I18nService, i18n_for_user
-from app.oauth_server import build_authorization_url
 from app.telegram.announcements import (
     ANNOUNCEMENT_DISPATCH_INTERVAL_SECONDS,
     dispatch_due_pending_announcements,

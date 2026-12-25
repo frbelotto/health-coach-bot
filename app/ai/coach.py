@@ -29,13 +29,13 @@ from app.ai.prompts import build_coach_system_prompt, build_summary_system_promp
 from app.ai.runner import run_agent_with_timeout
 from app.config import Settings
 from app.db import Database
-from app.google_health.client import (
+from app.google_health.models import WeeklyHealthSummary
+from app.google_health.queries import get_daily_summary, get_health_range_summary
+from app.google_health.scoped import (
     GoogleHealthAPIError,
     GoogleHealthAuthError,
     ScopedGoogleHealthProtocol,
 )
-from app.google_health.models import WeeklyHealthSummary
-from app.google_health.queries import get_daily_summary, get_health_range_summary
 from app.llm_types import UserLLMConfig
 
 _COACH_TIMEOUT_SECONDS = 120.0

@@ -18,7 +18,7 @@ from app.ai.coach import (
     run_coach_chat,
     run_strategy_reality_check,
 )
-from app.ai.context import format_meal_coach_context
+from app.ai.context import compact_7d_nutrition_history, format_meal_coach_context
 from app.ai.history import (
     RECENT_TIPS_PREFIX,
     STRATEGY_CONTEXT_PREFIX,
@@ -26,13 +26,15 @@ from app.ai.history import (
 from app.ai.models import HydrationItem, MealAnalysisResult, MealItem
 from app.ai.personas import CoachBehaviorConfig
 from app.db import Database
-from app.google_health.client import GoogleHealthAuthError, GoogleHealthClient
+from app.google_health.client import GoogleHealthClient
 from app.google_health.models import (
     BodyMetricsSnapshot,
+    MealLogSummary,
     MealType,
     WeeklyHealthSummary,
 )
-from app.google_health.queries import compact_7d_nutrition_history, get_meal_context_bundle
+from app.google_health.queries import get_meal_context_bundle
+from app.google_health.scoped import GoogleHealthAuthError
 from app.i18n.service import I18nService
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.formatters import format_meal_preview, format_profile
@@ -41,45 +43,128 @@ from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 def test_compact_7d_nutrition_history_formats_older_and_recent_days() -> None:
     """Compact -6..-2 into 1 line/day and Yesterday/Today grouped by meal bucket."""
-    tz = ZoneInfo("America/Sao_Paulo")
     today = date(2026, 12, 14)
-    points = [
-        {
-            "nutritionLog": {
-                "interval": {"startTime": "2026-12-10T15:00:00Z"},
-                "mealType": "LUNCH",
-                "foodDisplayName": "Chicken Rice",
-                "energy": {"kcal": 620},
-                "totalCarbohydrate": {"grams": 60},
-                "totalFat": {"grams": 15},
-                "nutrients": [{"nutrient": "PROTEIN", "quantity": {"grams": 45}}],
-            }
-        },
-        {
-            "nutritionLog": {
-                "interval": {"startTime": "2026-12-13T12:00:00Z"},
-                "mealType": "BREAKFAST",
-                "foodDisplayName": "Oats & Whey",
-                "energy": {"kcal": 380},
-                "totalCarbohydrate": {"grams": 40},
-                "totalFat": {"grams": 8},
-                "nutrients": [{"nutrient": "PROTEIN", "quantity": {"grams": 32}}],
-            }
-        },
-        {
-            "nutritionLog": {
-                "interval": {"startTime": "2026-12-14T15:30:00Z"},
-                "mealType": "LUNCH",
-                "foodDisplayName": "Salmon Salad",
-                "energy": {"kcal": 510},
-                "totalCarbohydrate": {"grams": 20},
-                "totalFat": {"grams": 24},
-                "nutrients": [{"nutrient": "PROTEIN", "quantity": {"grams": 42}}],
-            }
-        },
+    parsed_meals = [
+        (
+            date(2026, 12, 10),
+            MealLogSummary(
+                time_label="12:00",
+                meal_type="LUNCH",
+                food_name="Chicken Rice",
+                calories_kcal=620,
+                carbs_grams=60,
+                fat_grams=15,
+                protein_grams=45,
+            ),
+        ),
+        (
+            date(2026, 12, 13),
+            MealLogSummary(
+                time_label="09:00",
+                meal_type="BREAKFAST",
+                food_name="Oats & Whey",
+                calories_kcal=380,
+                carbs_grams=40,
+                fat_grams=8,
+                protein_grams=32,
+            ),
+        ),
+        (
+            date(2026, 12, 14),
+            MealLogSummary(
+                time_label="12:30",
+                meal_type="LUNCH",
+                food_name="Salmon Salad",
+                calories_kcal=510,
+                carbs_grams=20,
+                fat_grams=24,
+                protein_grams=42,
+            ),
+        ),
     ]
 
-    compacted = compact_7d_nutrition_history(points, target_date=today, tz=tz)
+    compacted = compact_7d_nutrition_history(parsed_meals, target_date=today)
+    assert "2026-12-10: 620 kcal" in compacted
+    assert "Yesterday (2026-12-13):" in compacted
+    assert "Oats & Whey" in compacted
+    assert "Today (2026-12-14):" in compacted
+    assert "Salmon Salad" in compacted
+
+
+@pytest.mark.asyncio
+async def test_meal_context_bundle_returns_uncompacted_parsed_meals() -> None:
+    """get_meal_context_bundle(..., include_7d_history=True) returns uncompacted parsed meals."""
+    tz = ZoneInfo("America/Sao_Paulo")
+    today = date(2026, 12, 14)
+
+    async def fake_rollup(data_type: str, **_kwargs: Any) -> list[dict[str, Any]]:
+        if data_type == "nutrition-log":
+            return [
+                {
+                    "civilStartTime": {"date": {"year": 2026, "month": 12, "day": 14}},
+                    "nutritionLog": {"energy": {"kcalSum": 510}},
+                }
+            ]
+        return []
+
+    async def fake_reconcile(data_type: str, **_kwargs: Any) -> list[dict[str, Any]]:
+        if data_type == "nutrition-log":
+            return [
+                {
+                    "nutritionLog": {
+                        "interval": {"startTime": "2026-12-10T15:00:00Z"},
+                        "mealType": "LUNCH",
+                        "foodDisplayName": "Chicken Rice",
+                        "energy": {"kcal": 620},
+                        "totalCarbohydrate": {"grams": 60},
+                        "totalFat": {"grams": 15},
+                        "nutrients": [{"nutrient": "PROTEIN", "quantity": {"grams": 45}}],
+                    }
+                },
+                {
+                    "nutritionLog": {
+                        "interval": {"startTime": "2026-12-13T12:00:00Z"},
+                        "mealType": "BREAKFAST",
+                        "foodDisplayName": "Oats & Whey",
+                        "energy": {"kcal": 380},
+                        "totalCarbohydrate": {"grams": 40},
+                        "totalFat": {"grams": 8},
+                        "nutrients": [{"nutrient": "PROTEIN", "quantity": {"grams": 32}}],
+                    }
+                },
+                {
+                    "nutritionLog": {
+                        "interval": {"startTime": "2026-12-14T15:30:00Z"},
+                        "mealType": "LUNCH",
+                        "foodDisplayName": "Salmon Salad",
+                        "energy": {"kcal": 510},
+                        "totalCarbohydrate": {"grams": 20},
+                        "totalFat": {"grams": 24},
+                        "nutrients": [{"nutrient": "PROTEIN", "quantity": {"grams": 42}}],
+                    }
+                },
+            ]
+        return []
+
+    fake_client = SimpleNamespace(
+        daily_rollup=AsyncMock(side_effect=fake_rollup),
+        reconcile=AsyncMock(side_effect=fake_reconcile),
+    )
+    summary, recent_7d_meals = await get_meal_context_bundle(
+        fake_client,  # type: ignore[arg-type]
+        target_date=today,
+        tz=tz,
+        include_7d_history=True,
+    )
+    assert summary is not None
+    assert summary.calories_consumed_kcal == 510.0
+    assert isinstance(recent_7d_meals, list)
+    assert len(recent_7d_meals) == 3
+    assert all(
+        isinstance(day_d, date) and isinstance(meal, MealLogSummary)
+        for day_d, meal in recent_7d_meals
+    )
+    compacted = compact_7d_nutrition_history(recent_7d_meals, target_date=today)
     assert "2026-12-10: 620 kcal" in compacted
     assert "Yesterday (2026-12-13):" in compacted
     assert "Oats & Whey" in compacted
