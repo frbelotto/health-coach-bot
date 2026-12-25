@@ -182,5 +182,14 @@
   "coach_style.summary_badge_heni": "HENI",
   "onboarding.coach_style_prompt": "🎭 <b>Optional: Choose Your Coach Style</b>\n\nBy default, your Coach uses a warm, gentle tone (<b>Gentle Nutritionist</b>). You can pick another style now or change it anytime in <code>/profile</code> → <b>Coach Style</b>:",
   "strategy.running": "🎯 Analyzing your last 30 days of Google Health data and profile...",
-  "strategy.error": "⚠️ Could not generate your strategy plan right now. Please try again."
+  "strategy.error": "⚠️ Could not generate your strategy plan right now. Please try again.",
+  "feedback.prompt": "🐞 <b>Send Feedback</b>\n\nDescribe the bug, unexpected AI response, or suggestion (up to 2,000 characters), or send <code>/cancel</code>.",
+  "feedback.empty": "⚠️ Feedback message cannot be empty. Run <code>/feedback &lt;message&gt;</code> and describe what happened.",
+  "feedback.too_long": "⚠️ Your feedback is too long ({length} chars). Please keep it under {max_len} characters.",
+  "feedback.confirm_notice": "🛡️ <b>Confirm Feedback Submission</b>\n\n<blockquote>{message}</blockquote>\n\nTapping <b>Confirm &amp; Send</b> will deliver this message to the administrator <b>together with recent technical logs and recent bot interactions</b> (text excerpts only — excluding photos, voice notes, and API keys).",
+  "feedback.cooldown": "⏳ Please wait about {minutes} minute(s) before sending another feedback report.",
+  "feedback.sent": "✅ Thank you! Your feedback and diagnostic report were sent to the administrator.",
+  "feedback.cancelled": "❌ Feedback cancelled.",
+  "feedback.expired": "⏳ This feedback preview has expired or was already used. Run /feedback again.",
+  "feedback.delivery_error": "⚠️ Could not deliver your feedback to the administrator right now. Please try again later."
 }

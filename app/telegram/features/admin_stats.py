@@ -12,6 +12,7 @@ from app.config import Settings
 from app.db import Database, UserRecord
 from app.i18n.service import I18nLike
 from app.telegram.auth import is_admin, require_admin_message
+from app.telegram.deps import user_observability_context
 from app.telegram.messaging import edit_query_message_safe, reply_html_safe
 from app.telegram.retry import RetryQueueService
 
@@ -176,15 +177,16 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     auth = await require_admin_message(update, context)
     if auth is None or not update.message:
         return
-    _user, settings, db = auth
+    user, settings, db = auth
     days = _parse_stats_days(getattr(context, "args", None))
-    text, keyboard = await build_stats_html_and_keyboard(
-        db=db,
-        settings=settings,
-        bot_data=context.bot_data,
-        days=days,
-    )
-    await reply_html_safe(update.message, text, reply_markup=keyboard)
+    async with user_observability_context(user.telegram_user_id, context):
+        text, keyboard = await build_stats_html_and_keyboard(
+            db=db,
+            settings=settings,
+            bot_data=context.bot_data,
+            days=days,
+        )
+        await reply_html_safe(update.message, text, reply_markup=keyboard)
 
 
 async def handle_stats_callback(

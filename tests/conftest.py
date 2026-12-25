@@ -75,6 +75,7 @@ class RecordingBot:
     def __init__(self, *, username: str = "health_coach_test_bot") -> None:
         self.username = username
         self.sent_messages: list[dict[str, object]] = []
+        self.sent_documents: list[dict[str, object]] = []
         self.edited_messages: list[dict[str, object]] = []
         self.deleted_messages: list[dict[str, object]] = []
         self.chat_actions: list[dict[str, object]] = []
@@ -101,6 +102,13 @@ class RecordingBot:
     async def send_chat_action(self, **kwargs: object) -> bool:
         self.chat_actions.append(dict(kwargs))
         return True
+
+    async def send_document(self, **kwargs: object) -> SimpleNamespace:
+        self._next_id += 1
+        record = dict(kwargs)
+        record["message_id"] = self._next_id
+        self.sent_documents.append(record)
+        return SimpleNamespace(message_id=self._next_id)
 
 
 def make_test_jpeg_bytes(

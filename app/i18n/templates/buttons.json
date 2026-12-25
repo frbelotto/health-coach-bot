@@ -34,5 +34,7 @@
   "day_6": "Sun",
   "privacy_accept": "✅ I Understand & Continue",
   "delete_data_confirm": "🗑️ Yes, Delete All My Data",
-  "delete_data_cancel": "↩️ Cancel"
+  "delete_data_cancel": "↩️ Cancel",
+  "feedback_confirm": "✅ Confirm & Send",
+  "feedback_cancel": "❌ Cancel"
 }

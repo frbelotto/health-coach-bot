@@ -18,6 +18,7 @@ from app.telegram.deps import get_observability_hub, scope_gh_client
 from app.telegram.features.account import handle_deldata_callback, handle_privacy_callback
 from app.telegram.features.admin_announce import handle_announce_callback
 from app.telegram.features.admin_stats import handle_stats_callback
+from app.telegram.features.feedback import handle_feedback_callback
 from app.telegram.features.meal_callbacks import handle_meal_callback
 from app.telegram.features.profile import handle_profile_callback
 from app.telegram.messaging import answer_callback_safe, edit_query_message_safe
@@ -30,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 def _needs_user_lock(action: str, target: str) -> bool:
     """Return True when a callback action mutates per-user state and requires serialization."""
-    if action in ("save", "cancel", "toggle", "undo", "ann"):
+    if action in ("save", "cancel", "toggle", "undo", "ann", "fb"):
         return True
     if action == "deldata" and target == "confirm":
         return True
@@ -112,6 +113,18 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
             if action == "stats":
                 await handle_stats_callback(
+                    context=context,
+                    query=query,
+                    target=target,
+                    active_user=active_user,
+                    settings=settings,
+                    db=db,
+                    i18n=i18n,
+                )
+                return
+
+            if action == "fb":
+                await handle_feedback_callback(
                     context=context,
                     query=query,
                     target=target,

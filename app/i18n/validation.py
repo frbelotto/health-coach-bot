@@ -24,6 +24,7 @@ COMMAND_ORDER = (
     "llm",
     "auth",
     "disconnect",
+    "feedback",
     "delete_data",
 )
 ADMIN_COMMAND_ORDER = ("invite", "users", "revoke", "announce", "stats")

@@ -48,6 +48,7 @@ from app.telegram.features.admin_stats import cmd_stats
 from app.telegram.features.admin_users import cmd_invite, cmd_revoke, cmd_users
 from app.telegram.features.barcode import cmd_barcode, handle_image_document
 from app.telegram.features.coach import cmd_summary, cmd_today
+from app.telegram.features.feedback import cmd_feedback
 from app.telegram.features.llm_setup import cmd_llm
 from app.telegram.features.onboarding import handle_onboarding_callback
 from app.telegram.features.onboarding_gate import handle_onboarding_message
@@ -196,6 +197,7 @@ def build_telegram_application(
     app.add_handler(CommandHandler("revoke", cmd_revoke))
     app.add_handler(CommandHandler("announce", cmd_announce))
     app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("feedback", cmd_feedback))
 
     app.add_handler(CallbackQueryHandler(handle_callback_query))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
