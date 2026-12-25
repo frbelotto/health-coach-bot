@@ -552,3 +552,43 @@ async def test_profile_and_llm_callbacks_clear_conflicting_text_states(
                 assert 100 in state_map, f"{callback_data} must keep {key}"
             else:
                 assert 100 not in state_map, f"{callback_data} must clear {key}"
+
+
+@pytest.mark.asyncio
+async def test_profile_lang_tz_clears_conflicting_text_states(
+    tmp_path: Path,
+    settings: Settings,
+    i18n: I18nService,
+) -> None:
+    """prof:lang_tz clears conflicting text states before entering reconfigure onboarding."""
+    from app.telegram.state import (
+        ADMIN_ANNOUNCE_STATES_KEY,
+        LLM_SETUP_STATES_KEY,
+        WEEKLY_TIME_STATES_KEY,
+        peek_onboarding_state,
+        set_ephemeral_state,
+    )
+
+    db = await make_db(tmp_path, with_llm=True)
+    await db.update_user_locale(
+        100, language_code="en-US", language_name="English", iana_timezone="UTC"
+    )
+    conflicting_keys = (
+        CUSTOM_PERSONA_STATES_KEY,
+        WEEKLY_TIME_STATES_KEY,
+        ADMIN_ANNOUNCE_STATES_KEY,
+        LLM_SETUP_STATES_KEY,
+    )
+    bot_data: dict[str, object] = {"settings": settings, "db": db, "i18n": i18n}
+    for key in conflicting_keys:
+        state_map: dict[int, object] = {}
+        set_ephemeral_state(state_map, 100, "stale")
+        bot_data[key] = state_map
+
+    ctx = make_context(bot=SimpleNamespace(), bot_data=bot_data)
+    await handle_callback_query(make_callback_update("prof:lang_tz", user_id=100), ctx)
+
+    for key in conflicting_keys:
+        assert 100 not in bot_data[key]  # type: ignore[operator]
+    onb = peek_onboarding_state(bot_data, 100)
+    assert onb is not None and onb.stage == "awaiting_input" and onb.mode == "reconfigure"

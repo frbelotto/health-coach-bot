@@ -28,6 +28,23 @@ _MAX_DEFAULT_ROLLUP_DAYS = 90
 _MAX_PAGINATION_PAGES = 50
 
 
+def _parse_json_object(resp: httpx2.Response) -> dict[str, Any]:
+    """Decode an HTTP response body into a JSON object or raise ``GoogleHealthAPIError``."""
+    if not resp.content:
+        return {}
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise GoogleHealthAPIError(
+            resp.status_code, "Invalid JSON response from Google Health API."
+        ) from exc
+    if not isinstance(data, dict):
+        raise GoogleHealthAPIError(
+            resp.status_code, "Invalid JSON response from Google Health API."
+        )
+    return data
+
+
 class GoogleHealthClient:
     """Async HTTP client for Google Health API v4 with per-user on-demand OAuth refresh."""
 
@@ -107,14 +124,7 @@ class GoogleHealthClient:
             )
         if resp.status_code >= 400:
             raise GoogleHealthAPIError(resp.status_code, resp.text)
-        if not resp.content:
-            return {}
-        try:
-            return dict(resp.json())
-        except ValueError as exc:
-            raise GoogleHealthAPIError(
-                resp.status_code, "Invalid JSON returned by Google Health identity endpoint."
-            ) from exc
+        return _parse_json_object(resp)
 
     async def _refresh_access_token(
         self,
@@ -226,19 +236,7 @@ class GoogleHealthClient:
             if resp.status_code >= 400:
                 raise GoogleHealthAPIError(resp.status_code, resp.text)
 
-            if not resp.content:
-                return {}
-            try:
-                data = resp.json()
-            except ValueError as exc:
-                raise GoogleHealthAPIError(
-                    resp.status_code, "Invalid JSON response from Google Health API."
-                ) from exc
-            if not isinstance(data, dict):
-                raise GoogleHealthAPIError(
-                    resp.status_code, "Invalid JSON response from Google Health API."
-                )
-            return data
+            return _parse_json_object(resp)
 
     # ------------------------------------------------------------------
     # Write and Delete

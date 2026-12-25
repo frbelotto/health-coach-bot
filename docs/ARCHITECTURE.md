@@ -57,6 +57,7 @@ flowchart TD
     L3I18N --> L2AI
     L3BC --> L2AI
     L3BC --> L1BC
+    L3BC --> L1GH
     L2AI --> L1DB
     L2AI --> L1GH
     L2AI --> L0

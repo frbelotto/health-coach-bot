@@ -598,3 +598,111 @@ async def test_oauth_expiry_alert_24h_ttl_forbidden_and_retry_after(
     assert (await db.get_oauth_tokens(777)).expiry_alert_sent is True
     assert (await db.get_oauth_tokens(778)).expiry_alert_sent is False
     assert (await db.get_oauth_tokens(779)).expiry_alert_sent is True
+
+
+@pytest.mark.asyncio
+async def test_weekly_summary_retry_auth_and_forbidden_show_aborted_notice(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    i18n: I18nService,
+) -> None:
+    """Retried weekly summaries aborting on auth error or Forbidden show already_finished."""
+    from app.google_health.scoped import GoogleHealthAuthError
+
+    settings = _weekly_settings(tmp_path)
+    db = await make_db(tmp_path, admin_id=None)
+    await _seed_weekly_user(db, 100, is_admin=True)
+    await _seed_weekly_user(db, 202)
+
+    attempts: dict[int, int] = {100: 0, 202: 0}
+
+    async def fake_fetch(*, user, **_kw):
+        attempts[user.telegram_user_id] += 1
+        if attempts[user.telegram_user_id] == 1:
+            raise ModelUnavailableError("m", "503")
+        if user.telegram_user_id == 100:
+            return None, GoogleHealthAuthError("session_expired")
+        return "Summary 202", None
+
+    edits_by_chat: dict[int, list[str]] = {100: [], 202: []}
+    msg_seq = 0
+
+    async def fake_send(**kwargs):
+        nonlocal msg_seq
+        if kwargs["chat_id"] == 202 and "Summary 202" in kwargs["text"]:
+            raise Forbidden("bot was blocked by the user")
+        msg_seq += 1
+        return SimpleNamespace(message_id=msg_seq)
+
+    async def fake_edit(**kwargs):
+        edits_by_chat.setdefault(kwargs["chat_id"], []).append(kwargs["text"])
+
+    monkeypatch.setattr("app.telegram.jobs.fetch_and_generate_weekly_summary", fake_fetch)
+    job_queue = SimpleNamespace(
+        run_once=lambda *a, **kw: SimpleNamespace(schedule_removal=lambda: None)
+    )
+    bot_mock = SimpleNamespace(
+        send_message=AsyncMock(side_effect=fake_send),
+        edit_message_text=AsyncMock(side_effect=fake_edit),
+    )
+    rq = RetryQueueService(retry_delays=(60,))
+    ctx = make_context(
+        bot=bot_mock,
+        job_queue=job_queue,
+        settings=settings,
+        db=db,
+        gh_client=GoogleHealthClient(settings, db),
+        i18n=i18n,
+        retry_queue=rq,
+    )
+    await weekly_summary_dispatcher_job(ctx, now_utc=datetime(2026, 12, 7, 9, 5, tzinfo=UTC))
+    for uid in (100, 202):
+        task_id = next(t.task_id for t in rq._tasks.values() if t.telegram_user_id == uid)
+        await rq.execute_task(task_id, bot=bot_mock, job_queue=job_queue, i18n=i18n)
+        assert (await db.get_user(uid)).last_weekly_summary_key == "2026-W50"
+        assert edits_by_chat[uid][-1] == i18n.msg("ai_retry.already_finished")
+
+
+@pytest.mark.asyncio
+async def test_cmd_summary_retry_auth_error_shows_aborted_notice(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    i18n: I18nService,
+    bot: RecordingBot,
+) -> None:
+    """Retried /summary returning GoogleHealthAuthError shows already_finished instead of resolved."""
+    from app.google_health.scoped import GoogleHealthAuthError
+    from app.telegram.features.coach import cmd_summary
+    from tests.conftest import make_update
+
+    settings = _weekly_settings(tmp_path)
+    db = await make_db(tmp_path, admin_id=None)
+    await _seed_weekly_user(db, 100, is_admin=True)
+    calls = 0
+
+    async def fake_fetch(**_kw):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ModelUnavailableError("m", "503")
+        return None, GoogleHealthAuthError("session_expired")
+
+    monkeypatch.setattr("app.telegram.features.coach.fetch_and_generate_weekly_summary", fake_fetch)
+    job_queue = SimpleNamespace(
+        run_once=lambda *a, **kw: SimpleNamespace(schedule_removal=lambda: None)
+    )
+    rq = RetryQueueService(retry_delays=(60,))
+    ctx = make_context(
+        bot=bot,
+        job_queue=job_queue,
+        settings=settings,
+        db=db,
+        gh_client=GoogleHealthClient(settings, db),
+        i18n=i18n,
+        retry_queue=rq,
+    )
+    await cmd_summary(make_update(user_id=100), ctx)
+    task_id = next(iter(rq._tasks))
+    await rq.execute_task(task_id, bot=bot, job_queue=job_queue, i18n=i18n)
+    assert any(i18n.msg("auth_errors.session_expired") in str(m["text"]) for m in bot.sent_messages)
+    assert bot.edited_messages[-1]["text"] == i18n.msg("ai_retry.already_finished")

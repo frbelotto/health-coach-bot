@@ -1161,3 +1161,30 @@ async def test_gather_cancels_siblings_immediately_on_auth_or_cancelled_error() 
         await wrapper
     assert outer_slow_cancelled.is_set()
     assert outer_sibling_cancelled.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_body", [b"null", b"[]", b"<html>bad"])
+async def test_verify_account_linked_rejects_non_object_and_invalid_json(
+    tmp_path: Path,
+    raw_body: bytes,
+) -> None:
+    """verify_account_linked raises GoogleHealthAPIError on non-object or invalid JSON bodies."""
+    from app.google_health.scoped import GoogleHealthAPIError
+
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=raw_body, headers={"content-type": "application/json"})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        _settings, _db, gh_client = await make_connected_gh_db(
+            tmp_path,
+            http_client=http_client,
+            access_token="valid-token",
+            refresh_token="refresh-tok",
+            expires_in_seconds=3600,
+            scope="all",
+        )
+        with pytest.raises(GoogleHealthAPIError) as exc_info:
+            await gh_client.verify_account_linked("valid-token")
+    assert exc_info.value.status_code == 200
+    assert "Invalid JSON" in str(exc_info.value)

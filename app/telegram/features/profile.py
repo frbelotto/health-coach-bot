@@ -368,6 +368,7 @@ async def handle_profile_callback(
         if await db.get_user_llm_config(user_id) is None:
             await edit_query_message_safe(query, text=i18n.msg("llm.not_configured"))
             return
+        clear_conflicting_text_states(context.bot_data, user_id)
         start_onboarding_state(context.bot_data, user_id, mode="reconfigure")
         await edit_query_message_safe(
             query, text=i18n.msg("profile.lang_tz_prompt"), parse_mode="HTML"

@@ -104,7 +104,7 @@ async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if llm_config is None:
             return
 
-        async def _run_summary(is_retry: bool) -> None:
+        async def _run_summary(is_retry: bool) -> str | None:
             ref = await refresh_for_retry(
                 update,
                 context,
@@ -115,7 +115,7 @@ async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 db=db,
             )
             if ref is None:
-                return
+                return "weekly_aborted"
             active_user, active_i18n, active_llm = ref
             text, auth_exc = await fetch_and_generate_weekly_summary(
                 context=context,
@@ -130,10 +130,11 @@ async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     f"🔐 {active_i18n.msg(f'auth_errors.{auth_exc.error_key}')}",
                     is_retry=is_retry,
                 )
-                return
+                return "weekly_aborted"
             if text is None:
                 raise RuntimeError("Weekly summary generation returned no text without auth error.")
             await reply_text_for_flow(update, context, text, is_retry=is_retry)
+            return None
 
         await execute_ai_flow(
             update,

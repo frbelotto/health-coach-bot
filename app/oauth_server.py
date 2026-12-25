@@ -376,7 +376,9 @@ def create_oauth_app(
             RuntimeError,
         ) as exc:
             logger.warning(
-                "OAuth callback token exchange failed for user=%s: %s", telegram_user_id, exc
+                "OAuth callback token exchange failed for user=%s: %s",
+                telegram_user_id,
+                exc.__class__.__name__,
             )
             return _render_oauth_page(
                 user_title,

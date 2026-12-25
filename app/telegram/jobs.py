@@ -233,7 +233,7 @@ async def _dispatch_weekly_summary_for_user(
             if auth_exc is not None:
                 await _send_error_safe(f"🔐 {active_i18n.msg(f'auth_errors.{auth_exc.error_key}')}")
                 await _mark_done()
-                return None
+                return "weekly_aborted"
             if summary_text is None:
                 raise RuntimeError("Weekly summary generation returned no text without auth error.")
             try:
@@ -248,7 +248,7 @@ async def _dispatch_weekly_summary_for_user(
                     active_user.telegram_user_id,
                 )
                 await _mark_done()
-                return None
+                return "weekly_aborted"
             if sent is not None:
                 await _mark_done()
             return None
