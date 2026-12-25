@@ -3,9 +3,16 @@
 import ast
 import subprocess
 import sys
+import tomllib
+import warnings
 from pathlib import Path
 
+import pytest
+
+from app.db.migrations import RETIRE_IN_VERSION, SCHEMA_USER_VERSION
+
 APP_ROOT = Path(__file__).resolve().parent.parent / "app"
+PYPROJECT_PATH = APP_ROOT.parent / "pyproject.toml"
 
 
 def _module_name_for(path: Path) -> str:
@@ -290,3 +297,79 @@ def test_no_future_annotations_or_production_asserts_in_app() -> None:
     assert not assert_violations, "Found production `assert` statements under app/:\n" + "\n".join(
         assert_violations
     )
+
+
+def _parse_semver_tuple(raw: str) -> tuple[int, int, int]:
+    """Parse a semantic version string (ignoring optional pre-release/build suffix) into a 3-tuple."""
+    cleaned = raw.strip().split("-", maxsplit=1)[0].split("+", maxsplit=1)[0]
+    parts = cleaned.split(".")
+    if len(parts) < 3:
+        raise ValueError(f"Expected MAJOR.MINOR.PATCH version string, got {raw!r}")
+    return int(parts[0]), int(parts[1]), int(parts[2])
+
+
+def _warn_if_one_off_migration_expired(
+    *,
+    current_version: str,
+    retire_in_version: str,
+    schema_user_version: int,
+) -> None:
+    """Emit a non-failing UserWarning once project version reaches or passes RETIRE_IN_VERSION."""
+    if _parse_semver_tuple(current_version) >= _parse_semver_tuple(retire_in_version):
+        warnings.warn(
+            (
+                f"RETIRE-AFTER: {retire_in_version} — current version is {current_version}. "
+                "Remove the disposable one-off Google preset migration in "
+                "app/db/migrations.py, app/db/base.py, app/main.py, app/telegram/alerts.py, "
+                "tests/test_llm_preset_migration.py, the temporary startup-alert assertions in "
+                "tests/test_telemetry_and_stats.py, and the temporary retirement-warning "
+                "import/helpers/tests in tests/test_architecture_guardrails.py. "
+                f"Keep PRAGMA user_version >= {schema_user_version} reserved so future migrations "
+                f"start at >= {schema_user_version + 1}."
+            ),
+            UserWarning,
+            stacklevel=2,
+        )
+
+
+def test_warn_expired_one_off_migrations() -> None:
+    """Soft reminder (non-failing) when disposable one-off migrations reach their target version."""
+    data = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
+    current_version = str(data["project"]["version"])
+    _warn_if_one_off_migration_expired(
+        current_version=current_version,
+        retire_in_version=RETIRE_IN_VERSION,
+        schema_user_version=SCHEMA_USER_VERSION,
+    )
+
+
+def test_one_off_migration_retirement_warning_triggers_at_target_version() -> None:
+    """Verify the retirement warning stays silent at 0.5.2 and fires at >= 0.6.0."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _warn_if_one_off_migration_expired(
+            current_version="0.5.2",
+            retire_in_version="0.6.0",
+            schema_user_version=1,
+        )
+    assert not caught
+
+    for version in ("0.6.0", "0.7.0"):
+        with pytest.warns(UserWarning, match=r"RETIRE-AFTER: 0\.6\.0") as record:
+            _warn_if_one_off_migration_expired(
+                current_version=version,
+                retire_in_version="0.6.0",
+                schema_user_version=1,
+            )
+        msg = str(record[0].message)
+        for path in (
+            "app/db/migrations.py",
+            "app/db/base.py",
+            "app/main.py",
+            "app/telegram/alerts.py",
+            "tests/test_llm_preset_migration.py",
+            "tests/test_telemetry_and_stats.py",
+            "tests/test_architecture_guardrails.py",
+        ):
+            assert path in msg
+        assert "PRAGMA user_version >= 1" in msg

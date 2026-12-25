@@ -37,6 +37,7 @@ from app.google_health.models import WeeklyHealthSummary
 from app.i18n.service import I18nService
 from app.i18n.translator import create_catalog_translator_agent, create_onboarding_parser_agent
 from app.llm_types import (
+    PROVIDER_PRESETS,
     AllowedProvider,
     KeyValidationStatus,
     UserLLMConfig,
@@ -340,3 +341,44 @@ async def test_generate_weekly_summary_uses_coach_role_with_preloaded_summary(
     out = await generate_weekly_summary_text(deps, preloaded_summary=summary)
     assert out == "Resumo OK"
     assert seen_roles == [ModelRole.COACH]
+
+
+def test_google_preset_uses_gemini_helium_and_buffer_fallback_order() -> None:
+    preset = PROVIDER_PRESETS[AllowedProvider.GOOGLE]
+    assert preset.default_model == "gemini-helium"
+    assert preset.fast_model == "gemini-3.5-flash-lite"
+    assert preset.coach_model == "gemini-4-hydrogen"
+    assert preset.fallback_models == (
+        "gemini-3.8-flash",
+        "gemini-helium",
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+    )
+
+    cfg = UserLLMConfig.from_preset(AllowedProvider.GOOGLE, "AIzaUserSpecificKey12345")
+
+    m_default = build_model(cfg, role=ModelRole.DEFAULT)
+    m_coach = build_model(cfg, role=ModelRole.COACH)
+    m_fast = build_model(cfg, role=ModelRole.FAST)
+
+    assert isinstance(m_default, FallbackModel)
+    assert [m.model_name for m in m_default.models] == [
+        "gemini-helium",
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+    ]
+    assert isinstance(m_coach, FallbackModel)
+    assert [m.model_name for m in m_coach.models] == [
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-helium",
+        "gemini-3.5-flash-lite",
+    ]
+    assert isinstance(m_fast, FallbackModel)
+    assert [m.model_name for m in m_fast.models] == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-helium",
+        "gemini-4-hydrogen",
+    ]

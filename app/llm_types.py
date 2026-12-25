@@ -48,10 +48,15 @@ PROVIDER_PRESETS: frozendict[AllowedProvider, ProviderPreset] = frozendict(
             provider=AllowedProvider.GOOGLE,
             display_name="Google Gemini (Free Tier)",
             hint="Get a free API key at aistudio.google.com",
-            default_model="gemini-3.8-flash",
+            default_model="gemini-helium",
             fast_model="gemini-3.5-flash-lite",
             coach_model="gemini-4-hydrogen",
-            fallback_models=("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen"),
+            fallback_models=(
+                "gemini-3.8-flash",
+                "gemini-helium",
+                "gemini-4-hydrogen",
+                "gemini-3.5-flash-lite",
+            ),
         ),
         AllowedProvider.OPENAI: ProviderPreset(
             provider=AllowedProvider.OPENAI,

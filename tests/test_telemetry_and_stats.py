@@ -16,6 +16,7 @@ from app.ai.analyzer import analyze_new_meal
 from app.ai.models import IntentRoute, MealAnalysisResult
 from app.ai.router import classify_intent
 from app.db import Database
+from app.db.migrations import GooglePresetMigrationResult
 from app.i18n.service import I18nService
 from app.observability import (
     REDACTED,
@@ -277,6 +278,75 @@ async def test_admin_alert_service_filters_transient_errors_and_enforces_cooldow
     now[0] += 301.0
     assert await service.send_critical_error_alert(source="job", exc=err) is True
     assert "1 similar/burst alert(s) suppressed" in str(bot.sent_messages[-1]["text"])
+
+
+@pytest.mark.asyncio
+async def test_admin_startup_alert_includes_google_preset_migration_only_when_impacted(
+    tmp_path: Path,
+    bot: RecordingBot,
+) -> None:
+    """Startup alert appends aggregate Google preset migration counts only when migrated > 0."""
+    settings = make_test_settings(
+        tmp_path,
+        admin_telegram_user_id=100,
+        admin_alerts_enabled=True,
+    )
+    service = AdminAlertService(settings, bot)
+
+    assert (
+        await service.send_startup_alert(
+            db_ok=True,
+            logfire_enabled=False,
+            google_preset_migration=GooglePresetMigrationResult(
+                executed=True,
+                migrated=3,
+                custom_kept=1,
+            ),
+        )
+        is True
+    )
+    impacted_text = str(bot.sent_messages[-1]["text"])
+    assert "gemini-helium" in impacted_text
+    assert "3 migrated" in impacted_text
+    assert "1 custom kept" in impacted_text
+
+    for migration in (
+        GooglePresetMigrationResult(executed=True, migrated=0, custom_kept=2),
+        GooglePresetMigrationResult(executed=False, migrated=0, custom_kept=0),
+        None,
+    ):
+        assert (
+            await service.send_startup_alert(
+                db_ok=True,
+                logfire_enabled=False,
+                google_preset_migration=migration,
+            )
+            is True
+        )
+        text = str(bot.sent_messages[-1]["text"])
+        assert "gemini-helium" not in text
+        assert "migrated" not in text
+
+    disabled_settings = make_test_settings(
+        tmp_path,
+        admin_telegram_user_id=100,
+        admin_alerts_enabled=False,
+    )
+    disabled_service = AdminAlertService(disabled_settings, bot)
+    sent_before = len(bot.sent_messages)
+    assert (
+        await disabled_service.send_startup_alert(
+            db_ok=True,
+            logfire_enabled=False,
+            google_preset_migration=GooglePresetMigrationResult(
+                executed=True,
+                migrated=3,
+                custom_kept=0,
+            ),
+        )
+        is False
+    )
+    assert len(bot.sent_messages) == sent_before
 
 
 def test_logfire_stays_inert_without_token_or_under_pytest(tmp_path: Path) -> None:

@@ -355,6 +355,7 @@ async def run() -> None:
                             if isinstance(tg_bot_data, dict)
                             else False
                         ),
+                        google_preset_migration=db.last_google_preset_migration,
                     )
                 await oauth_server.serve()
             finally:
