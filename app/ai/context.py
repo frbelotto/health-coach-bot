@@ -1,0 +1,148 @@
+"""Prompt context formatters shared across meal analysis, Coach chat, and Strategy."""
+
+from __future__ import annotations
+
+from app.ai.history import RECENT_TIPS_PREFIX, STRATEGY_CONTEXT_PREFIX
+from app.db import RecentCoachTip, UserProfileRecord
+from app.google_health.models import DailyHealthSummary, WeeklyHealthSummary
+
+
+def format_profile_for_prompt(profile: UserProfileRecord | None) -> str:
+    """Format a user profile into a single compact line for Coach/summary prompts."""
+    if not profile:
+        return "No personal profile configured yet."
+    return (
+        f"Goal: {profile.goal or 'not set'} | "
+        f"Preferences: {profile.dietary_preferences or 'not set'} | "
+        f"Restrictions: {profile.restrictions or 'none'} | "
+        f"Routine & Training: {profile.routine_and_training or 'not set'} | "
+        f"Active Plan: {profile.active_plan or 'not set'} | "
+        f"Notes: {profile.notes or '-'}"
+    )
+
+
+def format_recent_tips_for_prompt(tips: list[RecentCoachTip], *, header: str | None = None) -> str:
+    """Format recent meal coach tips newest-first for short-term accountability memory."""
+    lines = [header if header is not None else RECENT_TIPS_PREFIX]
+    for tip in tips:
+        meal_label = f" [{tip.meal_type}]" if tip.meal_type else ""
+        lines.append(
+            f"- {tip.created_at.date().isoformat()}{meal_label} {tip.summary_text[:50]}: "
+            f"{tip.coach_tip}"
+        )
+    if header is None:
+        lines.append("]")
+    return "\n".join(lines)
+
+
+def format_meal_coach_context(
+    profile: UserProfileRecord | None,
+    today_summary: DailyHealthSummary | None,
+    *,
+    recent_7d_nutrition: str | None = None,
+    recent_tips: list[RecentCoachTip] | None = None,
+) -> str:
+    """Build a compact context block with profile, today's totals, and optional 7-day memory."""
+    lines: list[str] = []
+
+    if profile and any(
+        [
+            profile.goal.strip(),
+            profile.dietary_preferences.strip(),
+            profile.restrictions.strip(),
+            profile.routine_and_training.strip(),
+            profile.active_plan.strip(),
+            profile.notes.strip(),
+        ]
+    ):
+        lines.append("User profile:")
+        if profile.goal.strip():
+            lines.append(f"- Goal: {profile.goal.strip()}")
+        if profile.dietary_preferences.strip():
+            lines.append(f"- Dietary preferences: {profile.dietary_preferences.strip()}")
+        if profile.restrictions.strip():
+            lines.append(f"- Restrictions: {profile.restrictions.strip()}")
+        if profile.routine_and_training.strip():
+            lines.append(f"- Routine & training: {profile.routine_and_training.strip()}")
+        if profile.active_plan.strip():
+            lines.append(f"- Active plan & daily targets: {profile.active_plan.strip()}")
+        if profile.notes.strip():
+            lines.append(f"- Coach notes: {profile.notes.strip()}")
+
+    if today_summary is not None:
+        lines.append(
+            f"Today so far ({today_summary.day.isoformat()}) before this entry: "
+            f"{today_summary.calories_consumed_kcal:.0f} kcal consumed | "
+            f"P:{today_summary.protein_grams:.1f}g C:{today_summary.carbs_grams:.1f}g "
+            f"F:{today_summary.fat_grams:.1f}g Fiber:{today_summary.fiber_grams:.1f}g | "
+            f"Water: {today_summary.hydration_ml:.0f} ml"
+        )
+        if today_summary.total_calories_kcal > 0:
+            lines.append(
+                f"- Total energy burned today so far: {today_summary.total_calories_kcal:.0f} kcal"
+            )
+        if today_summary.exercises:
+            workout_labels = [
+                f"{ex.display_name or ex.exercise_type} ({ex.duration_minutes} min)"
+                for ex in today_summary.exercises
+            ]
+            lines.append(f"- Workouts today: {', '.join(workout_labels)}")
+
+    if recent_7d_nutrition and recent_7d_nutrition.strip():
+        lines.append(recent_7d_nutrition.strip())
+
+    if recent_tips:
+        lines.append(
+            format_recent_tips_for_prompt(
+                recent_tips[:5], header="Recent saved meal coach tips (newest first):"
+            )
+        )
+
+    return "\n".join(lines)
+
+
+def format_30d_strategy_telemetry(summary: WeeklyHealthSummary) -> str:
+    """Compact 30-day Google Health telemetry into a concise digest for Strategy & Reality Check."""
+    lines = [
+        f"{STRATEGY_CONTEXT_PREFIX} ({summary.start_date.isoformat()} to {summary.end_date.isoformat()})",
+        (
+            f"- Averages: {summary.avg_calories_kcal:.0f} kcal/day | "
+            f"Protein: {summary.avg_protein_grams:.1f} g/day | "
+            f"Hydration: {summary.avg_hydration_ml:.0f} ml/day | "
+            f"Steps: {summary.avg_steps:,}/day"
+        ),
+        (
+            f"- Energy & Sleep: {summary.avg_total_calories_kcal:.0f} kcal burned/day | "
+            f"Avg balance: {summary.avg_calorie_balance_kcal if summary.avg_calorie_balance_kcal is not None else 'n/a'} kcal | "
+            f"Sleep: {summary.avg_sleep_minutes} min/night | "
+            f"AZM: {summary.avg_active_zone_minutes} min/day"
+        ),
+        (
+            f"- Workouts (30d): {summary.total_exercises} sessions "
+            f"({summary.total_exercise_minutes} total min)"
+        ),
+    ]
+    if summary.body_snapshot is not None:
+        snap = summary.body_snapshot
+        body_parts: list[str] = []
+        if snap.latest_weight_kg is not None:
+            body_parts.append(f"Weight={snap.latest_weight_kg:.1f}kg")
+        if snap.weight_7d_avg_kg is not None:
+            body_parts.append(f"7d_avg={snap.weight_7d_avg_kg:.1f}kg")
+        if snap.weight_30d_delta_kg is not None:
+            body_parts.append(f"30d_delta={snap.weight_30d_delta_kg:+.2f}kg")
+        if snap.latest_body_fat_pct is not None:
+            body_parts.append(f"BodyFat={snap.latest_body_fat_pct:.1f}%")
+        if snap.bmi is not None:
+            body_parts.append(f"BMI={snap.bmi:.1f}")
+        if snap.latest_vo2_max is not None:
+            body_parts.append(f"VO2max={snap.latest_vo2_max:.1f}")
+        if body_parts:
+            lines.append(f"- Body & Fitness: {', '.join(body_parts)}")
+    if summary.avg_resting_heart_rate_bpm is not None or summary.avg_hrv_ms is not None:
+        lines.append(
+            f"- Recovery: RHR={summary.avg_resting_heart_rate_bpm or 'n/a'} bpm | "
+            f"HRV={summary.avg_hrv_ms or 'n/a'} ms"
+        )
+    lines.append("]")
+    return "\n".join(lines)

@@ -35,12 +35,13 @@ from app.barcode import BarcodeLookupResult, BarcodeLookupStatus, BarcodeProduct
 from app.config import Settings
 from app.db import Database
 from app.google_health.models import WeeklyHealthSummary
-from app.i18n.service import (
-    TEMPLATES_DIR,
-    I18nService,
-    _contains_telegram_html,
-    _is_valid_telegram_html,
+from app.i18n._common import (
+    contains_telegram_html as _contains_telegram_html,
 )
+from app.i18n._common import (
+    is_valid_telegram_html as _is_valid_telegram_html,
+)
+from app.i18n.service import TEMPLATES_DIR, I18nService
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.features.coach import cmd_summary
 from app.telegram.features.meals import handle_photo

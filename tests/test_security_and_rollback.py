@@ -10,7 +10,7 @@ import pytest
 from pydantic_ai import BinaryContent
 from pydantic_ai.messages import ModelRequest, UserPromptPart
 
-from app.ai.coach import (
+from app.ai.history import (
     HEALTH_SNAPSHOT_PREFIX,
     OMITTED_MEDIA_PLACEHOLDER,
     OMITTED_SNAPSHOT_PLACEHOLDER,
@@ -243,7 +243,7 @@ def test_telegram_app_registers_expected_commands_and_onboarding_gate(tmp_path: 
         database_path=tmp_path / "test.db",
     )
     i18n = I18nService(settings.i18n_locales_dir)
-    gh_client = GoogleHealthClient(settings, db, i18n=i18n)
+    gh_client = GoogleHealthClient(settings, db)
     app = build_telegram_application(settings, db, gh_client, i18n)
 
     registered_commands = {

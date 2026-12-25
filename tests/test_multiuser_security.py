@@ -836,7 +836,7 @@ async def test_profile_rendering_escapes_malicious_html(tmp_path: Path) -> None:
         restrictions="<b>peanuts</b>",
         notes="test & <tag>",
     )
-    i18n = I18nService(tmp_path / "locales")
+    i18n = I18nService(tmp_path / "locales").for_user("en-US")
     rendered = format_profile(profile, i18n=i18n, user=user)
     assert "<script>" not in rendered
     assert "<img" not in rendered

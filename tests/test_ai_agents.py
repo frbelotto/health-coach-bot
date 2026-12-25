@@ -12,15 +12,16 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.test import TestModel
 
 import app.ai.coach as coach_module
-from app.ai.analyzer import analyze_new_meal, format_meal_coach_context, refine_meal
+from app.ai.analyzer import analyze_new_meal, refine_meal
 from app.ai.coach import (
-    OMITTED_SNAPSHOT_PLACEHOLDER,
     CoachDeps,
     create_coach_agent,
     generate_weekly_summary_text,
     run_coach_chat,
 )
+from app.ai.context import format_meal_coach_context
 from app.ai.factory import build_model
+from app.ai.history import OMITTED_SNAPSHOT_PLACEHOLDER
 from app.ai.models import IntentKind, MealAnalysisResult, MealItem
 from app.ai.providers import AllowedProvider, UserLLMConfig
 from app.ai.router import classify_intent, create_router_agent
@@ -119,7 +120,7 @@ async def test_coach_agent_persists_short_memory(tmp_path: Path) -> None:
         settings=settings,
         llm_config=TEST_LLM_CONFIG,
         db=db,
-        gh_client=gh_client,
+        gh_client=gh_client.for_user(12345),
         telegram_user_id=12345,
         language="pt-BR",
         tz=ZoneInfo("America/Sao_Paulo"),
@@ -301,7 +302,7 @@ async def test_run_coach_chat_preinjects_context_sanitizes_snapshots_and_weekly_
         settings=settings,
         llm_config=TEST_LLM_CONFIG,
         db=db,
-        gh_client=gh_client,
+        gh_client=gh_client.for_user(12345),
         telegram_user_id=12345,
         language="pt-BR",
         tz=ZoneInfo("America/Sao_Paulo"),
@@ -367,12 +368,12 @@ def test_coach_history_trim_and_sanitize_drop_orphan_tool_returns_and_compact_la
     """Trimming and sanitization never start history with orphaned ToolReturnPart and compact huge tool payloads."""
     from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
 
-    from app.ai.coach import (
+    from app.ai.history import (
         OMITTED_TOOL_RETURN_PLACEHOLDER,
-        _load_sanitized_history,
-        _trim_history,
         sanitize_history_for_storage,
     )
+    from app.ai.history import load_sanitized_history as _load_sanitized_history
+    from app.ai.history import trim_history as _trim_history
 
     big_payload = "x" * 1500
     messages = [

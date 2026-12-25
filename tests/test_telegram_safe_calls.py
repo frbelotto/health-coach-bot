@@ -140,7 +140,7 @@ async def test_build_telegram_application_registers_error_handler_and_logs_clean
     await db.ensure_admin_user(555)
     await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_locales_dir)
-    gh_client = GoogleHealthClient(settings, db, i18n=i18n)
+    gh_client = GoogleHealthClient(settings, db)
 
     try:
         app = build_telegram_application(settings, db, gh_client, i18n)

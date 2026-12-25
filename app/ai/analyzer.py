@@ -10,14 +10,12 @@ from pydantic import ValidationError
 from pydantic_ai import Agent, BinaryContent, ModelRetry, RunContext
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 
-from app.ai.coach import strip_system_prompt_parts
 from app.ai.factory import ModelRole, build_model
+from app.ai.history import strip_system_prompt_parts
 from app.ai.models import MealAnalysisResult
 from app.ai.personas import CoachBehaviorConfig
 from app.ai.prompts import build_analyzer_system_prompt
 from app.ai.providers import UserLLMConfig
-from app.db import RecentCoachTip, UserProfileRecord
-from app.google_health.models import DailyHealthSummary
 
 logger = logging.getLogger(__name__)
 _ANALYZER_RETRIES = 2
@@ -28,82 +26,12 @@ def optimize_image_bytes(raw_bytes: bytes, max_side: int = 1280, quality: int = 
     """Resize and normalize EXIF orientation of photos to save tokens."""
     with Image.open(io.BytesIO(raw_bytes)) as img:
         img = ImageOps.exif_transpose(img)
-        if img.mode not in ("RGB", "L"):
-            img = img.convert("RGB")
-        elif img.mode == "L":
+        if img.mode != "RGB":
             img = img.convert("RGB")
         img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
         out = io.BytesIO()
         img.save(out, format="JPEG", quality=quality, optimize=True)
         return out.getvalue()
-
-
-def format_meal_coach_context(
-    profile: UserProfileRecord | None,
-    today_summary: DailyHealthSummary | None,
-    *,
-    recent_7d_nutrition: str | None = None,
-    recent_tips: list[RecentCoachTip] | None = None,
-) -> str:
-    """Build a compact context block with profile, today's totals, and optional 7-day memory."""
-    lines: list[str] = []
-
-    if profile and any(
-        [
-            profile.goal.strip(),
-            profile.dietary_preferences.strip(),
-            profile.restrictions.strip(),
-            profile.routine_and_training.strip(),
-            profile.active_plan.strip(),
-            profile.notes.strip(),
-        ]
-    ):
-        lines.append("User profile:")
-        if profile.goal.strip():
-            lines.append(f"- Goal: {profile.goal.strip()}")
-        if profile.dietary_preferences.strip():
-            lines.append(f"- Dietary preferences: {profile.dietary_preferences.strip()}")
-        if profile.restrictions.strip():
-            lines.append(f"- Restrictions: {profile.restrictions.strip()}")
-        if profile.routine_and_training.strip():
-            lines.append(f"- Routine & training: {profile.routine_and_training.strip()}")
-        if profile.active_plan.strip():
-            lines.append(f"- Active plan & daily targets: {profile.active_plan.strip()}")
-        if profile.notes.strip():
-            lines.append(f"- Coach notes: {profile.notes.strip()}")
-
-    if today_summary is not None:
-        lines.append(
-            f"Today so far ({today_summary.day.isoformat()}) before this entry: "
-            f"{today_summary.calories_consumed_kcal:.0f} kcal consumed | "
-            f"P:{today_summary.protein_grams:.1f}g C:{today_summary.carbs_grams:.1f}g "
-            f"F:{today_summary.fat_grams:.1f}g Fiber:{today_summary.fiber_grams:.1f}g | "
-            f"Water: {today_summary.hydration_ml:.0f} ml"
-        )
-        if today_summary.total_calories_kcal > 0:
-            lines.append(
-                f"- Total energy burned today so far: {today_summary.total_calories_kcal:.0f} kcal"
-            )
-        if today_summary.exercises:
-            workout_labels = [
-                f"{ex.display_name or ex.exercise_type} ({ex.duration_minutes} min)"
-                for ex in today_summary.exercises
-            ]
-            lines.append(f"- Workouts today: {', '.join(workout_labels)}")
-
-    if recent_7d_nutrition and recent_7d_nutrition.strip():
-        lines.append(recent_7d_nutrition.strip())
-
-    if recent_tips:
-        lines.append("Recent saved meal coach tips (newest first):")
-        for tip in recent_tips[:5]:
-            meal_label = f" [{tip.meal_type}]" if tip.meal_type else ""
-            lines.append(
-                f"- {tip.created_at.date().isoformat()}{meal_label} {tip.summary_text[:50]}: "
-                f"{tip.coach_tip}"
-            )
-
-    return "\n".join(lines)
 
 
 def create_analyzer_agent(

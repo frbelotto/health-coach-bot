@@ -16,11 +16,11 @@ from telegram.ext import ContextTypes
 
 from app.ai.analyzer import (
     analyze_new_meal,
-    format_meal_coach_context,
     optimize_image_bytes,
     refine_meal,
 )
 from app.ai.coach import run_coach_chat
+from app.ai.context import format_meal_coach_context
 from app.ai.models import IntentKind, MealAnalysisResult
 from app.ai.personas import CoachBehaviorConfig
 from app.ai.providers import UserLLMConfig

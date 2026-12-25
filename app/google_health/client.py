@@ -3,21 +3,18 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import Any, Protocol
 
 import httpx2
 
 from app.config import Settings
 from app.db import Database, OAuthTokenRecord
 from app.google_health.models import build_civil_datetime
-
-if TYPE_CHECKING:
-    from app.i18n.service import I18nService
+from app.google_health.oauth import GOOGLE_TOKEN_URL, extract_oauth_error_code
 
 logger = logging.getLogger(__name__)
 
 GOOGLE_HEALTH_BASE_URL = "https://health.googleapis.com/v4"
-GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 _SHORT_ROLLUP_DATA_TYPES = frozenset(
     {"total-calories", "calories-in-heart-rate-zone", "heart-rate", "active-minutes"}
 )
@@ -51,22 +48,11 @@ class GoogleHealthAPIError(RuntimeError):
         self.message = message
 
 
-def _extract_oauth_error_code(resp: httpx2.Response) -> str:
-    """Extract only the safe OAuth error code from a token endpoint error response."""
-    try:
-        payload = resp.json()
-        if isinstance(payload, dict) and payload.get("error"):
-            return str(payload["error"])
-    except Exception:
-        pass
-    return "unknown_error"
-
-
 def _is_account_not_linked_response(resp: httpx2.Response) -> tuple[bool, str | None]:
     """Detect Google Health 400 FAILED_PRECONDITION / ACCOUNT_NOT_LINKED."""
     try:
         payload = resp.json()
-    except Exception:
+    except ValueError:
         return False, None
     if not isinstance(payload, dict):
         return False, None
@@ -89,6 +75,36 @@ def _is_account_not_linked_response(resp: httpx2.Response) -> tuple[bool, str | 
     if "ACCOUNT_NOT_LINKED" in str(error.get("message", "")):
         return True, None
     return False, None
+
+
+class ScopedGoogleHealthProtocol(Protocol):
+    """Structural interface implemented by tenant-scoped Google Health clients."""
+
+    telegram_user_id: int
+
+    async def create_nutrition_log(self, payload: dict[str, Any]) -> str: ...
+
+    async def create_hydration_log(self, payload: dict[str, Any]) -> str: ...
+
+    async def batch_delete(self, data_type: str, names: list[str]) -> dict[str, Any]: ...
+
+    async def reconcile(
+        self,
+        data_type: str,
+        *,
+        filter_expr: str | None = None,
+        page_size: int = 25,
+    ) -> list[dict[str, Any]]: ...
+
+    async def daily_rollup(
+        self,
+        data_type: str,
+        *,
+        start_local: datetime,
+        end_local: datetime,
+        window_size_days: int = 1,
+        page_size: int | None = None,
+    ) -> list[dict[str, Any]]: ...
 
 
 class ScopedGoogleHealthClient:
@@ -170,14 +186,17 @@ class GoogleHealthClient:
         settings: Settings,
         db: Database,
         http_client: httpx2.AsyncClient | None = None,
-        i18n: I18nService | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self._http = http_client or httpx2.AsyncClient(timeout=25.0)
         self._owns_http = http_client is None
-        self._i18n = i18n
         self._refresh_locks: dict[int, asyncio.Lock] = {}
+
+    @property
+    def http_client(self) -> httpx2.AsyncClient:
+        """Expose the underlying shared HTTP client for OAuth token exchange."""
+        return self._http
 
     def _get_refresh_lock(self, telegram_user_id: int) -> asyncio.Lock:
         lock = self._refresh_locks.get(telegram_user_id)
@@ -187,13 +206,14 @@ class GoogleHealthClient:
         return lock
 
     def refresh_lock(self, telegram_user_id: int) -> asyncio.Lock:
-        """Return the per-user lock coordinating OAuth token persistence and refreshes.
-
-        Intent:
-            Prevent concurrent OAuth callback token writes and background refreshes
-            from overwriting each other with stale tokens.
-        """
+        """Return the per-user lock coordinating OAuth token persistence and refreshes."""
         return self._get_refresh_lock(telegram_user_id)
+
+    def discard_refresh_lock(self, telegram_user_id: int) -> None:
+        """Remove an offboarded user's refresh lock when it is no longer held."""
+        lock = self._refresh_locks.get(telegram_user_id)
+        if lock is not None and not lock.locked():
+            self._refresh_locks.pop(telegram_user_id, None)
 
     def for_user(
         self, telegram_user_id: int, language_code: str = "en"
@@ -211,13 +231,18 @@ class GoogleHealthClient:
 
     async def verify_account_linked(self, access_token: str) -> dict[str, Any]:
         """Verify Google Health account linkage via GET /v4/users/me/identity."""
-        resp = await self._http.get(
-            f"{GOOGLE_HEALTH_BASE_URL}/users/me/identity",
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "Accept": "application/json",
-            },
-        )
+        try:
+            resp = await self._http.get(
+                f"{GOOGLE_HEALTH_BASE_URL}/users/me/identity",
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Accept": "application/json",
+                },
+            )
+        except httpx2.HTTPError as exc:
+            raise GoogleHealthAPIError(
+                0, f"Transport error verifying Google Health identity: {exc.__class__.__name__}"
+            ) from exc
         if resp.status_code == 400:
             not_linked, redirect_uri = _is_account_not_linked_response(resp)
             if not_linked:
@@ -232,7 +257,14 @@ class GoogleHealthClient:
             )
         if resp.status_code >= 400:
             raise GoogleHealthAPIError(resp.status_code, resp.text)
-        return dict(resp.json()) if resp.content else {}
+        if not resp.content:
+            return {}
+        try:
+            return dict(resp.json())
+        except ValueError as exc:
+            raise GoogleHealthAPIError(
+                resp.status_code, "Invalid JSON returned by Google Health identity endpoint."
+            ) from exc
 
     async def _refresh_access_token(
         self,
@@ -294,7 +326,7 @@ class GoogleHealthClient:
                 raise GoogleHealthAPIError(500, "Failed to reach Google OAuth token endpoint.")
 
             if resp.status_code >= 400:
-                error_code = _extract_oauth_error_code(resp)
+                error_code = extract_oauth_error_code(resp)
                 logger.warning(
                     "Failed to refresh OAuth access token for user=%s (status=%s, error=%s)",
                     user_id,
@@ -502,6 +534,51 @@ class GoogleHealthClient:
     # ------------------------------------------------------------------
     # Read
     # ------------------------------------------------------------------
+    async def _paginate(
+        self,
+        method: str,
+        path: str,
+        *,
+        data_type: str,
+        label: str,
+        items_key: str,
+        telegram_user_id: int,
+        language_code: str | None = None,
+        base_params: dict[str, Any] | None = None,
+        base_body: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Walk ``nextPageToken`` pages with loop protection up to ``_MAX_PAGINATION_PAGES``."""
+        results: list[dict[str, Any]] = []
+        next_page_token: str | None = None
+        seen_tokens: set[str] = set()
+
+        for _ in range(_MAX_PAGINATION_PAGES):
+            params = dict(base_params) if base_params is not None else None
+            body = dict(base_body) if base_body is not None else None
+            if next_page_token:
+                if params is not None:
+                    params["pageToken"] = next_page_token
+                elif body is not None:
+                    body["pageToken"] = next_page_token
+
+            data = await self._request(
+                method,
+                path,
+                telegram_user_id=telegram_user_id,
+                language_code=language_code,
+                params=params,
+                json_body=body,
+            )
+            results.extend(data.get(items_key, []))
+            next_page_token = data.get("nextPageToken") or None
+            if not next_page_token or next_page_token in seen_tokens:
+                break
+            seen_tokens.add(next_page_token)
+        else:
+            logger.warning("Stopped %s pagination for %s after max pages", label, data_type)
+
+        return results
+
     async def reconcile(
         self,
         data_type: str,
@@ -511,38 +588,22 @@ class GoogleHealthClient:
         filter_expr: str | None = None,
         page_size: int = 25,
     ) -> list[dict[str, Any]]:
-        results: list[dict[str, Any]] = []
-        next_page_token: str | None = None
-        seen_tokens: set[str] = set()
         capped_page_size = (
             min(max(page_size, 1), 25) if data_type in ("sleep", "exercise") else page_size
         )
-
-        for _ in range(_MAX_PAGINATION_PAGES):
-            params: dict[str, Any] = {
-                "pageSize": capped_page_size,
-            }
-            if filter_expr:
-                params["filter"] = filter_expr
-            if next_page_token:
-                params["pageToken"] = next_page_token
-
-            data = await self._request(
-                "GET",
-                f"/users/me/dataTypes/{data_type}/dataPoints:reconcile",
-                telegram_user_id=telegram_user_id,
-                language_code=language_code,
-                params=params,
-            )
-            results.extend(data.get("dataPoints", []))
-            next_page_token = data.get("nextPageToken") or None
-            if not next_page_token or next_page_token in seen_tokens:
-                break
-            seen_tokens.add(next_page_token)
-        else:
-            logger.warning("Stopped reconcile pagination for %s after max pages", data_type)
-
-        return results
+        base_params: dict[str, Any] = {"pageSize": capped_page_size}
+        if filter_expr:
+            base_params["filter"] = filter_expr
+        return await self._paginate(
+            "GET",
+            f"/users/me/dataTypes/{data_type}/dataPoints:reconcile",
+            data_type=data_type,
+            label="reconcile",
+            items_key="dataPoints",
+            telegram_user_id=telegram_user_id,
+            language_code=language_code,
+            base_params=base_params,
+        )
 
     async def daily_rollup(
         self,
@@ -557,10 +618,10 @@ class GoogleHealthClient:
     ) -> list[dict[str, Any]]:
         """Query ``dailyRollUp`` while respecting Google Health API v4 max range limits.
 
-        Intent:
-            Automatically split ranges exceeding 14 days (for ``total-calories``,
-            ``calories-in-heart-rate-zone``, ``heart-rate``, and ``active-minutes``)
-            or 90 days (for all other data types) into compliant windows.
+        Constraints:
+            - Splits ranges exceeding 14 days (for ``total-calories``,
+              ``calories-in-heart-rate-zone``, ``heart-rate``, ``active-minutes``)
+              or 90 days (for all other data types) into compliant windows.
         """
         max_days = (
             _MAX_SHORT_ROLLUP_DAYS
@@ -572,8 +633,6 @@ class GoogleHealthClient:
 
         while chunk_start < end_local or (chunk_start == start_local == end_local):
             chunk_end = min(chunk_start + timedelta(days=max_days), end_local)
-            next_page_token: str | None = None
-            seen_tokens: set[str] = set()
             base_body: dict[str, Any] = {
                 "range": {
                     "start": build_civil_datetime(chunk_start),
@@ -584,25 +643,18 @@ class GoogleHealthClient:
             if page_size is not None:
                 base_body["pageSize"] = min(page_size, max_days)
 
-            for _ in range(_MAX_PAGINATION_PAGES):
-                body = dict(base_body)
-                if next_page_token:
-                    body["pageToken"] = next_page_token
-                data = await self._request(
+            results.extend(
+                await self._paginate(
                     "POST",
                     f"/users/me/dataTypes/{data_type}/dataPoints:dailyRollUp",
+                    data_type=data_type,
+                    label="dailyRollUp",
+                    items_key="rollupDataPoints",
                     telegram_user_id=telegram_user_id,
                     language_code=language_code,
-                    json_body=body,
+                    base_body=base_body,
                 )
-                results.extend(data.get("rollupDataPoints", []))
-                next_page_token = data.get("nextPageToken") or None
-                if not next_page_token or next_page_token in seen_tokens:
-                    break
-                seen_tokens.add(next_page_token)
-            else:
-                logger.warning("Stopped dailyRollUp pagination for %s after max pages", data_type)
-
+            )
             if chunk_end >= end_local:
                 break
             chunk_start = chunk_end

@@ -96,7 +96,7 @@ async def test_application_enables_concurrent_updates_and_shares_user_locks(tmp_
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     i18n = I18nService(settings.i18n_locales_dir)
-    gh_client = GoogleHealthClient(settings, db, i18n=i18n)
+    gh_client = GoogleHealthClient(settings, db)
     try:
         app = build_telegram_application(settings, db, gh_client, i18n)
         assert app.concurrent_updates == TELEGRAM_CONCURRENT_UPDATES

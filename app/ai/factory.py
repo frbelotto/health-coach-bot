@@ -35,10 +35,20 @@ logger = logging.getLogger(__name__)
 
 _UNSUPPORTED_MEDIA_MARKERS = ("audio", "binary content", "not supported", "unsupported")
 
+_PROVIDER_SPECS: dict[AllowedProvider, tuple[type[Any], type[Model]]] = {
+    AllowedProvider.GOOGLE: (GoogleProvider, GoogleModel),
+    AllowedProvider.OPENAI: (OpenAIProvider, OpenAIChatModel),
+    AllowedProvider.ANTHROPIC: (AnthropicProvider, AnthropicModel),
+    AllowedProvider.OPENROUTER: (OpenRouterProvider, OpenRouterModel),
+    AllowedProvider.GROQ: (GroqProvider, GroqModel),
+    AllowedProvider.MISTRAL: (MistralProvider, MistralModel),
+}
+
 
 def _should_fallback_on_exception(exc: Exception) -> bool:
     """Return True when FallbackModel should advance to the next model and log a warning."""
-    if classify_ai_error(exc).kind == AIErrorKind.INVALID_API_KEY:
+    classification = classify_ai_error(exc)
+    if classification.kind == AIErrorKind.INVALID_API_KEY:
         return False
 
     should_fallback = isinstance(exc, (ModelAPIError, NotImplementedError)) or (
@@ -48,18 +58,10 @@ def _should_fallback_on_exception(exc: Exception) -> bool:
     if not should_fallback:
         return False
 
-    model_name = getattr(exc, "model_name", None)
-    status_code = getattr(exc, "status_code", None)
-    if isinstance(model_name, str) and model_name.strip():
-        detail = (
-            str(status_code)
-            if isinstance(status_code, int) and status_code > 0
-            else exc.__class__.__name__
-        )
-        label = f"{model_name.strip()}={detail}"
-    else:
-        label = exc.__class__.__name__
-    logger.warning("Model fallback triggered (%s); trying next model...", label)
+    logger.warning(
+        "Model fallback triggered (%s); trying next model...",
+        classification.log_summary or exc.__class__.__name__,
+    )
     return True
 
 
@@ -71,21 +73,17 @@ class ModelRole(StrEnum):
     COACH = "coach"
 
 
+def _get_provider_spec(provider: AllowedProvider) -> tuple[type[Any], type[Model]]:
+    spec = _PROVIDER_SPECS.get(provider)
+    if spec is None:
+        raise ValueError(f"Unsupported LLM provider '{provider}'.")
+    return spec
+
+
 def _build_provider(provider: AllowedProvider, api_key: str) -> Any:
     """Instantiate a single per-request provider instance without touching os.environ."""
-    if provider == AllowedProvider.GOOGLE:
-        return GoogleProvider(api_key=api_key)
-    if provider == AllowedProvider.OPENAI:
-        return OpenAIProvider(api_key=api_key)
-    if provider == AllowedProvider.ANTHROPIC:
-        return AnthropicProvider(api_key=api_key)
-    if provider == AllowedProvider.OPENROUTER:
-        return OpenRouterProvider(api_key=api_key)
-    if provider == AllowedProvider.GROQ:
-        return GroqProvider(api_key=api_key)
-    if provider == AllowedProvider.MISTRAL:
-        return MistralProvider(api_key=api_key)
-    raise ValueError(f"Unsupported LLM provider '{provider}'.")
+    provider_cls, _ = _get_provider_spec(provider)
+    return provider_cls(api_key=api_key)
 
 
 def _build_model_with_provider(
@@ -94,19 +92,8 @@ def _build_model_with_provider(
     provider_instance: Any,
 ) -> Model:
     """Bind a model name to an existing provider instance to share one HTTP client pool."""
-    if provider == AllowedProvider.GOOGLE:
-        return GoogleModel(model_name, provider=provider_instance)
-    if provider == AllowedProvider.OPENAI:
-        return OpenAIChatModel(model_name, provider=provider_instance)
-    if provider == AllowedProvider.ANTHROPIC:
-        return AnthropicModel(model_name, provider=provider_instance)
-    if provider == AllowedProvider.OPENROUTER:
-        return OpenRouterModel(model_name, provider=provider_instance)
-    if provider == AllowedProvider.GROQ:
-        return GroqModel(model_name, provider=provider_instance)
-    if provider == AllowedProvider.MISTRAL:
-        return MistralModel(model_name, provider=provider_instance)
-    raise ValueError(f"Unsupported LLM provider '{provider}'.")
+    _, model_cls = _get_provider_spec(provider)
+    return model_cls(model_name, provider=provider_instance)  # type: ignore[call-arg]
 
 
 def build_single_model(provider: AllowedProvider, model_name: str, api_key: str) -> Model:
@@ -176,7 +163,7 @@ async def validate_provider_api_key(
             status=KeyValidationStatus.TRANSIENT_WARNING,
             detail="timeout",
         )
-    except Exception as exc:
+    except (ModelAPIError, UserError, RuntimeError, ValueError, OSError) as exc:
         classification = classify_ai_error(exc)
         if classification.kind == AIErrorKind.INVALID_API_KEY:
             return KeyValidationResult(

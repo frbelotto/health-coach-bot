@@ -12,14 +12,16 @@ from zoneinfo import ZoneInfo
 import pytest
 from pydantic_ai.models.test import TestModel
 
-from app.ai.analyzer import format_meal_coach_context
 from app.ai.coach import (
-    RECENT_TIPS_PREFIX,
-    STRATEGY_CONTEXT_PREFIX,
     CoachDeps,
     create_coach_agent,
     run_coach_chat,
     run_strategy_reality_check,
+)
+from app.ai.context import format_meal_coach_context
+from app.ai.history import (
+    RECENT_TIPS_PREFIX,
+    STRATEGY_CONTEXT_PREFIX,
 )
 from app.ai.models import HydrationItem, MealAnalysisResult, MealItem
 from app.ai.personas import CoachBehaviorConfig
@@ -304,7 +306,11 @@ async def test_enriched_profile_and_strategy_reality_check_with_and_without_oaut
     i18n = I18nService(settings.i18n_locales_dir)
     profile = await db.get_user_profile(100)
     user = await db.get_user(100)
-    prof_html = format_profile(profile, i18n=i18n, user=user)
+    prof_html = format_profile(
+        profile,
+        i18n=i18n.for_user("en-US", language_name="English", iana_timezone="UTC"),
+        user=user,
+    )
     assert "3x/week, max 30 min/session" in prof_html
     assert "Active Plan" in prof_html
     assert "not set" in prof_html

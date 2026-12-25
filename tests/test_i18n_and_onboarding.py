@@ -15,11 +15,15 @@ from app.config import Settings
 from app.db import Database
 from app.google_health.client import GoogleHealthClient
 from app.google_health.models import DailyHealthSummary
+from app.i18n._common import (
+    is_valid_telegram_html as _is_valid_telegram_html,
+)
+from app.i18n._common import (
+    normalize_translation as _normalize_translation,
+)
 from app.i18n.service import (
     I18nService,
     _collect_repair_entries,
-    _is_valid_telegram_html,
-    _normalize_translation,
     _validate_catalog,
     normalize_language_code,
 )
@@ -507,7 +511,7 @@ async def test_today_deterministic_and_oauth_callback_localized(
             bot_data={
                 "settings": settings,
                 "db": db,
-                "gh_client": GoogleHealthClient(settings, db, i18n=i18n),
+                "gh_client": GoogleHealthClient(settings, db),
                 "i18n": i18n,
             }
         ),
@@ -593,7 +597,8 @@ async def test_private_chat_gate_and_unonboarded_callback_block(tmp_path: Path) 
 @pytest.mark.asyncio
 async def test_i18n_script_normalization_html_security_and_degraded_guard(tmp_path: Path) -> None:
     """Validate 4-letter script casing, strict HTML/href/entity rules, and >10% manifest guard."""
-    from app.i18n.service import _diagnose_translation_issue, normalize_language_code
+    from app.i18n._common import diagnose_translation_issue as _diagnose_translation_issue
+    from app.i18n.service import normalize_language_code
 
     assert normalize_language_code("zh-hans-cn") == "zh-Hans-CN"
     assert normalize_language_code("sr_latn_rs") == "sr-Latn-RS"

@@ -10,8 +10,7 @@ from zoneinfo import ZoneInfo
 from app.google_health.client import (
     GoogleHealthAPIError,
     GoogleHealthAuthError,
-    GoogleHealthClient,
-    ScopedGoogleHealthClient,
+    ScopedGoogleHealthProtocol,
 )
 from app.google_health.models import (
     BodyMetricsSnapshot,
@@ -22,8 +21,6 @@ from app.google_health.models import (
     WeeklyHealthSummary,
     parse_protobuf_duration_seconds,
 )
-
-GoogleHealthClientLike = GoogleHealthClient | ScopedGoogleHealthClient
 
 logger = logging.getLogger(__name__)
 
@@ -258,44 +255,56 @@ def _parse_meal_log_point(
     )
 
 
+async def _safe_query(
+    label: str,
+    data_type: str,
+    coro: Awaitable[list[dict[str, Any]]],
+    *,
+    error_tracker: dict[str, GoogleHealthAPIError] | None = None,
+) -> list[dict[str, Any]]:
+    """Execute a single Google Health query, skipping 403 scopes and tracking other API errors."""
+    try:
+        return await coro
+    except GoogleHealthAPIError as exc:
+        if exc.status_code == 403:
+            logger.info("Google Health scope not granted for %s; skipping gracefully.", data_type)
+        else:
+            logger.warning("Failed to query %s (%s): %s", label, data_type, exc)
+            if error_tracker is not None:
+                error_tracker[f"{label}:{data_type}"] = exc
+        return []
+
+
 async def _safe_daily_rollup(
-    client: GoogleHealthClientLike,
+    client: ScopedGoogleHealthProtocol,
     data_type: str,
     start_local: datetime,
     end_local: datetime,
     *,
     error_tracker: dict[str, GoogleHealthAPIError] | None = None,
 ) -> list[dict[str, Any]]:
-    try:
-        return await client.daily_rollup(data_type, start_local=start_local, end_local=end_local)
-    except GoogleHealthAPIError as exc:
-        if exc.status_code == 403:
-            logger.info("Google Health scope not granted for %s; skipping gracefully.", data_type)
-        else:
-            logger.warning("Failed to query dailyRollUp (%s): %s", data_type, exc)
-            if error_tracker is not None:
-                error_tracker[f"rollup:{data_type}"] = exc
-        return []
+    return await _safe_query(
+        "rollup",
+        data_type,
+        client.daily_rollup(data_type, start_local=start_local, end_local=end_local),
+        error_tracker=error_tracker,
+    )
 
 
 async def _safe_reconcile(
-    client: GoogleHealthClientLike,
+    client: ScopedGoogleHealthProtocol,
     data_type: str,
     filter_expr: str | None = None,
     *,
     page_size: int = 25,
     error_tracker: dict[str, GoogleHealthAPIError] | None = None,
 ) -> list[dict[str, Any]]:
-    try:
-        return await client.reconcile(data_type, filter_expr=filter_expr, page_size=page_size)
-    except GoogleHealthAPIError as exc:
-        if exc.status_code == 403:
-            logger.info("Google Health scope not granted for %s; skipping gracefully.", data_type)
-        else:
-            logger.warning("Failed to query reconcile (%s): %s", data_type, exc)
-            if error_tracker is not None:
-                error_tracker[f"reconcile:{data_type}"] = exc
-        return []
+    return await _safe_query(
+        "reconcile",
+        data_type,
+        client.reconcile(data_type, filter_expr=filter_expr, page_size=page_size),
+        error_tracker=error_tracker,
+    )
 
 
 async def _gather_cancelling_on_auth_error(
@@ -443,7 +452,7 @@ def _apply_body_and_recovery(
 
 
 async def get_health_range_summary(
-    client: GoogleHealthClientLike,
+    client: ScopedGoogleHealthProtocol,
     *,
     start_date: date,
     end_date: date,
@@ -645,7 +654,7 @@ async def get_health_range_summary(
 
 
 async def get_daily_summary(
-    client: GoogleHealthClientLike,
+    client: ScopedGoogleHealthProtocol,
     *,
     target_date: date,
     tz: ZoneInfo,
@@ -753,17 +762,13 @@ def compact_7d_nutrition_history(
 
 
 async def get_meal_context_bundle(
-    client: GoogleHealthClientLike,
+    client: ScopedGoogleHealthProtocol,
     *,
     target_date: date,
     tz: ZoneInfo,
     include_7d_history: bool = False,
 ) -> tuple[DailyHealthSummary | None, str | None]:
     """Fetch today's lightweight meal context and optional compacted 7-day nutrition history.
-
-    Intent:
-        Extend meal coaching with 7-day Google Health nutrition patterns using a
-        single parallel ``reconcile`` call inside the existing ``asyncio.gather``.
 
     Constraints:
         - Never raises on Google Health auth or API errors; degrades gracefully
@@ -774,29 +779,27 @@ async def get_meal_context_bundle(
     end_local = datetime.combine(end_excl, time.min, tzinfo=tz)
     start_str, end_str = target_date.isoformat(), end_excl.isoformat()
 
-    coros: list[Awaitable[list[dict[str, Any]]]] = [
-        _safe_daily_rollup(client, "nutrition-log", start_local, end_local),
-        _safe_daily_rollup(client, "hydration-log", start_local, end_local),
-        _safe_daily_rollup(client, "total-calories", start_local, end_local),
-        _safe_reconcile(
+    tasks: dict[str, Awaitable[list[dict[str, Any]]]] = {
+        "nutrition": _safe_daily_rollup(client, "nutrition-log", start_local, end_local),
+        "hydration": _safe_daily_rollup(client, "hydration-log", start_local, end_local),
+        "total_calories": _safe_daily_rollup(client, "total-calories", start_local, end_local),
+        "exercise": _safe_reconcile(
             client,
             "exercise",
             _range_filter("exercise.interval.civil_start_time", start_str, end_str),
         ),
-    ]
+    }
     if include_7d_history:
         start_7d_str = (target_date - timedelta(days=6)).isoformat()
-        coros.append(
-            _safe_reconcile(
-                client,
-                "nutrition-log",
-                _range_filter("nutrition_log.interval.civil_start_time", start_7d_str, end_str),
-                page_size=1000,
-            )
+        tasks["history"] = _safe_reconcile(
+            client,
+            "nutrition-log",
+            _range_filter("nutrition_log.interval.civil_start_time", start_7d_str, end_str),
+            page_size=1000,
         )
 
     try:
-        results = await asyncio.gather(*coros)
+        results = await _gather_cancelling_on_auth_error(tasks)
     except (GoogleHealthAuthError, GoogleHealthAPIError) as exc:
         logger.info("Skipping Google Health meal context fetch: %s", exc)
         return None, None
@@ -804,8 +807,11 @@ async def get_meal_context_bundle(
         logger.warning("Unexpected error fetching Google Health meal context: %s", exc)
         return None, None
 
-    nutrition_pts, hydration_pts, total_cal_pts, exercise_pts = results[:4]
-    history_pts = results[4] if include_7d_history else []
+    nutrition_pts = results["nutrition"]
+    hydration_pts = results["hydration"]
+    total_cal_pts = results["total_calories"]
+    exercise_pts = results["exercise"]
+    history_pts = results.get("history", [])
 
     summary = DailyHealthSummary(day=target_date)
     for p in nutrition_pts:
@@ -831,7 +837,7 @@ async def get_meal_context_bundle(
 
 
 async def get_today_meal_context(
-    client: GoogleHealthClientLike,
+    client: ScopedGoogleHealthProtocol,
     *,
     target_date: date,
     tz: ZoneInfo,

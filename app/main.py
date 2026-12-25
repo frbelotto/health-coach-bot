@@ -166,7 +166,7 @@ async def run() -> None:
     await db.init()
     await db.ensure_admin_user(settings.admin_telegram_user_id)
 
-    gh_client = GoogleHealthClient(settings, db, i18n=i18n)
+    gh_client = GoogleHealthClient(settings, db)
     tg_app = build_telegram_application(settings, db, gh_client, i18n)
 
     async def _on_oauth_complete(

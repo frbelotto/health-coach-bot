@@ -75,7 +75,6 @@
   "jobs.oauth_expiry_alert": "⏰ <b>Proactive Google Health Renewal</b>\n\nYour OAuth login in <i>Testing</i> mode turns 6 days old today and expires tomorrow.\nTap below to renew in 1 click:\n\n• <a href=\"{google_url}\">Renew with Google</a>",
   "jobs.weekly_summary_header": "📊 Weekly Coach Summary\n\n{summary}",
   "jobs.weekly_summary_error": "⚠️ Could not generate the automatic weekly summary right now.",
-  "jobs.locales_restored": "✅ Interface translations are ready! You can resume using the bot normally.",
   "oauth_page.title": "Mini Health Coach — Google Health OAuth",
   "oauth_page.error_denied_heading": "Authorization cancelled or denied",
   "oauth_page.error_denied_detail": "Error reported by Google: <code>{error}</code>",

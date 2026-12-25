@@ -272,7 +272,7 @@ async def test_today_and_pure_barcode_use_typing_without_progress_bubble(
         settings=settings,
         db=db,
         user=user,
-        i18n=i18n,
+        i18n=i18n.for_user("en-US"),
         raw_bytes=b"img",
         consumption_text="",
     )

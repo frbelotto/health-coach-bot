@@ -127,7 +127,7 @@ async def test_multiuser_weekly_dispatcher_schedules_isolation_and_idempotency(
 
     bot = SimpleNamespace(send_message=AsyncMock(side_effect=fake_send_message))
     i18n = I18nService(settings.i18n_locales_dir)
-    gh_client = GoogleHealthClient(settings, db, i18n=i18n)
+    gh_client = GoogleHealthClient(settings, db)
     ctx = SimpleNamespace(
         bot=bot,
         job_queue=None,
@@ -292,7 +292,7 @@ async def test_weekly_summary_terminal_outcomes_and_active_retry_dedup(
         run_once=lambda *a, **kw: SimpleNamespace(schedule_removal=lambda: None)
     )
     i18n = I18nService(settings.i18n_locales_dir)
-    gh_client = GoogleHealthClient(settings, db, i18n=i18n)
+    gh_client = GoogleHealthClient(settings, db)
     rq = RetryQueueService(retry_delays=(60,))
     ctx = SimpleNamespace(
         bot=bot,

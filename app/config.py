@@ -7,6 +7,8 @@ from cryptography.fernet import Fernet
 from pydantic import AfterValidator, Field, SecretStr, StringConstraints
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app import __version__
+
 
 def _strip_non_empty_secret(value: SecretStr) -> SecretStr:
     cleaned = value.get_secret_value().strip()
@@ -142,7 +144,7 @@ class Settings(BaseSettings):
 
     # Barcode & Open Food Facts
     openfoodfacts_user_agent: UserAgentStr = Field(
-        default="MiniHealthCoach/0.1 (https://github.com/frbelotto/health-coach-bot)",
+        default=f"MiniHealthCoach/{__version__} (https://github.com/frbelotto/health-coach-bot)",
         description="User-Agent header sent to Open Food Facts API v2",
     )
 

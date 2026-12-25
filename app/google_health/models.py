@@ -22,10 +22,6 @@ class NutrientEnum(StrEnum):
     SUGAR = "SUGAR"
     SODIUM = "SODIUM"
     SATURATED_FAT = "SATURATED_FAT"
-    CHOLESTEROL = "CHOLESTEROL"
-    POTASSIUM = "POTASSIUM"
-    CALCIUM = "CALCIUM"
-    IRON = "IRON"
 
 
 def format_utc_offset(dt: datetime) -> str:

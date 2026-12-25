@@ -179,7 +179,7 @@ def test_persona_prompt_modulation_and_immutable_guardrails() -> None:
         custom_prompt="Speak like a disciplined track coach.",
         life_impact_enabled=False,
     )
-    coach_prompt = build_coach_system_prompt("en-US", coach_config=custom_cfg, touchpoint="coach")
+    coach_prompt = build_coach_system_prompt("en-US", coach_config=custom_cfg)
     assert "<custom_style_preference>" in coach_prompt
     assert "Speak like a disciplined track coach." in coach_prompt
     assert "Your Profile" in coach_prompt or "personal profile" in coach_prompt

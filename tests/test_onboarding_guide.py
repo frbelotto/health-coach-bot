@@ -14,6 +14,7 @@ from pydantic_ai.exceptions import (
 )
 
 from app.ai.factory import ModelRole
+from app.i18n._common import is_valid_telegram_html as _is_valid_telegram_html
 from app.i18n.invite_guide import (
     INVITE_GUIDE_TEMPLATE_PATH,
     TELEGRAM_MAX_MESSAGE_LEN,
@@ -23,7 +24,7 @@ from app.i18n.invite_guide import (
     _extract_slash_commands,
     _extract_urls,
 )
-from app.i18n.service import ADMIN_COMMAND_ORDER, COMMAND_ORDER, _is_valid_telegram_html
+from app.i18n.service import ADMIN_COMMAND_ORDER, COMMAND_ORDER
 from tests.conftest import TEST_LLM_CONFIG
 
 

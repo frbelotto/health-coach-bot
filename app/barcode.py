@@ -8,6 +8,7 @@ import re
 from datetime import datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
 
 import httpx2
 import zxingcpp
@@ -18,7 +19,7 @@ from app.ai.models import HydrationItem, MealAnalysisResult, MealItem
 from app.google_health.models import MealType
 
 if TYPE_CHECKING:
-    from app.i18n.service import I18nService
+    from app.telegram.deps import I18nLike
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,7 @@ OPENFOODFACTS_API_URL = "https://world.openfoodfacts.org/api/v2/product/{barcode
 OPENFOODFACTS_PRODUCT_URL = "https://world.openfoodfacts.org/product/{barcode}"
 OPENFOODFACTS_CONTRIBUTE_URL = "https://world.openfoodfacts.org/contribute"
 OPENFOODFACTS_FIELDS = (
-    "code,product_name,product_name_pt,brands,quantity,"
+    "code,product_name,brands,quantity,"
     "serving_size,serving_quantity,nutriments,categories_tags,nutrition_data_per"
 )
 
@@ -40,7 +41,7 @@ def _language_short_code(language: str) -> str:
 def _openfoodfacts_fields_for(language: str) -> str:
     """Build Open Food Facts fields parameter including the active language name field."""
     short = _language_short_code(language)
-    if short and short != "pt":
+    if short:
         return f"{OPENFOODFACTS_FIELDS},product_name_{short}"
     return OPENFOODFACTS_FIELDS
 
@@ -51,12 +52,24 @@ _RETAIL_FORMATS = (
     zxingcpp.BarcodeFormat.UPCA,
     zxingcpp.BarcodeFormat.UPCE,
 )
-_SERVING_QTY_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(g|gr|gramas?|ml|l)\b", re.IGNORECASE)
+_SERVING_QTY_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(g|gr|gramas?|grams?|ml|l)\b", re.IGNORECASE)
 _MAX_BARCODE_IMAGE_PIXELS = 25_000_000
 _MAX_BARCODE_DIM = 2400
 _BARCODE_DECODE_CONCURRENCY = 2
 _BARCODE_DECODE_TIMEOUT_SECONDS = 15.0
-_BARCODE_SEMAPHORE = asyncio.Semaphore(_BARCODE_DECODE_CONCURRENCY)
+_BARCODE_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    WeakKeyDictionary()
+)
+
+
+def _get_barcode_semaphore() -> asyncio.Semaphore:
+    """Return a lazily initialized barcode decode semaphore scoped to the running event loop."""
+    loop = asyncio.get_running_loop()
+    sem = _BARCODE_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_BARCODE_DECODE_CONCURRENCY)
+        _BARCODE_SEMAPHORES[loop] = sem
+    return sem
 
 
 class BarcodeLookupStatus(StrEnum):
@@ -160,14 +173,14 @@ def decode_barcode_from_image(raw_bytes: bytes) -> str | None:
     except Image.DecompressionBombError, OSError, ValueError:
         logger.warning("Failed to decode barcode from invalid or oversized image bytes")
         return None
-    except Exception:
-        logger.exception("Failed to decode barcode from image bytes")
+    except RuntimeError:
+        logger.exception("Unexpected runtime error decoding barcode from image bytes")
         return None
 
 
 async def decode_barcode_async(raw_bytes: bytes) -> str | None:
     """Run local barcode decoding in a bounded worker thread with a timeout."""
-    async with _BARCODE_SEMAPHORE:
+    async with _get_barcode_semaphore():
         try:
             return await asyncio.wait_for(
                 asyncio.to_thread(decode_barcode_from_image, raw_bytes),
@@ -252,12 +265,11 @@ def _select_product_name(
     """Pick the most appropriate product name for the active language."""
     short = _language_short_code(language)
     default_name = str(raw.get("product_name") or "").strip()
-    pt_name = str(raw.get("product_name_pt") or "").strip()
     localized_name = str(raw.get(f"product_name_{short}") or "").strip() if short else ""
     fallback = fallback_name or f"Product {barcode}"
     if short == "en":
-        return default_name or localized_name or pt_name or fallback
-    return localized_name or default_name or pt_name or fallback
+        return default_name or localized_name or fallback
+    return localized_name or default_name or fallback
 
 
 def _parse_openfoodfacts_product(
@@ -465,7 +477,7 @@ def build_meal_analysis_from_product(
     product: BarcodeProduct,
     *,
     now_local: datetime,
-    i18n: I18nService | None = None,
+    i18n: I18nLike | None = None,
 ) -> MealAnalysisResult:
     """Build a MealAnalysisResult deterministically (zero LLM) from Open Food Facts data."""
     display_name = _display_name(product)
