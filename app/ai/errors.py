@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict
@@ -9,7 +7,9 @@ from pydantic_ai.exceptions import (
     ModelQuotaExceededError,
     ModelRateLimitError,
     ModelServerError,
+    ModelTimeoutError,
     ModelUnavailableError,
+    RunTimedOut,
 )
 
 
@@ -43,26 +43,33 @@ class AIErrorClassification(BaseModel):
     log_summary: str
 
 
-_PRIORITY = {
-    AIErrorKind.HIGH_DEMAND: 4,
-    AIErrorKind.RATE_LIMIT: 3,
-    AIErrorKind.SERVER_ERROR: 2,
-    AIErrorKind.CONNECTION: 1,
-}
-_HTTP_KIND_MAP = {
-    503: AIErrorKind.HIGH_DEMAND,
-    429: AIErrorKind.RATE_LIMIT,
-    500: AIErrorKind.SERVER_ERROR,
-    502: AIErrorKind.SERVER_ERROR,
-    504: AIErrorKind.SERVER_ERROR,
-    408: AIErrorKind.CONNECTION,
-}
+_PRIORITY: frozendict[AIErrorKind, int] = frozendict(
+    {
+        AIErrorKind.HIGH_DEMAND: 4,
+        AIErrorKind.RATE_LIMIT: 3,
+        AIErrorKind.SERVER_ERROR: 2,
+        AIErrorKind.CONNECTION: 1,
+    }
+)
+_HTTP_KIND_MAP: frozendict[int, AIErrorKind] = frozendict(
+    {
+        503: AIErrorKind.HIGH_DEMAND,
+        429: AIErrorKind.RATE_LIMIT,
+        500: AIErrorKind.SERVER_ERROR,
+        502: AIErrorKind.SERVER_ERROR,
+        504: AIErrorKind.SERVER_ERROR,
+        408: AIErrorKind.CONNECTION,
+    }
+)
 _TYPE_CLASS_MAP: tuple[tuple[type[BaseException], AIErrorAction, AIErrorKind], ...] = (
     (ModelUnavailableError, AIErrorAction.AUTO_RETRY, AIErrorKind.HIGH_DEMAND),
     (ModelRateLimitError, AIErrorAction.AUTO_RETRY, AIErrorKind.RATE_LIMIT),
     (ModelQuotaExceededError, AIErrorAction.MANUAL_RETRY, AIErrorKind.QUOTA_EXCEEDED),
     (ModelServerError, AIErrorAction.AUTO_RETRY, AIErrorKind.SERVER_ERROR),
     (ModelConnectionError, AIErrorAction.AUTO_RETRY, AIErrorKind.CONNECTION),
+    (ModelTimeoutError, AIErrorAction.AUTO_RETRY, AIErrorKind.CONNECTION),
+    (RunTimedOut, AIErrorAction.AUTO_RETRY, AIErrorKind.CONNECTION),
+    (TimeoutError, AIErrorAction.AUTO_RETRY, AIErrorKind.CONNECTION),
 )
 _AUTH_ERROR_MARKERS = (
     "api_key_invalid",

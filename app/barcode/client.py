@@ -1,23 +1,13 @@
-from __future__ import annotations
+"""Open Food Facts API v2 HTTP client and normalized product models."""
 
-import asyncio
-import io
 import logging
+import math
 import re
-from datetime import datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import httpx2
-import zxingcpp
-from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
-
-from app.ai.models import HydrationItem, MealAnalysisResult, MealItem
-from app.google_health.models import MealType
-
-if TYPE_CHECKING:
-    from app.i18n.service import I18nService
 
 logger = logging.getLogger(__name__)
 
@@ -25,9 +15,11 @@ OPENFOODFACTS_API_URL = "https://world.openfoodfacts.org/api/v2/product/{barcode
 OPENFOODFACTS_PRODUCT_URL = "https://world.openfoodfacts.org/product/{barcode}"
 OPENFOODFACTS_CONTRIBUTE_URL = "https://world.openfoodfacts.org/contribute"
 OPENFOODFACTS_FIELDS = (
-    "code,product_name,product_name_pt,brands,quantity,"
+    "code,product_name,brands,quantity,"
     "serving_size,serving_quantity,nutriments,categories_tags,nutrition_data_per"
 )
+
+_SERVING_QTY_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(g|gr|gramas?|grams?|ml|l)\b", re.IGNORECASE)
 
 
 def _language_short_code(language: str) -> str:
@@ -39,18 +31,9 @@ def _language_short_code(language: str) -> str:
 def _openfoodfacts_fields_for(language: str) -> str:
     """Build Open Food Facts fields parameter including the active language name field."""
     short = _language_short_code(language)
-    if short and short != "pt":
+    if short:
         return f"{OPENFOODFACTS_FIELDS},product_name_{short}"
     return OPENFOODFACTS_FIELDS
-
-
-_RETAIL_FORMATS = (
-    zxingcpp.BarcodeFormat.EAN13,
-    zxingcpp.BarcodeFormat.EAN8,
-    zxingcpp.BarcodeFormat.UPCA,
-    zxingcpp.BarcodeFormat.UPCE,
-)
-_SERVING_QTY_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(g|gr|gramas?|ml|l)\b", re.IGNORECASE)
 
 
 class BarcodeLookupStatus(StrEnum):
@@ -95,51 +78,15 @@ class BarcodeLookupResult(BaseModel):
     contribute_url: str = OPENFOODFACTS_CONTRIBUTE_URL
 
 
-def _extract_digits_from_results(results: list[zxingcpp.Result]) -> str | None:
-    """Return the first valid numeric retail barcode string from zxing-cpp results."""
-    for res in results:
-        digits = "".join(ch for ch in (res.text or "") if ch.isdigit())
-        if len(digits) in (8, 12, 13, 14):
-            return digits
-    return None
-
-
-def decode_barcode_from_image(raw_bytes: bytes) -> str | None:
-    """Decode an EAN/UPC retail barcode from raw image bytes using Pillow and zxing-cpp."""
-    try:
-        with Image.open(io.BytesIO(raw_bytes)) as img:
-            normalized = ImageOps.exif_transpose(img)
-            if normalized.mode not in ("RGB", "L"):
-                normalized = normalized.convert("RGB")
-
-            results = zxingcpp.read_barcodes(normalized, formats=_RETAIL_FORMATS)
-            code = _extract_digits_from_results(results)
-            if code:
-                return code
-
-            # Fallback pass with grayscale + autocontrast for dim or low-contrast photos
-            gray = ImageOps.autocontrast(normalized.convert("L"))
-            results = zxingcpp.read_barcodes(gray, formats=_RETAIL_FORMATS)
-            return _extract_digits_from_results(results)
-    except Exception:
-        logger.exception("Failed to decode barcode from image bytes")
-        return None
-
-
-async def decode_barcode_async(raw_bytes: bytes) -> str | None:
-    """Run local barcode decoding in a worker thread to keep the event loop non-blocking."""
-    return await asyncio.to_thread(decode_barcode_from_image, raw_bytes)
-
-
 def _to_float(value: Any) -> float | None:
-    """Safely coerce a numeric/string field to a non-negative float."""
+    """Safely coerce a numeric/string field to a finite non-negative float."""
     if value is None or isinstance(value, bool):
         return None
     try:
         parsed = float(str(value).replace(",", ".").strip())
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return None
-    return parsed if parsed >= 0 else None
+    return parsed if math.isfinite(parsed) and parsed >= 0 else None
 
 
 def _first_nutriment(nutriments: dict[str, Any], *keys: str) -> float | None:
@@ -202,12 +149,11 @@ def _select_product_name(
     """Pick the most appropriate product name for the active language."""
     short = _language_short_code(language)
     default_name = str(raw.get("product_name") or "").strip()
-    pt_name = str(raw.get("product_name_pt") or "").strip()
     localized_name = str(raw.get(f"product_name_{short}") or "").strip() if short else ""
     fallback = fallback_name or f"Product {barcode}"
     if short == "en":
-        return default_name or localized_name or pt_name or fallback
-    return localized_name or default_name or pt_name or fallback
+        return default_name or localized_name or fallback
+    return localized_name or default_name or fallback
 
 
 def _parse_openfoodfacts_product(
@@ -319,6 +265,7 @@ async def fetch_openfoodfacts_product(
     language: str = "en-US",
     fallback_product_name: str | None = None,
     timeout_seconds: float = 10.0,
+    http_client: httpx2.AsyncClient | None = None,
 ) -> BarcodeLookupResult:
     """Fetch and normalize product nutrition facts from the Open Food Facts API v2."""
     clean_barcode = "".join(ch for ch in barcode if ch.isdigit())
@@ -331,12 +278,25 @@ async def fetch_openfoodfacts_product(
         )
 
     api_url = OPENFOODFACTS_API_URL.format(barcode=clean_barcode)
+    params = {"fields": _openfoodfacts_fields_for(language)}
+    headers = {"User-Agent": user_agent}
     try:
-        async with httpx2.AsyncClient(
-            timeout=timeout_seconds,
-            headers={"User-Agent": user_agent},
-        ) as client:
-            resp = await client.get(api_url, params={"fields": _openfoodfacts_fields_for(language)})
+        if http_client is not None:
+            resp = await http_client.get(
+                api_url,
+                params=params,
+                headers=headers,
+                follow_redirects=True,
+                timeout=timeout_seconds,
+            )
+        else:
+            async with httpx2.AsyncClient(
+                timeout=timeout_seconds,
+                headers=headers,
+                follow_redirects=True,
+                max_redirects=3,
+            ) as client:
+                resp = await client.get(api_url, params=params)
     except httpx2.HTTPError as exc:
         logger.warning("Open Food Facts request failed for barcode %s: %s", clean_barcode, exc)
         return BarcodeLookupResult(
@@ -352,7 +312,7 @@ async def fetch_openfoodfacts_product(
             product_url=product_url,
         )
 
-    if resp.status_code >= 400:
+    if resp.status_code != 200:
         logger.warning(
             "Open Food Facts HTTP %s for barcode %s",
             resp.status_code,
@@ -374,125 +334,17 @@ async def fetch_openfoodfacts_product(
             product_url=product_url,
         )
 
+    if not isinstance(payload, dict):
+        logger.warning("Non-object JSON from Open Food Facts for barcode %s", clean_barcode)
+        return BarcodeLookupResult(
+            status=BarcodeLookupStatus.API_ERROR,
+            barcode=clean_barcode,
+            product_url=product_url,
+        )
+
     return _parse_openfoodfacts_product(
         clean_barcode,
         payload,
         language=language,
         fallback_product_name=fallback_product_name,
     )
-
-
-def infer_meal_type(now_local: datetime) -> MealType:
-    """Deterministically infer MealType from the user's local hour."""
-    hour = now_local.hour
-    if 5 <= hour < 11:
-        return MealType.BREAKFAST
-    if 11 <= hour < 15:
-        return MealType.LUNCH
-    if 18 <= hour < 23:
-        return MealType.DINNER
-    return MealType.SNACK
-
-
-def _display_name(product: BarcodeProduct) -> str:
-    """Build a concise display name combining product name and brand when distinct."""
-    if product.brand and product.brand.lower() not in product.product_name.lower():
-        return f"{product.product_name} ({product.brand})"
-    return product.product_name
-
-
-def build_meal_analysis_from_product(
-    product: BarcodeProduct,
-    *,
-    now_local: datetime,
-    i18n: I18nService | None = None,
-) -> MealAnalysisResult:
-    """Build a MealAnalysisResult deterministically (zero LLM) from Open Food Facts data."""
-    display_name = _display_name(product)
-    amount = product.serving_quantity if product.serving_quantity else 100.0
-    factor = amount / 100.0
-    portion_desc = (
-        product.serving_size_label
-        if product.serving_quantity and product.serving_size_label
-        else f"{amount:.0f} {product.base_unit}"
-    )
-
-    item = MealItem(
-        name=display_name,
-        portion_description=portion_desc,
-        calories_kcal=round(product.kcal_100 * factor, 1),
-        protein_grams=round(product.protein_100 * factor, 1),
-        carbs_grams=round(product.carbs_100 * factor, 1),
-        fat_grams=round(product.fat_100 * factor, 1),
-        saturated_fat_grams=round(product.saturated_fat_100 * factor, 1),
-        fiber_grams=round(product.fiber_100 * factor, 1),
-        sugar_grams=round(product.sugar_100 * factor, 1),
-        sodium_mg=round(product.sodium_mg_100 * factor, 1),
-    )
-
-    hydration: list[HydrationItem] = []
-    if product.is_beverage and product.base_unit == "ml":
-        hydration.append(HydrationItem(beverage_name=display_name, milliliters=round(amount, 1)))
-
-    if i18n is not None:
-        ref_parts = [
-            i18n.msg(
-                "barcode.ref_note",
-                barcode=product.barcode,
-                unit=product.base_unit,
-                calories=f"{product.kcal_100:.0f}",
-                protein=f"{product.protein_100:.1f}",
-                carbs=f"{product.carbs_100:.1f}",
-                fat=f"{product.fat_100:.1f}",
-            )
-        ]
-        if product.quantity_label:
-            ref_parts.append(i18n.msg("barcode.pkg_note", quantity=product.quantity_label))
-    else:
-        ref_parts = [
-            f"Open Food Facts (EAN {product.barcode})",
-            (
-                f"Ref/100{product.base_unit}: {product.kcal_100:.0f} kcal, "
-                f"P:{product.protein_100:.1f}g C:{product.carbs_100:.1f}g F:{product.fat_100:.1f}g"
-            ),
-        ]
-        if product.quantity_label:
-            ref_parts.append(f"Pkg: {product.quantity_label}")
-
-    return MealAnalysisResult(
-        summary_title=display_name,
-        meal_type=infer_meal_type(now_local),
-        consumed_at_iso=now_local.isoformat(),
-        recommended_granularity="grouped",
-        items=[item],
-        hydration=hydration,
-        confidence_note=" | ".join(ref_parts),
-    )
-
-
-def format_product_context_for_llm(product: BarcodeProduct, consumption_text: str) -> str:
-    """Format official Open Food Facts nutrition reference + user consumption note as text-only context."""
-    display_name = _display_name(product)
-    lines = [
-        "Authoritative Open Food Facts product data (do NOT estimate macros from memory; scale strictly from these numbers):",
-        f"- Product: {display_name}",
-        f"- Barcode (EAN/UPC): {product.barcode}",
-        f"- Package quantity: {product.quantity_label or 'unknown'}",
-        (
-            f"- Label serving size: {product.serving_size_label}"
-            if product.serving_size_label
-            else f"- Label serving quantity: {product.serving_quantity} {product.base_unit}"
-            if product.serving_quantity
-            else "- Label serving size: not specified"
-        ),
-        f"- Is beverage: {'yes' if product.is_beverage else 'no'} (base unit: {product.base_unit})",
-        (
-            f"- Nutrition per 100{product.base_unit}: "
-            f"{product.kcal_100} kcal | protein {product.protein_100}g | "
-            f"carbs {product.carbs_100}g | fat {product.fat_100}g | "
-            f"saturated_fat {product.saturated_fat_100}g | fiber {product.fiber_100}g | "
-            f"sugar {product.sugar_100}g | sodium {product.sodium_mg_100}mg"
-        ),
-        f"- User consumption note: {consumption_text.strip()}",
-    ]
-    return "\n".join(lines)

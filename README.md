@@ -8,7 +8,7 @@ A private, **invite-only multi-user BYOK** (Bring Your Own Key) health assistant
 - **BYOK Multi-Provider AI (`/llm`):** Each user brings their own API key from an SSRF-safe allowlist (`google`, `openai`, `anthropic`, `openrouter`, `groq`, `mistral`). Keys are validated lightly on save, immediately deleted from Telegram chat history, encrypted with Fernet in SQLite, and injected explicitly per request without mutating `os.environ`.
 - **3-Step Per-User Onboarding & Ephemeral Shared Locales:** New users complete (1) `/llm` BYOK key setup (0 LLM calls), (2) natural-language language & `ZoneInfo` timezone setup (followed by an optional, non-blocking Coach Style picker), and (3) `/auth` Google Health connection. Translated UI catalogs live in an ephemeral `/app/locales` cache and regenerate lazily on demand per language.
 - **1-Tap Google Health OAuth via Tailscale Funnel:** `/auth` gates on an explicit Privacy & Non-Medical Notice, then generates a 1-tap Google OAuth link bound to the user's Telegram ID. On callback, the bot verifies [`users.getIdentity`](https://developers.google.com/health/reference/rest/v4/users/getIdentity) to detect `ACCOUNT_NOT_LINKED` before persisting tokens.
-- **Multimodal Meal & Hydration Logging + Contextual Tips:** Meal photos are EXIF-normalized and resized (`<= 1280px` JPEG) in memory (zero unused `.jpg` files written to disk). Meal analysis injects the user's `/profile`, today's Google Health snapshot, active Coach Style, and optional 7-day nutrition/tip memory into a single LLM call for a localized `coach_tip` (and optional HENI life-impact estimate).
+- **Multimodal Meal & Hydration Logging + Contextual Tips:** Meal photos are EXIF-normalized and resized (`<= 1280px` JPEG) in memory (zero `.jpg` files written to disk). Meal analysis injects the user's `/profile`, today's Google Health snapshot, active Coach Style, and optional 7-day nutrition/tip memory into a single LLM call for a localized `coach_tip` (and optional HENI life-impact estimate).
 - **Stateless Barcode Lookup (`/barcode`):** Decodes EAN/UPC locally via `zxing-cpp` + `Pillow` (0 image tokens) and queries Open Food Facts API v2 (0 LLM calls unless consumption scaling text is provided).
 - **Interactive Preview, Atomic Rollback & Bounded Undo:** Drafts support inline **Save**, **Split/Merge**, **Cancel**, text/voice refinement, `:batchDelete` rollback on partial save failures, post-save totals, and **Undo** (configurable via `UNDO_RETENTION_DAYS`, default `7`, with truthful expiration feedback). Finalized/expired drafts, stale undo entries, old invite tokens, and expired OAuth states are purged automatically every 5 minutes in SQLite, while container logs are capped at `30 MB`.
 - **Personalized Coach Styles, 7-Day Memory, HENI & Strategy (`/profile`):** Users view **Your Profile** (`Goal`, `Preferences`, `Restrictions`, `Routine & Training`, `Active Plan`, `Notes`), choose **Coach Style** (5 curated personas + encrypted Custom mode, opt-in **7-Day Meal & Tip Memory**, and opt-in **HENI Life Impact**), and trigger an on-demand 30-day **Strategy & Plan** reality check.
@@ -19,7 +19,7 @@ A private, **invite-only multi-user BYOK** (Bring Your Own Key) health assistant
 
 | Layer | Technology |
 | --- | --- |
-| **Runtime** | Python 3.12+, `uv`, Docker & Docker Compose |
+| **Runtime** | Python 3.15+, `uv`, Docker & Docker Compose |
 | **Bot Interface** | `python-telegram-bot` (long polling + `JobQueue` + `BotCommandScopeChat`) |
 | **AI Orchestration** | `pydantic-ai-slim` (per-request explicit BYOK clients, 3-tier `ModelRole` routing, `FallbackModel`) |
 | **OAuth Server** | FastAPI + Uvicorn (bound to `127.0.0.1:8080`, `/oauth/callback` exposed via Tailscale Funnel) |
@@ -36,7 +36,7 @@ A private, **invite-only multi-user BYOK** (Bring Your Own Key) health assistant
 | `/today` | All users | Deterministic daily nutrition, hydration, activity, sleep, workouts & body summary | No |
 | `/summary` | All users | On-demand 7-day Coach health summary (single tool-free request) | Yes |
 | `/profile` | All users | View Your Profile, Coach Style, Strategy & Plan, weekly schedule, & `/llm` | No (Strategy uses 1 Coach call on tap) |
-| `/cancel` | All users | Cancel an active text-input setup flow (custom persona, weekly time, or `/announce`) | No |
+| `/cancel` | All users (direct command, not in `/` menu) | Cancel an active setup or capture flow (custom persona, weekly time, `/barcode`, `/llm`, locale reconfiguration, or `/announce`) | No |
 | `/llm` | All users | Configure, customize tiers, or remove your BYOK AI provider & API key | No |
 | `/auth` | All users | Accept privacy notice and generate a 1-tap Google Health OAuth link | No |
 | `/disconnect` | All users | Revoke and delete your Google Health OAuth tokens | No |
@@ -52,10 +52,10 @@ When you connect an allowlisted provider (`google`, `openai`, `anthropic`, `open
 
 | Capability | Used By (Tiers & Agents) | Requirement | Notes |
 | --- | --- | --- | --- |
-| **Structured Output** | `FAST` (`IntentRoute`, `OnboardingParseResult`, `TranslatedCatalogs`, `translate_announcement_text`), `DEFAULT` (`MealAnalysisResult`) | **Required** | Needed for intent routing, meal parsing/refinement (including `coach_tip` & optional HENI), lazy UI catalog translation, and `/announce` per-locale translation. |
+| **Structured Output** | `FAST` (`IntentRoute`, `OnboardingParseResult`, `TranslatedCatalogs`), `DEFAULT` (`MealAnalysisResult`) | **Required** | Needed for intent routing, meal parsing/refinement (including `coach_tip` & optional HENI), and lazy UI catalog translation (`translate_announcement_text` and `InviteGuideService` use plain-text `output_type=str`). |
 | **Tool Calling** | `COACH` (`fetch_daily_health_data`, `fetch_range_health_data`, `get_user_profile_context`, `update_user_profile_context`) | **Required** | Needed for multi-day/historical Coach Q&A, 30-day Strategy & Plan (`run_strategy_reality_check`), and chat-driven `/profile` updates (including `routine_and_training` and `active_plan`; `/today` uses 0 AI calls and `/summary` runs tool-free in 1 call). |
 | **Vision (`image/jpeg`)** | `DEFAULT` (`analyze_new_meal`) | **Required for meal photos** | Incoming meal photos are EXIF-normalized and resized (`<= 1280px` JPEG) in memory before analysis. |
-| **Native Audio (`audio/ogg`)** | `FAST` (intent router), `DEFAULT` (meal analyzer/refiner), `COACH` (voice chat) | **Required for voice notes** | Telegram voice/audio notes are forwarded natively as `audio/ogg` without a separate transcription step. |
+| **Native Audio (`audio/ogg`)** | `FAST` (intent router), `DEFAULT` (meal analyzer/refiner), `COACH` (voice chat) | **Required for voice notes** | Telegram voice/audio notes are forwarded natively as `audio/ogg` without a separate transcription step (supported by Google Gemini presets; presets without native `audio/ogg` input cannot process voice notes directly). |
 
 > **Runtime Resilience & Invalid-Key Handling:**
 > - **Invalid keys (`401`/`403`):** Rejected immediately on `/llm` save and excluded from fallback/retries at runtime so users get a prompt to update their key.
@@ -98,6 +98,7 @@ When you connect an allowlisted provider (`google`, `openai`, `anthropic`, `open
 
 - **[User Guide](docs/USER_GUIDE.md)** — End-user manual covering invite onboarding, `/llm` BYOK setup, `/auth`, meal/barcode logging, `/today`, `/summary`, `/profile` (Coach Style personas, 7-Day Memory, HENI, Strategy & Plan, weekly scheduling), `/disconnect`, and `/delete_data`.
 - **[Setup & Deployment Guide](docs/SETUP_GUIDE.md)** — Step-by-step VPS, Tailscale Funnel, Google Cloud OAuth 2.0 (`In Production` <= 100 users), Docker Compose, admin operations (`/invite`, `/users`, `/revoke`, `/announce`), and backup/restore instructions.
+- **[Staging & Auto-Deploy Guide](docs/STAGING_GUIDE.md)** — Isolated parallel VPS staging stack (`git worktree`, `docker-compose.staging.yml`), sanitized DB snapshots (`scripts/sync_staging_db.sh`), and optional `systemd` timer auto-deploy with Telegram notifications.
 - **[Architecture](docs/ARCHITECTURE.md)** — Multi-tenant design, sequence diagrams, SQLite schema, security boundaries, and ADRs.
 - **[Security Policy](SECURITY.md)** — Threat model, BYOK isolation controls, operator checklist, and vulnerability reporting.
 - **[License](LICENSE)** — PolyForm Noncommercial License 1.0.0.

@@ -1,7 +1,3 @@
-from __future__ import annotations
-
-from typing import Literal
-
 from app.ai.personas import CoachBehaviorConfig, build_persona_prompt_block
 
 ROUTER_SYSTEM_PROMPT = """
@@ -9,8 +5,7 @@ You are an intent router for a personal health bot on Telegram (Mini Health Coac
 Classify the user's message (text or audio) into exactly one category:
 
 1. `log_entry`: the user is reporting something they ate or drank (e.g., "I ate 2 scrambled eggs", "drank 500ml of water", "had rice, beans and steak for lunch", "just had a latte").
-2. `profile_update`: the user is explicitly providing or updating their personal profile/preferences (e.g., "my goal is to build muscle", "I'm lactose intolerant", "I don't eat red meat").
-3. `coach_chat`: any question, nutritional inquiry, summary/analysis request, sleep/workout/calorie check, or general conversation (e.g., "how was my sleep today?", "how many calories have I eaten?", "what should I have for dinner?").
+2. `coach_chat`: any question, profile update request, nutritional inquiry, summary/analysis request, sleep/workout/calorie check, or general conversation (e.g., "how was my sleep today?", "how many calories have I eaten?", "my goal is to build muscle", "what should I have for dinner?").
 
 When in doubt between `log_entry` and `coach_chat`, prefer `coach_chat` if the message has a questioning or advice-seeking tone.
 """.strip()
@@ -51,6 +46,24 @@ Capabilities & Boundaries:
 """.strip()
 
 
+SUMMARY_SYSTEM_PROMPT = """
+You are the user's personal Mini Health Coach on Telegram generating a concise weekly summary.
+Analyze the provided 7-day Google Health JSON snapshot and user profile in an objective, evidence-based way while following the active Coach Style.
+
+Rules:
+- Use only the numbers supplied in the prompt; never fabricate metrics or invent causes for zero/missing fields.
+- You do not replace clinical medical or nutritional care; provide practical wellness guidance.
+""".strip()
+
+
+def _telegram_output_rules(lang: str) -> str:
+    return (
+        f"Language & Telegram Formatting:\n"
+        f"- Always respond in {lang}, concisely for mobile Telegram reading (short paragraphs and simple `•` or `-` bullets).\n"
+        "- Output clean plain text with helpful emojis ONLY — NO Markdown syntax (`**`, `###`, `---`, backticks) and NO HTML tags."
+    )
+
+
 def build_analyzer_system_prompt(
     language: str,
     *,
@@ -73,18 +86,25 @@ def build_coach_system_prompt(
     language: str,
     *,
     coach_config: CoachBehaviorConfig | None = None,
-    touchpoint: Literal["coach", "summary"] = "coach",
 ) -> str:
-    """Build the health coach system prompt with explicit language, Telegram formatting, and persona rules."""
+    """Build the tool-enabled health coach system prompt with language, formatting, and persona rules."""
     lang = language.strip() or "en-US"
-    persona_block = build_persona_prompt_block(coach_config, touchpoint=touchpoint)
+    persona_block = build_persona_prompt_block(coach_config, touchpoint="coach")
     return (
         f"{COACH_SYSTEM_PROMPT}\n\n"
         f"{persona_block}\n\n"
-        f"Language & Telegram Formatting:\n"
-        f"- Always respond in {lang}, concisely for mobile Telegram reading (short paragraphs and simple `•` or `-` bullets).\n"
-        "- Output clean plain text with helpful emojis ONLY — NO Markdown syntax (`**`, `###`, `---`, backticks) and NO HTML tags.\n"
+        f"{_telegram_output_rules(lang)}\n"
         f"- When calling `update_user_profile_context`, write the profile fields "
-        f"(`goal`, `dietary_preferences`, `restrictions`, `notes`, `routine_and_training`, `active_plan`) in {lang}.\n"
-        "- Rely only on pre-injected or tool-fetched Google Health numbers and never fabricate values."
+        f"(`goal`, `dietary_preferences`, `restrictions`, `notes`, `routine_and_training`, `active_plan`) in {lang}."
     )
+
+
+def build_summary_system_prompt(
+    language: str,
+    *,
+    coach_config: CoachBehaviorConfig | None = None,
+) -> str:
+    """Build the tool-free weekly summary system prompt with language, formatting, and persona rules."""
+    lang = language.strip() or "en-US"
+    persona_block = build_persona_prompt_block(coach_config, touchpoint="summary")
+    return f"{SUMMARY_SYSTEM_PROMPT}\n\n{persona_block}\n\n{_telegram_output_rules(lang)}"

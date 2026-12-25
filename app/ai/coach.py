@@ -1,40 +1,43 @@
-from __future__ import annotations
+"""Pydantic AI Coach agent, Strategy & Reality Check, and tool-free weekly summary."""
 
 import logging
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from pydantic_ai import Agent, BinaryContent, RunContext
-from pydantic_ai.messages import (
-    ModelMessage,
-    ModelMessagesTypeAdapter,
-    ModelRequest,
-    ModelRequestPart,
-    UserContent,
-    UserPromptPart,
-)
+from pydantic_ai import Agent, BinaryContent, ModelRetry, RunContext
+from pydantic_ai.messages import ModelMessagesTypeAdapter
 
-from app.ai.factory import ModelRole, build_model
-from app.ai.personas import CoachBehaviorConfig
-from app.ai.prompts import build_coach_system_prompt
-from app.ai.providers import UserLLMConfig
-from app.config import Settings
-from app.db import Database, RecentCoachTip, UserProfileRecord
-from app.google_health.client import (
-    GoogleHealthAuthError,
-    GoogleHealthClient,
-    ScopedGoogleHealthClient,
+from app.ai.context import (
+    format_30d_strategy_telemetry,
+    format_profile_for_prompt,
+    format_recent_tips_for_prompt,
 )
+from app.ai.factory import ModelRole, build_model
+from app.ai.history import (
+    HEALTH_SNAPSHOT_PREFIX,
+    PROFILE_CONTEXT_PREFIX,
+    STRATEGY_CONTEXT_PREFIX,
+    load_sanitized_history,
+    sanitize_history_for_storage,
+    trim_history,
+)
+from app.ai.personas import CoachBehaviorConfig
+from app.ai.prompts import build_coach_system_prompt, build_summary_system_prompt
+from app.ai.runner import run_agent_with_timeout
+from app.config import Settings
+from app.db import Database
 from app.google_health.models import WeeklyHealthSummary
 from app.google_health.queries import get_daily_summary, get_health_range_summary
+from app.google_health.scoped import (
+    GoogleHealthAPIError,
+    GoogleHealthAuthError,
+    ScopedGoogleHealthProtocol,
+)
+from app.llm_types import UserLLMConfig
 
-OMITTED_MEDIA_PLACEHOLDER = "[Audio/media attachment omitted from history]"
-OMITTED_SNAPSHOT_PLACEHOLDER = "[Previous Google Health snapshot omitted from history]"
-HEALTH_SNAPSHOT_PREFIX = "[Today's Google Health snapshot"
-PROFILE_CONTEXT_PREFIX = "[User profile context:"
-RECENT_TIPS_PREFIX = "[Recent saved meal coach tips:"
-STRATEGY_CONTEXT_PREFIX = "[30-Day Strategy Telemetry:"
+_COACH_TIMEOUT_SECONDS = 120.0
+_SUMMARY_TIMEOUT_SECONDS = 90.0
 logger = logging.getLogger(__name__)
 
 
@@ -43,36 +46,11 @@ class CoachDeps:
     settings: Settings
     llm_config: UserLLMConfig
     db: Database
-    gh_client: GoogleHealthClient | ScopedGoogleHealthClient
+    gh_client: ScopedGoogleHealthProtocol
     telegram_user_id: int
     language: str = "en-US"
     tz: ZoneInfo = field(default_factory=lambda: ZoneInfo("UTC"))
     coach_config: CoachBehaviorConfig = field(default_factory=CoachBehaviorConfig)
-
-
-def _format_profile_for_prompt(profile: UserProfileRecord | None) -> str:
-    if not profile:
-        return "No personal profile configured yet."
-    return (
-        f"Goal: {profile.goal or 'not set'} | "
-        f"Preferences: {profile.dietary_preferences or 'not set'} | "
-        f"Restrictions: {profile.restrictions or 'none'} | "
-        f"Routine & Training: {profile.routine_and_training or 'not set'} | "
-        f"Active Plan: {profile.active_plan or 'not set'} | "
-        f"Notes: {profile.notes or '-'}"
-    )
-
-
-def _format_recent_tips_for_prompt(tips: list[RecentCoachTip]) -> str:
-    lines = [f"{RECENT_TIPS_PREFIX}"]
-    for tip in tips:
-        meal_label = f" [{tip.meal_type}]" if tip.meal_type else ""
-        lines.append(
-            f"- {tip.created_at.date().isoformat()}{meal_label} {tip.summary_text[:50]}: "
-            f"{tip.coach_tip}"
-        )
-    lines.append("]")
-    return "\n".join(lines)
 
 
 def create_coach_agent(
@@ -87,9 +65,7 @@ def create_coach_agent(
         model=build_model(llm_config, role=ModelRole.COACH),
         deps_type=CoachDeps,
         output_type=str,
-        system_prompt=build_coach_system_prompt(
-            active_language, coach_config=coach_config, touchpoint="coach"
-        ),
+        instructions=build_coach_system_prompt(active_language, coach_config=coach_config),
         retries=2,
     )
 
@@ -97,11 +73,22 @@ def create_coach_agent(
     async def fetch_daily_health_data(ctx: RunContext[CoachDeps], date_iso: str = "") -> str:
         """Query real Google Health data for a specific day (YYYY-MM-DD). Uses today if empty."""
         tz = ctx.deps.tz
-        target = date.fromisoformat(date_iso) if date_iso.strip() else datetime.now(tz).date()
+        cleaned_date = date_iso.strip()
+        if cleaned_date:
+            try:
+                target = date.fromisoformat(cleaned_date)
+            except ValueError as exc:
+                raise ModelRetry(
+                    "Provide date_iso in YYYY-MM-DD format or empty string for today."
+                ) from exc
+        else:
+            target = datetime.now(tz).date()
         try:
             summary = await get_daily_summary(ctx.deps.gh_client, target_date=target, tz=tz)
         except GoogleHealthAuthError as exc:
             return f"AUTHENTICATION REQUIRED: {exc}"
+        except GoogleHealthAPIError as exc:
+            return f"GOOGLE HEALTH API UNAVAILABLE: {exc}"
         return summary.model_dump_json(exclude_none=True)
 
     @agent.tool
@@ -120,13 +107,15 @@ def create_coach_agent(
             )
         except GoogleHealthAuthError as exc:
             return f"AUTHENTICATION REQUIRED: {exc}"
+        except GoogleHealthAPIError as exc:
+            return f"GOOGLE HEALTH API UNAVAILABLE: {exc}"
         return summary.model_dump_json(exclude_none=True)
 
     @agent.tool
     async def get_user_profile_context(ctx: RunContext[CoachDeps]) -> str:
         """Read the user's optional profile (goal, dietary preferences, and restrictions)."""
         profile = await ctx.deps.db.get_user_profile(ctx.deps.telegram_user_id)
-        return _format_profile_for_prompt(profile)
+        return format_profile_for_prompt(profile)
 
     @agent.tool
     async def update_user_profile_context(
@@ -158,69 +147,32 @@ def create_coach_agent(
     return agent
 
 
-def _trim_history(messages: list[ModelMessage], limit: int) -> list[ModelMessage]:
-    """Keep only the last N messages while ensuring history starts on a valid ModelRequest."""
-    if len(messages) <= limit:
-        return messages
-    sliced = messages[-limit:]
-    while sliced and not isinstance(sliced[0], ModelRequest):
-        sliced = sliced[1:]
-    return sliced
-
-
-def _is_snapshot_or_profile_part(text: str) -> bool:
-    return (
-        text.startswith(HEALTH_SNAPSHOT_PREFIX)
-        or text.startswith(PROFILE_CONTEXT_PREFIX)
-        or text.startswith(RECENT_TIPS_PREFIX)
-        or text.startswith(STRATEGY_CONTEXT_PREFIX)
+async def _run_coach_turn(
+    deps: CoachDeps,
+    parts: list[str | BinaryContent],
+    *,
+    agent: Agent[CoachDeps, str] | None = None,
+) -> str:
+    """Execute a single Coach agent turn with loaded history and persist sanitized memory."""
+    coach = agent or create_coach_agent(
+        deps.llm_config, language=deps.language, coach_config=deps.coach_config
     )
+    raw_history = await deps.db.get_coach_messages_json(deps.telegram_user_id)
+    history = load_sanitized_history(raw_history)
 
-
-def sanitize_history_for_storage(messages: list[ModelMessage]) -> list[ModelMessage]:
-    """Strip BinaryContent and large pre-injected snapshots before persisting coach history in SQLite."""
-    sanitized: list[ModelMessage] = []
-    for msg in messages:
-        if not isinstance(msg, ModelRequest):
-            sanitized.append(msg)
-            continue
-
-        new_parts: list[ModelRequestPart] = []
-        parts_changed = False
-        for part in msg.parts:
-            if isinstance(part, UserPromptPart):
-                if isinstance(part.content, str):
-                    if _is_snapshot_or_profile_part(part.content):
-                        new_parts.append(replace(part, content=OMITTED_SNAPSHOT_PLACEHOLDER))
-                        parts_changed = True
-                    else:
-                        new_parts.append(part)
-                else:
-                    new_content: list[UserContent] = []
-                    content_changed = False
-                    for item in part.content:
-                        if isinstance(item, BinaryContent):
-                            new_content.append(OMITTED_MEDIA_PLACEHOLDER)
-                            content_changed = True
-                        elif isinstance(item, str) and _is_snapshot_or_profile_part(item):
-                            new_content.append(OMITTED_SNAPSHOT_PLACEHOLDER)
-                            content_changed = True
-                        else:
-                            new_content.append(item)
-                    if content_changed:
-                        new_parts.append(replace(part, content=new_content))
-                        parts_changed = True
-                    else:
-                        new_parts.append(part)
-            else:
-                new_parts.append(part)
-
-        if parts_changed:
-            sanitized.append(replace(msg, parts=new_parts))
-        else:
-            sanitized.append(msg)
-
-    return sanitized
+    result = await run_agent_with_timeout(
+        coach,
+        parts,
+        timeout=_COACH_TIMEOUT_SECONDS,
+        owns_agent=agent is None,
+        deps=deps,
+        message_history=history,
+    )
+    trimmed = trim_history(result.all_messages(), deps.settings.coach_history_limit)
+    sanitized = sanitize_history_for_storage(trimmed)
+    serialized = ModelMessagesTypeAdapter.dump_json(sanitized).decode("utf-8")
+    await deps.db.save_coach_messages_json(deps.telegram_user_id, serialized)
+    return result.output
 
 
 async def run_coach_chat(
@@ -232,28 +184,19 @@ async def run_coach_chat(
     agent: Agent[CoachDeps, str] | None = None,
 ) -> str:
     """Run a Mini Health Coach interaction with pre-injected profile/today snapshot and sanitized memory."""
-    coach = agent or create_coach_agent(
-        deps.llm_config, language=deps.language, coach_config=deps.coach_config
-    )
-
-    raw_history = await deps.db.get_coach_messages_json(deps.telegram_user_id)
-    history = (
-        ModelMessagesTypeAdapter.validate_json(raw_history.encode("utf-8")) if raw_history else None
-    )
-
     now_local = datetime.now(deps.tz)
     profile = await deps.db.get_user_profile(deps.telegram_user_id)
 
     parts: list[str | BinaryContent] = [
         f"[Time context: {now_local.isoformat()}]",
-        f"{PROFILE_CONTEXT_PREFIX} {_format_profile_for_prompt(profile)}]",
+        f"{PROFILE_CONTEXT_PREFIX} {format_profile_for_prompt(profile)}]",
     ]
     if deps.coach_config.history_feedback_enabled:
         recent_tips = await deps.db.get_recent_coach_tips(
             deps.telegram_user_id, limit=5, within_days=7
         )
         if recent_tips:
-            parts.append(_format_recent_tips_for_prompt(recent_tips))
+            parts.append(format_recent_tips_for_prompt(recent_tips))
 
     try:
         today_summary = await get_daily_summary(
@@ -269,7 +212,7 @@ async def run_coach_chat(
         )
     except GoogleHealthAuthError as exc:
         parts.append(f"{HEALTH_SNAPSHOT_PREFIX}]: AUTHENTICATION REQUIRED ({exc})")
-    except Exception as exc:
+    except GoogleHealthAPIError as exc:
         logger.warning("Failed to pre-fetch today's Google Health snapshot for Coach: %s", exc)
 
     if text:
@@ -277,64 +220,7 @@ async def run_coach_chat(
     if audio_bytes:
         parts.append(BinaryContent(data=audio_bytes, media_type=audio_media_type))
 
-    result = await coach.run(parts, deps=deps, message_history=history)
-    trimmed = _trim_history(result.all_messages(), deps.settings.coach_history_limit)
-    sanitized = sanitize_history_for_storage(trimmed)
-    serialized = ModelMessagesTypeAdapter.dump_json(sanitized).decode("utf-8")
-    await deps.db.save_coach_messages_json(deps.telegram_user_id, serialized)
-    return result.output
-
-
-def format_30d_strategy_telemetry(summary: WeeklyHealthSummary) -> str:
-    """Compact 30-day Google Health telemetry into a concise digest for Strategy & Reality Check.
-
-    Intent:
-        Keep token usage predictable across BYOK providers while grounding
-        strategic planning in real 30-day averages, body trends, and workout volume.
-    """
-    lines = [
-        f"{STRATEGY_CONTEXT_PREFIX} ({summary.start_date.isoformat()} to {summary.end_date.isoformat()})",
-        (
-            f"- Averages: {summary.avg_calories_kcal:.0f} kcal/day | "
-            f"Protein: {summary.avg_protein_grams:.1f} g/day | "
-            f"Hydration: {summary.avg_hydration_ml:.0f} ml/day | "
-            f"Steps: {summary.avg_steps:,}/day"
-        ),
-        (
-            f"- Energy & Sleep: {summary.avg_total_calories_kcal:.0f} kcal burned/day | "
-            f"Avg balance: {summary.avg_calorie_balance_kcal if summary.avg_calorie_balance_kcal is not None else 'n/a'} kcal | "
-            f"Sleep: {summary.avg_sleep_minutes} min/night | "
-            f"AZM: {summary.avg_active_zone_minutes} min/day"
-        ),
-        (
-            f"- Workouts (30d): {summary.total_exercises} sessions "
-            f"({summary.total_exercise_minutes} total min)"
-        ),
-    ]
-    if summary.body_snapshot is not None:
-        snap = summary.body_snapshot
-        body_parts: list[str] = []
-        if snap.latest_weight_kg is not None:
-            body_parts.append(f"Weight={snap.latest_weight_kg:.1f}kg")
-        if snap.weight_7d_avg_kg is not None:
-            body_parts.append(f"7d_avg={snap.weight_7d_avg_kg:.1f}kg")
-        if snap.weight_30d_delta_kg is not None:
-            body_parts.append(f"30d_delta={snap.weight_30d_delta_kg:+.2f}kg")
-        if snap.latest_body_fat_pct is not None:
-            body_parts.append(f"BodyFat={snap.latest_body_fat_pct:.1f}%")
-        if snap.bmi is not None:
-            body_parts.append(f"BMI={snap.bmi:.1f}")
-        if snap.latest_vo2_max is not None:
-            body_parts.append(f"VO2max={snap.latest_vo2_max:.1f}")
-        if body_parts:
-            lines.append(f"- Body & Fitness: {', '.join(body_parts)}")
-    if summary.avg_resting_heart_rate_bpm is not None or summary.avg_hrv_ms is not None:
-        lines.append(
-            f"- Recovery: RHR={summary.avg_resting_heart_rate_bpm or 'n/a'} bpm | "
-            f"HRV={summary.avg_hrv_ms or 'n/a'} ms"
-        )
-    lines.append("]")
-    return "\n".join(lines)
+    return await _run_coach_turn(deps, parts, agent=agent)
 
 
 async def run_strategy_reality_check(
@@ -342,26 +228,7 @@ async def run_strategy_reality_check(
     *,
     agent: Agent[CoachDeps, str] | None = None,
 ) -> str:
-    """Run an on-demand 30-day Strategy & Reality Check inside Coach chat memory.
-
-    Intent:
-        Evaluate the user's goal, timeline, and training budget against 30 days
-        of real Google Health metrics and propose concrete daily targets for
-        conversational confirmation before saving ``active_plan``.
-
-    Constraints:
-        - Degrades gracefully when Google Health is disconnected or returns auth errors.
-        - Persists sanitized ``coach_messages`` so follow-up confirmation works seamlessly.
-    """
-    coach = agent or create_coach_agent(
-        deps.llm_config, language=deps.language, coach_config=deps.coach_config
-    )
-
-    raw_history = await deps.db.get_coach_messages_json(deps.telegram_user_id)
-    history = (
-        ModelMessagesTypeAdapter.validate_json(raw_history.encode("utf-8")) if raw_history else None
-    )
-
+    """Run an on-demand 30-day Strategy & Reality Check inside Coach chat memory."""
     now_local = datetime.now(deps.tz)
     end_d = now_local.date()
     start_d = end_d - timedelta(days=29)
@@ -379,13 +246,13 @@ async def run_strategy_reality_check(
         telemetry_block = format_30d_strategy_telemetry(range_summary)
     except GoogleHealthAuthError as exc:
         telemetry_block = f"{STRATEGY_CONTEXT_PREFIX} AUTHENTICATION REQUIRED ({exc})]"
-    except Exception as exc:
+    except GoogleHealthAPIError as exc:
         logger.warning("Failed to fetch 30-day Google Health telemetry for Strategy: %s", exc)
         telemetry_block = f"{STRATEGY_CONTEXT_PREFIX} UNAVAILABLE (proceed using profile only)]"
 
     parts: list[str | BinaryContent] = [
         f"[Time context: {now_local.isoformat()}]",
-        f"{PROFILE_CONTEXT_PREFIX} {_format_profile_for_prompt(profile)}]",
+        f"{PROFILE_CONTEXT_PREFIX} {format_profile_for_prompt(profile)}]",
         telemetry_block,
         (
             "User tapped Strategy & Plan in /profile. Perform an 80/20 Strategy & Reality Check:\n"
@@ -395,21 +262,16 @@ async def run_strategy_reality_check(
         ),
     ]
 
-    result = await coach.run(parts, deps=deps, message_history=history)
-    trimmed = _trim_history(result.all_messages(), deps.settings.coach_history_limit)
-    sanitized = sanitize_history_for_storage(trimmed)
-    serialized = ModelMessagesTypeAdapter.dump_json(sanitized).decode("utf-8")
-    await deps.db.save_coach_messages_json(deps.telegram_user_id, serialized)
-    return result.output
+    return await _run_coach_turn(deps, parts, agent=agent)
 
 
 async def generate_weekly_summary_text(
     deps: CoachDeps,
     *,
     preloaded_summary: WeeklyHealthSummary | None = None,
-    agent: Agent[CoachDeps, str] | None = None,
+    agent: Agent[None, str] | None = None,
 ) -> str:
-    """Generate a 7-day weekly summary in a single LLM request using pre-loaded data."""
+    """Generate a 7-day weekly summary using a tool-free Agent[None, str] and pre-loaded data."""
     tz = deps.tz
     end_d = datetime.now(tz).date()
     start_d = end_d - timedelta(days=6)
@@ -431,7 +293,7 @@ async def generate_weekly_summary_text(
     )
     prompt = (
         f"Generate my weekly health summary from {start_d.isoformat()} to {end_d.isoformat()}.\n"
-        f"{PROFILE_CONTEXT_PREFIX} {_format_profile_for_prompt(profile)}]\n"
+        f"{PROFILE_CONTEXT_PREFIX} {format_profile_for_prompt(profile)}]\n"
         f"Real 7-day Google Health data JSON:\n{summary.model_dump_json(exclude_none=True)}\n\n"
         "Highlight trends in nutrition (calories, protein, and calorie balance vs. total burn when present), "
         "hydration, activity (steps, active zone minutes, workouts), sleep, and body composition & recovery "
@@ -439,17 +301,16 @@ async def generate_weekly_summary_text(
         f"suggestions for next week.{plan_instruction}"
     )
 
-    if agent is not None:
-        result = await agent.run(prompt, deps=deps)
-        return result.output
-
-    summary_agent: Agent[None, str] = Agent(
+    summary_agent: Agent[None, str] = agent or Agent(
         model=build_model(deps.llm_config, role=ModelRole.COACH),
         output_type=str,
-        system_prompt=build_coach_system_prompt(
-            deps.language, coach_config=deps.coach_config, touchpoint="summary"
-        ),
+        instructions=build_summary_system_prompt(deps.language, coach_config=deps.coach_config),
         retries=2,
     )
-    result = await summary_agent.run(prompt)
+    result = await run_agent_with_timeout(
+        summary_agent,
+        prompt,
+        timeout=_SUMMARY_TIMEOUT_SECONDS,
+        owns_agent=agent is None,
+    )
     return result.output

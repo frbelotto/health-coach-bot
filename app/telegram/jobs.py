@@ -1,52 +1,58 @@
-from __future__ import annotations
-
 import asyncio
 import html
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from telegram.ext import ContextTypes
+from telegram.error import Forbidden, RetryAfter, TelegramError
+from telegram.ext import Application, ContextTypes
 
-from app.ai.coach import CoachDeps, generate_weekly_summary_text
-from app.ai.personas import CoachBehaviorConfig
+from app.ai.errors import AIErrorAction, classify_ai_error
 from app.config import Settings
 from app.db import Database, UserRecord
-from app.google_health.client import GoogleHealthAuthError, GoogleHealthClient
-from app.google_health.queries import get_health_range_summary
-from app.i18n.service import I18nService
-from app.oauth_server import build_authorization_url
+from app.google_health.client import GoogleHealthClient
+from app.google_health.oauth import build_authorization_url
+from app.i18n.service import I18nService, i18n_for_user
 from app.telegram.announcements import (
     ANNOUNCEMENT_DISPATCH_INTERVAL_SECONDS,
     dispatch_due_pending_announcements,
 )
-from app.telegram.media import cleanup_media_files as _cleanup_media_files
-from app.telegram.retry_queue import RetryQueueService, edit_message_safe, send_message_safe
+from app.telegram.features.coach import fetch_and_generate_weekly_summary
+from app.telegram.messaging import (
+    edit_message_safe,
+    parse_retry_after_seconds,
+    send_message_safe,
+)
+from app.telegram.retry import RetryQueueService
+from app.telegram.state import IN_FLIGHT_DRAFT_IDS_KEY, purge_expired_ephemeral_states
 
 logger = logging.getLogger(__name__)
 
 WEEKLY_JOB_NAME = "weekly_summary"
 
 
-async def cleanup_stale_media_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Purge expired/finalized drafts, stale undo/invite/OAuth records, legacy media, and expired retries."""
+async def periodic_cleanup_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Purge expired/finalized drafts, stale undo/invite/OAuth/announcement records, and expired retries."""
     settings: Settings = context.bot_data["settings"]
     db: Database = context.bot_data["db"]
     retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
 
-    protected_draft_ids: set[int] | None = None
+    purge_expired_ephemeral_states(context.bot_data)
+
+    protected_ids: set[int] = set(context.bot_data.get(IN_FLIGHT_DRAFT_IDS_KEY) or ())
     if retry_queue is not None:
         i18n: I18nService | None = context.bot_data.get("i18n")
         expired_tasks = retry_queue.purge_expired_manual_tasks()
-        if i18n is not None:
-            for expired in expired_tasks:
-                if expired.status_message_id is not None:
+        for expired in expired_tasks:
+            try:
+                if expired.on_terminal is not None:
+                    on_term = expired.on_terminal
+                    expired.on_terminal = None
+                    await on_term("expired")
+                if i18n is not None and expired.status_message_id is not None:
                     exp_user = await db.get_user(expired.telegram_user_id)
-                    exp_i18n = i18n.for_user(
-                        exp_user.language_code if exp_user else None,
-                        iana_timezone=exp_user.iana_timezone if exp_user else None,
-                    )
+                    exp_i18n = i18n_for_user(i18n, exp_user)
                     await edit_message_safe(
                         context.bot,
                         chat_id=expired.chat_id,
@@ -54,27 +60,33 @@ async def cleanup_stale_media_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                         text=exp_i18n.msg("ai_retry.already_finished"),
                         reply_markup=None,
                     )
-        protected_draft_ids = retry_queue.protected_draft_ids() or None
+            except Exception as exc:
+                logger.warning(
+                    "Failed to finalize expired retry task for user %s: %s",
+                    expired.telegram_user_id,
+                    exc.__class__.__name__,
+                )
+        protected_ids.update(retry_queue.protected_draft_ids())
+    protected_draft_ids: set[int] | None = protected_ids or None
 
     stats = await db.run_periodic_cleanup(
         protected_draft_ids=protected_draft_ids,
         undo_retention_days=settings.undo_retention_days,
     )
-    if stats.stale_media_paths:
-        _cleanup_media_files(stats.stale_media_paths, settings.media_cache_dir)
     if (
         stats.deleted_drafts
         or stats.deleted_logged_entries
         or stats.deleted_invite_tokens
         or stats.deleted_oauth_states
+        or stats.deleted_pending_announcements
     ):
         logger.info(
-            "Periodic cleanup purged drafts=%s logged_entries=%s invite_tokens=%s oauth_states=%s legacy_media=%s",
+            "Periodic cleanup purged drafts=%s logged_entries=%s invite_tokens=%s oauth_states=%s pending_announcements=%s",
             stats.deleted_drafts,
             stats.deleted_logged_entries,
             stats.deleted_invite_tokens,
             stats.deleted_oauth_states,
-            len(stats.stale_media_paths),
+            stats.deleted_pending_announcements,
         )
 
 
@@ -92,14 +104,13 @@ async def check_oauth_expiry_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             continue
         if now - tokens.refresh_issued_at < timedelta(days=6):
             continue
-        user_i18n = i18n.for_user(
-            user.language_code,
-            language_name=user.language_name,
-            iana_timezone=user.iana_timezone,
-        )
-        google_url = await build_authorization_url(settings, db, user.telegram_user_id)
+        user_i18n = i18n_for_user(i18n, user)
         try:
-            await context.bot.send_message(
+            google_url = await build_authorization_url(
+                settings, db, user.telegram_user_id, ttl_minutes=24 * 60
+            )
+            await send_message_safe(
+                context.bot,
                 chat_id=user.telegram_user_id,
                 text=user_i18n.msg(
                     "jobs.oauth_expiry_alert",
@@ -108,13 +119,40 @@ async def check_oauth_expiry_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 parse_mode="HTML",
                 disable_web_page_preview=True,
             )
+        except Forbidden:
+            logger.info(
+                "Skipping OAuth expiry alert for blocked user %s; marking alert sent.",
+                user.telegram_user_id,
+            )
             await db.mark_oauth_expiry_alert_sent(user.telegram_user_id)
-        except Exception as exc:
+            await asyncio.sleep(0.05)
+            continue
+        except RetryAfter as exc:
+            seconds = parse_retry_after_seconds(exc.retry_after)
+            logger.warning(
+                "Rate limited sending OAuth expiry alert to user %s (retry_after=%.1fs)",
+                user.telegram_user_id,
+                seconds,
+            )
+            await asyncio.sleep(min(max(seconds, 0.1), 30.0))
+            continue
+        except TelegramError as exc:
             logger.warning(
                 "Failed to send OAuth expiry alert to user %s: %s",
                 user.telegram_user_id,
-                exc,
+                exc.__class__.__name__,
             )
+            await asyncio.sleep(0.05)
+            continue
+        try:
+            await db.mark_oauth_expiry_alert_sent(user.telegram_user_id)
+        except Exception as exc:
+            logger.warning(
+                "Failed to persist OAuth expiry alert flag for user %s: %s",
+                user.telegram_user_id,
+                exc.__class__.__name__,
+            )
+        await asyncio.sleep(0.05)
 
 
 async def _dispatch_weekly_summary_for_user(
@@ -123,7 +161,6 @@ async def _dispatch_weekly_summary_for_user(
     week_key: str,
     dedup_key: str,
     context: ContextTypes.DEFAULT_TYPE,
-    settings: Settings,
     db: Database,
     gh_client: GoogleHealthClient,
     i18n: I18nService,
@@ -138,57 +175,83 @@ async def _dispatch_weekly_summary_for_user(
         if tokens is None:
             return
 
-        user_i18n = i18n.for_user(
-            user.language_code,
-            language_name=user.language_name,
-            iana_timezone=user.iana_timezone,
-        )
-        scoped_gh = (
-            gh_client.for_user(user.telegram_user_id, user_i18n.language_code)
-            if hasattr(gh_client, "for_user")
-            else gh_client
-        )
-        deps = CoachDeps(
-            settings=settings,
-            llm_config=llm_config,
-            db=db,
-            gh_client=scoped_gh,
-            telegram_user_id=user.telegram_user_id,
-            language=user_i18n.language_code,
-            tz=user_i18n.tz,
-            coach_config=CoachBehaviorConfig.from_user(user),
-        )
+        user_i18n = i18n_for_user(i18n, user)
 
-        async def _run_weekly_summary(_is_retry: bool) -> None:
-            end_d = datetime.now(user_i18n.tz).date()
-            start_d = end_d - timedelta(days=6)
+        async def _mark_done() -> None:
+            await db.mark_weekly_summary_sent(user.telegram_user_id, week_key)
+
+        async def _send_error_safe(text: str) -> None:
             try:
-                weekly_summary = await get_health_range_summary(
-                    scoped_gh,
-                    start_date=start_d,
-                    end_date=end_d,
-                    tz=user_i18n.tz,
-                    include_meal_details=False,
-                    include_body_lookback=True,
+                await send_message_safe(context.bot, chat_id=user.telegram_user_id, text=text)
+            except Forbidden:
+                logger.info(
+                    "Bot blocked by user=%s while sending weekly summary notice.",
+                    user.telegram_user_id,
                 )
-            except GoogleHealthAuthError as exc:
-                await send_message_safe(
-                    context.bot,
-                    chat_id=user.telegram_user_id,
-                    text=f"🔐 {user_i18n.msg(f'auth_errors.{exc.error_key}')}",
+            except TelegramError as send_exc:
+                logger.warning(
+                    "Failed to send weekly summary notice to user=%s: %s",
+                    user.telegram_user_id,
+                    send_exc.__class__.__name__,
                 )
-                return
 
-            summary_text = await generate_weekly_summary_text(
-                deps, preloaded_summary=weekly_summary
+        async def _on_terminal(reason: str) -> None:
+            logger.info(
+                "Weekly summary retry terminated (%s) for user=%s week=%s; marking week complete.",
+                reason,
+                user.telegram_user_id,
+                week_key,
             )
-            sent = await send_message_safe(
-                context.bot,
-                chat_id=user.telegram_user_id,
-                text=user_i18n.msg("jobs.weekly_summary_header", summary=summary_text),
+            await _mark_done()
+
+        async def _run_weekly_summary(is_retry: bool) -> str | None:
+            active_user = user
+            active_i18n = user_i18n
+            active_llm = llm_config
+            if is_retry:
+                uid = user.telegram_user_id
+                refreshed_user = await db.get_user(uid)
+                if refreshed_user is None or not refreshed_user.weekly_summary_enabled:
+                    await _mark_done()
+                    return "weekly_aborted"
+                active_user = refreshed_user
+                active_i18n = i18n_for_user(i18n, active_user)
+                refreshed_llm = await db.get_user_llm_config(uid)
+                refreshed_tokens = await db.get_oauth_tokens(uid)
+                if refreshed_llm is None or refreshed_tokens is None:
+                    await _mark_done()
+                    return "weekly_aborted"
+                active_llm = refreshed_llm
+
+            summary_text, auth_exc = await fetch_and_generate_weekly_summary(
+                context=context,
+                user=active_user,
+                user_i18n=active_i18n,
+                llm_config=active_llm,
+                gh_client=gh_client,
             )
+            if auth_exc is not None:
+                await _send_error_safe(f"🔐 {active_i18n.msg(f'auth_errors.{auth_exc.error_key}')}")
+                await _mark_done()
+                return "weekly_aborted"
+            if summary_text is None:
+                raise RuntimeError("Weekly summary generation returned no text without auth error.")
+            try:
+                sent = await send_message_safe(
+                    context.bot,
+                    chat_id=active_user.telegram_user_id,
+                    text=active_i18n.msg("jobs.weekly_summary_header", summary=summary_text),
+                )
+            except Forbidden:
+                logger.info(
+                    "Bot blocked by user=%s while delivering weekly summary; marking week complete.",
+                    active_user.telegram_user_id,
+                )
+                await _mark_done()
+                return "weekly_aborted"
             if sent is not None:
-                await db.mark_weekly_summary_sent(user.telegram_user_id, week_key)
+                await _mark_done()
+            return None
 
         retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
         try:
@@ -202,16 +265,15 @@ async def _dispatch_weekly_summary_for_user(
                     chat_id=user.telegram_user_id,
                     task_label="weekly_summary",
                     dedup_key=dedup_key,
+                    on_terminal=_on_terminal,
                 )
             else:
                 await _run_weekly_summary(False)
-        except Exception:
+        except Exception as exc:
             logger.exception("Error in weekly summary job for user=%s", user.telegram_user_id)
-            await send_message_safe(
-                context.bot,
-                chat_id=user.telegram_user_id,
-                text=user_i18n.msg("jobs.weekly_summary_error"),
-            )
+            await _send_error_safe(user_i18n.msg("jobs.weekly_summary_error"))
+            if retry_queue is None or classify_ai_error(exc).action == AIErrorAction.NONE:
+                await _mark_done()
 
 
 async def weekly_summary_dispatcher_job(
@@ -220,7 +282,6 @@ async def weekly_summary_dispatcher_job(
     now_utc: datetime | None = None,
 ) -> None:
     """Poll per-user schedules every minute and dispatch due weekly summaries."""
-    settings: Settings = context.bot_data["settings"]
     db: Database = context.bot_data["db"]
     gh_client: GoogleHealthClient = context.bot_data["gh_client"]
     i18n: I18nService = context.bot_data["i18n"]
@@ -242,7 +303,7 @@ async def weekly_summary_dispatcher_job(
             continue
         try:
             user_tz = ZoneInfo(user.iana_timezone)
-        except Exception:
+        except ZoneInfoNotFoundError, ValueError:
             logger.warning(
                 "Skipping weekly summary for user=%s: invalid timezone %r",
                 user.telegram_user_id,
@@ -276,7 +337,6 @@ async def weekly_summary_dispatcher_job(
                 week_key=week_key,
                 dedup_key=dedup_key,
                 context=context,
-                settings=settings,
                 db=db,
                 gh_client=gh_client,
                 i18n=i18n,
@@ -285,7 +345,13 @@ async def weekly_summary_dispatcher_job(
         )
 
     if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for result in results:
+            if isinstance(result, Exception):
+                logger.error(
+                    "Unexpected error in weekly summary dispatcher task",
+                    exc_info=result,
+                )
 
 
 async def pending_announcement_dispatcher_job(
@@ -311,14 +377,14 @@ async def pending_announcement_dispatcher_job(
     )
 
 
-def register_jobs(application, settings: Settings, i18n: I18nService) -> None:
-    """Schedule media cleanup, multi-user weekly summary dispatcher, and optional OAuth expiry check."""
+def register_jobs(application: Application, settings: Settings) -> None:
+    """Schedule periodic cleanup, multi-user weekly summary dispatcher, and optional OAuth expiry check."""
     job_queue = application.job_queue
     if not job_queue:
         logger.warning("JobQueue unavailable; install python-telegram-bot[job-queue].")
         return
 
-    job_queue.run_repeating(cleanup_stale_media_job, interval=300, first=60)
+    job_queue.run_repeating(periodic_cleanup_job, interval=300, first=60)
     job_queue.run_repeating(
         weekly_summary_dispatcher_job,
         interval=60,

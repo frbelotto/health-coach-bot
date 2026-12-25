@@ -1,9 +1,8 @@
-from __future__ import annotations
-
 from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.google_health.models import MealType
 
@@ -11,18 +10,13 @@ from app.google_health.models import MealType
 class IntentKind(StrEnum):
     LOG_ENTRY = "log_entry"
     COACH_CHAT = "coach_chat"
-    PROFILE_UPDATE = "profile_update"
 
 
 class IntentRoute(BaseModel):
     intent: IntentKind = Field(
-        description=(
-            "log_entry if the user is reporting something they ate or drank now or earlier; "
-            "profile_update if the user is setting a personal goal, dietary preference, or restriction; "
-            "coach_chat for questions, analyses, health/workout/sleep inquiries, or general conversation."
-        )
+        description="log_entry for reporting eaten/drunk items; coach_chat for everything else."
     )
-    reason: str = Field(default="", description="Brief justification for the classification.")
+    reason: str = Field(default="", description="Brief justification.")
 
 
 class MealItem(BaseModel):
@@ -47,8 +41,18 @@ class HydrationItem(BaseModel):
     milliliters: float = Field(gt=0, description="Estimated volume in milliliters.")
 
 
+def _require_coach_tip_in_schema(schema: dict[str, Any]) -> None:
+    """Ensure LLM providers see `coach_tip` as required while keeping Python default=''."""
+    required = list(schema.get("required", []))
+    if "coach_tip" not in required:
+        required.append("coach_tip")
+    schema["required"] = required
+
+
 class MealAnalysisResult(BaseModel):
     """Structured result from analyzing a meal or hydration photo, audio, or text."""
+
+    model_config = ConfigDict(json_schema_extra=_require_coach_tip_in_schema)
 
     summary_title: str = Field(
         description="Short meal title (e.g., 'Grilled chicken plate' or 'Water 500 ml')."
@@ -85,19 +89,16 @@ class MealAnalysisResult(BaseModel):
     )
     coach_tip: str = Field(
         default="",
-        description=(
-            "Concise 1-2 sentence practical tip in the active Coach persona's voice evaluating "
-            "this meal against the user's profile/goals, active plan, and intake/history context. "
-            "Empty if only plain water is logged."
-        ),
+        description="1-2 sentence tip in active Coach persona voice; empty for plain water only.",
     )
     life_impact_minutes: int | None = Field(
         default=None,
-        description=(
-            "Optional HENI-inspired net healthy-life minutes gained (positive), lost (negative), "
-            "or 0 if neutral when HENI Life Impact is enabled and `items` is non-empty; null otherwise."
-        ),
+        description="Optional HENI minutes when enabled and items is non-empty; null otherwise.",
     )
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.items and not self.hydration
 
     @property
     def total_calories_kcal(self) -> float:

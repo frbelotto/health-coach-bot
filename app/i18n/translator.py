@@ -1,12 +1,15 @@
-from __future__ import annotations
-
 import json
 
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 
 from app.ai.factory import ModelRole, build_model
-from app.ai.providers import UserLLMConfig
+from app.ai.runner import run_agent_with_timeout
+from app.llm_types import UserLLMConfig
+
+_PARSE_TIMEOUT_SECONDS = 30.0
+_CATALOG_TIMEOUT_SECONDS = 90.0
+_ANNOUNCEMENT_TIMEOUT_SECONDS = 30.0
 
 ONBOARDING_PARSER_SYSTEM_PROMPT = """
 You are an onboarding assistant that extracts a user's preferred language and timezone from natural language.
@@ -116,7 +119,6 @@ async def parse_onboarding_input(
     agent: Agent[None, OnboardingParseResult] | None = None,
 ) -> OnboardingParseResult:
     """Parse natural-language language and timezone input, preserving prior resolved fields."""
-    parser = agent or create_onboarding_parser_agent(llm_config)
     context_lines = [f"User input: {user_text}"]
     if existing_language_code or existing_language_name:
         context_lines.append(
@@ -125,7 +127,14 @@ async def parse_onboarding_input(
     if existing_timezone:
         context_lines.append(f"Already resolved timezone: {existing_timezone}")
 
-    result = await parser.run("\n".join(context_lines))
+    prompt = "\n".join(context_lines)
+    parser = agent or create_onboarding_parser_agent(llm_config)
+    result = await run_agent_with_timeout(
+        parser,
+        prompt,
+        timeout=_PARSE_TIMEOUT_SECONDS,
+        owns_agent=agent is None,
+    )
     return result.output
 
 
@@ -156,7 +165,6 @@ async def translate_all_catalogs(
     agent: Agent[None, TranslatedCatalogs] | None = None,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     """Translate buttons, commands, and messages in one structured LLM call."""
-    translator = agent or create_catalog_translator_agent(llm_config, role=role)
     payload = {
         "target_language_code": language_code,
         "target_language_name": language_name,
@@ -175,7 +183,14 @@ async def translate_all_catalogs(
     prompt_parts.append(
         f"Input catalogs JSON:\n{json.dumps(payload, ensure_ascii=False, indent=2)}"
     )
-    result = await translator.run("\n\n".join(prompt_parts))
+    prompt = "\n\n".join(prompt_parts)
+    translator = agent or create_catalog_translator_agent(llm_config, role=role)
+    result = await run_agent_with_timeout(
+        translator,
+        prompt,
+        timeout=_CATALOG_TIMEOUT_SECONDS,
+        owns_agent=agent is None,
+    )
     return result.output.to_dicts()
 
 
@@ -227,7 +242,12 @@ async def translate_announcement_text(
     Constraints:
         - Returns plain text without surrounding code fences or extra framing.
     """
-    translator = agent or create_announcement_translator_agent(llm_config, role=role)
     prompt = f"Target language: {language_name} ({language_code})\n\nMessage to translate:\n{text}"
-    result = await translator.run(prompt)
+    translator = agent or create_announcement_translator_agent(llm_config, role=role)
+    result = await run_agent_with_timeout(
+        translator,
+        prompt,
+        timeout=_ANNOUNCEMENT_TIMEOUT_SECONDS,
+        owns_agent=agent is None,
+    )
     return result.output.strip()

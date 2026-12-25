@@ -14,37 +14,26 @@ from app.config import Settings
 from app.db import Database
 from app.i18n.invite_guide import InviteGuideService
 from app.i18n.service import I18nService
-from app.telegram.admin import (
+from app.telegram.auth import extract_invite_token, sync_user_commands
+from app.telegram.features.account import cmd_start
+from app.telegram.features.admin_users import (
     cmd_invite,
     cmd_revoke,
     cmd_users,
-    extract_invite_token,
-    sync_user_commands,
 )
-from app.telegram.handlers import cmd_start
-from app.telegram.onboarding import handle_onboarding_message
-from app.telegram.retry_queue import RetryQueueService
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
-
-
-def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
-    return make_test_settings(tmp_path, **overrides)
-
-
-def _make_bot_mock() -> SimpleNamespace:
-    return SimpleNamespace(
-        username="health_coach_test_bot",
-        send_message=AsyncMock(),
-        set_my_commands=AsyncMock(),
-        delete_my_commands=AsyncMock(),
-        get_me=AsyncMock(return_value=SimpleNamespace(username="health_coach_test_bot")),
-    )
+from app.telegram.features.onboarding_gate import handle_onboarding_message
+from app.telegram.retry import RetryQueueService
+from tests.conftest import (
+    RecordingBot,
+    make_context,
+    make_db,
+    make_update,
+)
 
 
 @pytest.mark.asyncio
 async def test_admin_bootstrap_is_idempotent_and_preserves_role(tmp_path: Path) -> None:
-    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
+    db = await make_db(tmp_path, admin_id=None)
 
     admin1 = await db.ensure_admin_user(100, username="boss", display_name="Boss")
     assert admin1.role == "admin"
@@ -58,30 +47,21 @@ async def test_admin_bootstrap_is_idempotent_and_preserves_role(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_invite_redemption_notifies_admin_and_lists_in_users(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
+async def test_invite_redemption_notifies_admin_and_lists_in_users(
+    tmp_path: Path,
+    settings: Settings,
+    i18n: I18nService,
+    bot: RecordingBot,
+) -> None:
+    db = await make_db(tmp_path, admin_id=None)
     await db.ensure_admin_user(100, username="admin_user", display_name="Admin")
 
-    i18n = I18nService(settings.i18n_locales_dir)
-    bot = _make_bot_mock()
     bot_data = {"settings": settings, "db": db, "i18n": i18n}
 
     # Admin generates invite with optional label
-    invite_reply = AsyncMock()
-    admin_update = SimpleNamespace(
-        effective_user=SimpleNamespace(
-            id=100, username="admin_user", first_name="Admin", last_name=None
-        ),
-        message=SimpleNamespace(
-            reply_html=invite_reply,
-            reply_text=AsyncMock(),
-            chat=SimpleNamespace(send_action=AsyncMock()),
-        ),
-    )
-    invite_ctx = SimpleNamespace(bot=bot, bot_data=bot_data, args=["Maria"])
-    await cmd_invite(admin_update, invite_ctx)
+    admin_update = make_update(user_id=100, username="admin_user", first_name="Admin")
+    invite_reply = admin_update.message.reply_html
+    await cmd_invite(admin_update, make_context(bot=bot, bot_data=bot_data, args=["Maria"]))
 
     assert invite_reply.await_count == 2
     invite_html = invite_reply.await_args_list[0].args[0]
@@ -109,19 +89,18 @@ async def test_invite_redemption_notifies_admin_and_lists_in_users(tmp_path: Pat
     assert "100" not in guide_html
 
     # Invited member redeems via /start inv_<token>
-    member_reply_html = AsyncMock()
-    member_update = SimpleNamespace(
-        effective_user=SimpleNamespace(
-            id=202, username="maria_fit", first_name="Maria", last_name="Silva"
-        ),
-        message=SimpleNamespace(
-            text=f"/start inv_{raw_token}",
-            reply_html=member_reply_html,
-            reply_text=AsyncMock(),
-        ),
+    member_update = make_update(
+        f"/start inv_{raw_token}",
+        user_id=202,
+        username="maria_fit",
+        first_name="Maria",
+        last_name="Silva",
     )
-    member_ctx = SimpleNamespace(bot=bot, bot_data=bot_data, args=[f"inv_{raw_token}"])
-    await cmd_start(member_update, member_ctx)
+    member_reply_html = member_update.message.reply_html
+    await cmd_start(
+        member_update,
+        make_context(bot=bot, bot_data=bot_data, args=[f"inv_{raw_token}"]),
+    )
 
     member_reply_html.assert_awaited_once()
     assert "Invite accepted!" in member_reply_html.await_args.args[0]
@@ -132,8 +111,8 @@ async def test_invite_redemption_notifies_admin_and_lists_in_users(tmp_path: Pat
     assert created_member.username == "maria_fit"
 
     # Admin received notification
-    bot.send_message.assert_awaited_once()
-    notif_kwargs = bot.send_message.await_args.kwargs
+    assert len(bot.sent_messages) == 1
+    notif_kwargs = bot.sent_messages[0]
     assert notif_kwargs["chat_id"] == 100
     assert "Maria Silva" in notif_kwargs["text"]
     assert "@maria_fit" in notif_kwargs["text"]
@@ -141,14 +120,9 @@ async def test_invite_redemption_notifies_admin_and_lists_in_users(tmp_path: Pat
     assert "2/100" in notif_kwargs["text"]
 
     # /users shows both Admin and Member
-    users_reply = AsyncMock()
-    users_update = SimpleNamespace(
-        effective_user=SimpleNamespace(
-            id=100, username="admin_user", first_name="Admin", last_name=None
-        ),
-        message=SimpleNamespace(reply_html=users_reply),
-    )
-    await cmd_users(users_update, SimpleNamespace(bot=bot, bot_data=bot_data, args=[]))
+    users_update = make_update(user_id=100, username="admin_user", first_name="Admin")
+    users_reply = users_update.message.reply_html
+    await cmd_users(users_update, make_context(bot=bot, bot_data=bot_data))
     users_html = users_reply.await_args.args[0]
     assert "Authorized Users (2/100)" in users_html
     assert "Admin" in users_html
@@ -156,42 +130,39 @@ async def test_invite_redemption_notifies_admin_and_lists_in_users(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_invite_redemption_works_during_group_minus_one_gate(tmp_path: Path) -> None:
+async def test_invite_redemption_works_during_group_minus_one_gate(
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
+    bot: RecordingBot,
+) -> None:
     """When i18n is not yet ready, group -1 onboarding gate must still redeem valid invites."""
-    settings = _make_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
     raw_token, _ = await db.create_invite_token(created_by=100, label="GateTest", ttl_days=7)
 
-    i18n = I18nService(settings.i18n_locales_dir)
-
-    bot = _make_bot_mock()
-    reply_html = AsyncMock()
-    update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=303, username="newbie", first_name="New", last_name=None),
-        message=SimpleNamespace(
-            text=f"/start inv_{raw_token}", reply_html=reply_html, reply_text=AsyncMock()
-        ),
+    update = make_update(
+        f"/start inv_{raw_token}",
+        user_id=303,
+        username="newbie",
+        first_name="New",
     )
-    ctx = SimpleNamespace(bot=bot, bot_data={"settings": settings, "db": db, "i18n": i18n})
+    reply_html = update.message.reply_html
+    ctx = make_context(bot=bot, settings=settings, db=db, i18n=i18n)
 
     from telegram.ext import ApplicationHandlerStop
 
     with pytest.raises(ApplicationHandlerStop):
         await handle_onboarding_message(update, ctx)
 
-    assert await db.is_active_user(303)
+    assert await db.get_user(303) is not None
     reply_html.assert_awaited_once()
     assert "Invite accepted!" in reply_html.await_args.args[0]
 
 
 @pytest.mark.asyncio
-async def test_bot_command_scope_chat_isolates_admin_commands(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
-    i18n = I18nService(settings.i18n_locales_dir)
-    bot = _make_bot_mock()
-
+async def test_bot_command_scope_chat_isolates_admin_commands(
+    i18n: I18nService,
+    bot: RecordingBot,
+) -> None:
     await sync_user_commands(bot, 100, is_admin_user=True, i18n=i18n)
     admin_call = bot.set_my_commands.await_args_list[0]
     admin_cmds = {c.command for c in admin_call.args[0]}
@@ -206,29 +177,24 @@ async def test_bot_command_scope_chat_isolates_admin_commands(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_revoke_purges_user_retries_media_and_clears_commands(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
+async def test_revoke_purges_user_retries_and_clears_commands(
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
+    bot: RecordingBot,
+) -> None:
     raw_token, _ = await db.create_invite_token(created_by=100, ttl_days=7)
     await db.redeem_invite_token(raw_token, telegram_user_id=202, username="victim", max_users=100)
 
-    settings.media_cache_dir.mkdir(parents=True, exist_ok=True)
-    media_file = settings.media_cache_dir / "victim_meal.jpg"
-    media_file.write_bytes(b"img")
     await db.create_meal_draft(
         telegram_user_id=202,
         chat_id=202,
         granularity_mode="grouped",
         draft_json="{}",
         message_history_json="[]",
-        media_paths=[str(media_file)],
     )
 
     retry_queue = RetryQueueService()
-    i18n = I18nService(settings.i18n_locales_dir)
-    bot = _make_bot_mock()
 
     # Queue a retry task for user 202
     from pydantic_ai.exceptions import ModelHTTPError
@@ -244,35 +210,31 @@ async def test_revoke_purges_user_retries_media_and_clears_commands(tmp_path: Pa
     )
     assert retry_queue.active_count_for_user(202) == 1
 
-    reply_html = AsyncMock()
-    revoke_update = SimpleNamespace(
-        effective_user=SimpleNamespace(id=100),
-        message=SimpleNamespace(reply_html=reply_html, reply_text=AsyncMock()),
-    )
-    revoke_ctx = SimpleNamespace(
+    revoke_update = make_update(user_id=100)
+    reply_html = revoke_update.message.reply_html
+    revoke_ctx = make_context(
         bot=bot,
-        bot_data={"settings": settings, "db": db, "i18n": i18n, "retry_queue": retry_queue},
+        settings=settings,
+        db=db,
+        i18n=i18n,
+        retry_queue=retry_queue,
         args=["202"],
     )
     await cmd_revoke(revoke_update, revoke_ctx)
 
     assert await db.get_user(202) is None
     assert retry_queue.active_count_for_user(202) == 0
-    assert not media_file.exists()
     bot.delete_my_commands.assert_awaited_once_with(scope=BotCommandScopeChat(chat_id=202))
     reply_html.assert_awaited_once()
     assert "202" in reply_html.await_args.args[0]
 
 
 @pytest.mark.asyncio
-async def test_expired_invite_cannot_be_redeemed(tmp_path: Path) -> None:
-    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
+async def test_expired_invite_cannot_be_redeemed(db: Database) -> None:
     raw_token, inv = await db.create_invite_token(created_by=100, ttl_days=7)
 
     past = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         await conn.execute(
             "UPDATE invite_tokens SET expires_at = ? WHERE token_hash = ?",
             (past, inv.token_hash),
@@ -284,32 +246,18 @@ async def test_expired_invite_cannot_be_redeemed(tmp_path: Path) -> None:
     assert await db.get_user(202) is None
 
 
-@pytest.mark.asyncio
-async def test_invite_uses_requester_locale_caches_supports_lang_and_no_guide_flags(
+async def _setup_ptbr_invite_translation_env(
     tmp_path: Path,
+    settings: Settings,
+    i18n: I18nService,
+    bot: RecordingBot,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    settings = _make_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
+) -> tuple[Database, dict[str, object], InviteGuideService, AsyncMock]:
+    db = await make_db(tmp_path, admin_id=None)
     await db.ensure_admin_user(100, username="admin_u", display_name="Admin")
-    await db.update_user_locale(
-        100,
-        language_code="pt-BR",
-        language_name="Português (Brasil)",
-        iana_timezone="America/Sao_Paulo",
+    bot, bot_data, invite_guide = await _setup_ptbr_admin_from(
+        settings, db, i18n, bot, with_llm=True
     )
-    await db.save_user_llm_config(100, TEST_LLM_CONFIG)
-
-    i18n = I18nService(settings.i18n_locales_dir)
-    invite_guide = InviteGuideService(settings.i18n_locales_dir)
-    bot = _make_bot_mock()
-    bot_data = {
-        "settings": settings,
-        "db": db,
-        "i18n": i18n,
-        "invite_guide": invite_guide,
-    }
 
     async def _fake_translate(
         llm_config,
@@ -325,114 +273,113 @@ async def test_invite_uses_requester_locale_caches_supports_lang_and_no_guide_fl
 
     translate_mock = AsyncMock(side_effect=_fake_translate)
     monkeypatch.setattr("app.i18n.invite_guide.translate_invite_guide", translate_mock)
+    return db, bot_data, invite_guide, translate_mock
 
-    def _admin_msg() -> SimpleNamespace:
-        return SimpleNamespace(
-            effective_user=SimpleNamespace(
-                id=100, username="admin_u", first_name="Admin", last_name=None
-            ),
-            message=SimpleNamespace(
-                reply_html=AsyncMock(),
-                reply_text=AsyncMock(),
-                chat=SimpleNamespace(send_action=AsyncMock()),
-            ),
-        )
 
-    # 1. Admin in pt-BR triggers lazy translation once and gets Msg 1 (admin) + Msg 2 (pt-BR guide)
-    upd_pt1 = _admin_msg()
-    await cmd_invite(upd_pt1, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Maria"]))
+@pytest.mark.asyncio
+async def test_invite_translates_once_caches_and_supports_lang_override(
+    tmp_path: Path,
+    settings: Settings,
+    i18n: I18nService,
+    bot: RecordingBot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """pt-BR invites translate once, reuse cached HTML on subsequent invites, and honor --lang."""
+    _db, bot_data, _invite_guide, translate_mock = await _setup_ptbr_invite_translation_env(
+        tmp_path, settings, i18n, bot, monkeypatch
+    )
+
+    upd_pt1 = _make_admin_invite_update()
+    await cmd_invite(upd_pt1, make_context(bot=bot, bot_data=bot_data, args=["Maria"]))
     assert translate_mock.await_count == 1
     assert upd_pt1.message.reply_html.await_count == 2
     msg1_pt1 = upd_pt1.message.reply_html.await_args_list[0].args[0]
     msg2_pt1 = upd_pt1.message.reply_html.await_args_list[1].args[0]
     url_pt1 = msg1_pt1.split("<code>")[1].split("</code>")[0]
     assert "[pt-BR] Você foi convidado" in msg2_pt1
-    assert url_pt1 in msg2_pt1
-    assert "Maria" not in msg2_pt1
-    assert "1/100" not in msg2_pt1
+    assert url_pt1 in msg2_pt1 and "Maria" not in msg2_pt1 and "1/100" not in msg2_pt1
 
-    # 2. Second invite in pt-BR reuses cached translation (0 extra LLM calls) with new URL
-    upd_pt2 = _admin_msg()
-    await cmd_invite(upd_pt2, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Bob"]))
+    upd_pt2 = _make_admin_invite_update()
+    await cmd_invite(upd_pt2, make_context(bot=bot, bot_data=bot_data, args=["Bob"]))
     assert translate_mock.await_count == 1
     assert upd_pt2.message.reply_html.await_count == 2
-    msg1_pt2 = upd_pt2.message.reply_html.await_args_list[0].args[0]
+    url_pt2 = (
+        upd_pt2.message.reply_html.await_args_list[0].args[0].split("<code>")[1].split("</code>")[0]
+    )
     msg2_pt2 = upd_pt2.message.reply_html.await_args_list[1].args[0]
-    url_pt2 = msg1_pt2.split("<code>")[1].split("</code>")[0]
-    assert url_pt2 != url_pt1
-    assert url_pt2 in msg2_pt2
-    assert "[pt-BR] Você foi convidado" in msg2_pt2
+    assert url_pt2 != url_pt1 and url_pt2 in msg2_pt2 and "[pt-BR] Você foi convidado" in msg2_pt2
 
-    # 3. Override with --lang en-US uses English directly (0 LLM calls)
-    upd_en = _admin_msg()
+    upd_en = _make_admin_invite_update()
     await cmd_invite(
-        upd_en,
-        SimpleNamespace(bot=bot, bot_data=bot_data, args=["--lang", "en-US", "John"]),
+        upd_en, make_context(bot=bot, bot_data=bot_data, args=["--lang", "en-US", "John"])
     )
     assert translate_mock.await_count == 1
     assert upd_en.message.reply_html.await_count == 2
     msg2_en = upd_en.message.reply_html.await_args_list[1].args[0]
-    assert "You're invited to Mini Health Coach!" in msg2_en
-    assert "John" not in msg2_en
+    assert "You're invited to Mini Health Coach!" in msg2_en and "John" not in msg2_en
 
-    # 4. --no-guide skips Msg 2 while creating the invite
-    upd_skip = _admin_msg()
+
+@pytest.mark.asyncio
+async def test_invite_no_guide_unsafe_lang_and_unexpected_render_error(
+    tmp_path: Path,
+    settings: Settings,
+    i18n: I18nService,
+    bot: RecordingBot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify --no-guide, path-traversal --lang rejection, and non-fatal guide render errors."""
+    db, bot_data, invite_guide, _translate_mock = await _setup_ptbr_invite_translation_env(
+        tmp_path, settings, i18n, bot, monkeypatch
+    )
+
+    upd_skip = _make_admin_invite_update()
     await cmd_invite(
-        upd_skip,
-        SimpleNamespace(bot=bot, bot_data=bot_data, args=["--no-guide", "Batch", "Invite"]),
+        upd_skip, make_context(bot=bot, bot_data=bot_data, args=["--no-guide", "Batch", "Invite"])
     )
     upd_skip.message.reply_html.assert_awaited_once()
     assert "Batch Invite" in upd_skip.message.reply_html.await_args.args[0]
 
-    # 5. Unsafe --lang rejects before creating any invite token
     pending_before = await db.count_pending_invites()
-    upd_bad = _admin_msg()
+    upd_bad = _make_admin_invite_update()
     await cmd_invite(
         upd_bad,
-        SimpleNamespace(bot=bot, bot_data=bot_data, args=["--lang", "../../etc/passwd", "Evil"]),
+        make_context(bot=bot, bot_data=bot_data, args=["--lang", "../../etc/passwd", "Evil"]),
     )
     assert await db.count_pending_invites() == pending_before
     upd_bad.message.reply_html.assert_awaited_once()
     assert "Usage:" in upd_bad.message.reply_html.await_args.args[0]
 
-    # 6. Unexpected error in render_invite_guide never aborts Msg 1 and sends concise error notice
     monkeypatch.setattr(
         invite_guide,
         "render_invite_guide",
         AsyncMock(side_effect=RuntimeError("secret-internal-detail")),
     )
-    upd_err = _admin_msg()
-    await cmd_invite(upd_err, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Resilient"]))
+    upd_err = _make_admin_invite_update()
+    await cmd_invite(upd_err, make_context(bot=bot, bot_data=bot_data, args=["Resilient"]))
     assert upd_err.message.reply_html.await_count == 2
     assert "Resilient" in upd_err.message.reply_html.await_args_list[0].args[0]
     err_notice = upd_err.message.reply_html.await_args_list[1].args[0]
     assert "Admin notice (do not forward)" in err_notice
-    assert "RuntimeError" in err_notice
-    assert "secret-internal-detail" not in err_notice
+    assert "RuntimeError" in err_notice and "secret-internal-detail" not in err_notice
 
 
 def _make_admin_invite_update(*, reply_html: AsyncMock | None = None) -> SimpleNamespace:
-    return SimpleNamespace(
-        effective_user=SimpleNamespace(
-            id=100, username="admin_u", first_name="Admin", last_name=None
-        ),
-        message=SimpleNamespace(
-            reply_html=reply_html or AsyncMock(),
-            reply_text=AsyncMock(),
-            chat=SimpleNamespace(send_action=AsyncMock()),
-        ),
+    return make_update(
+        user_id=100,
+        username="admin_u",
+        first_name="Admin",
+        reply_html=reply_html,
     )
 
 
-async def _setup_ptbr_admin(
-    tmp_path: Path,
+async def _setup_ptbr_admin_from(
+    settings: Settings,
+    db: Database,
+    i18n: I18nService,
+    bot: RecordingBot,
     *,
     with_llm: bool = True,
-) -> tuple[SimpleNamespace, dict[str, object], InviteGuideService]:
-    settings = _make_settings(tmp_path)
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100, username="admin_u", display_name="Admin")
+) -> tuple[RecordingBot, dict[str, object], InviteGuideService]:
     await db.update_user_locale(
         100,
         language_code="pt-BR",
@@ -440,23 +387,39 @@ async def _setup_ptbr_admin(
         iana_timezone="America/Sao_Paulo",
     )
     if with_llm:
+        from tests.conftest import TEST_LLM_CONFIG
+
         await db.save_user_llm_config(100, TEST_LLM_CONFIG)
     invite_guide = InviteGuideService(settings.i18n_locales_dir)
-    bot = _make_bot_mock()
     bot_data: dict[str, object] = {
         "settings": settings,
         "db": db,
-        "i18n": I18nService(settings.i18n_locales_dir),
+        "i18n": i18n,
         "invite_guide": invite_guide,
     }
     return bot, bot_data, invite_guide
+
+
+async def _setup_ptbr_admin(
+    tmp_path: Path,
+    *,
+    with_llm: bool = True,
+) -> tuple[RecordingBot, dict[str, object], InviteGuideService]:
+    from tests.conftest import make_i18n, make_test_settings
+
+    settings = make_test_settings(tmp_path)
+    db = await make_db(tmp_path, admin_id=None)
+    await db.ensure_admin_user(100, username="admin_u", display_name="Admin")
+    return await _setup_ptbr_admin_from(
+        settings, db, make_i18n(tmp_path), RecordingBot(), with_llm=with_llm
+    )
 
 
 @pytest.mark.asyncio
 async def test_invite_sends_admin_fallback_notice_when_missing_llm_config(tmp_path: Path) -> None:
     bot, bot_data, _ = await _setup_ptbr_admin(tmp_path, with_llm=False)
     upd = _make_admin_invite_update()
-    await cmd_invite(upd, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Maria"]))
+    await cmd_invite(upd, make_context(bot=bot, bot_data=bot_data, args=["Maria"]))
 
     assert upd.message.reply_html.await_count == 3
     msg2 = upd.message.reply_html.await_args_list[1].args[0]
@@ -488,7 +451,7 @@ async def test_invite_sends_admin_fallback_notice_on_503_and_retries_automatical
     )
 
     upd_fail = _make_admin_invite_update()
-    await cmd_invite(upd_fail, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Maria"]))
+    await cmd_invite(upd_fail, make_context(bot=bot, bot_data=bot_data, args=["Maria"]))
 
     assert upd_fail.message.reply_html.await_count == 3
     msg2_fail = upd_fail.message.reply_html.await_args_list[1].args[0]
@@ -521,7 +484,7 @@ async def test_invite_sends_admin_fallback_notice_on_503_and_retries_automatical
     )
 
     upd_ok = _make_admin_invite_update()
-    await cmd_invite(upd_ok, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Bob"]))
+    await cmd_invite(upd_ok, make_context(bot=bot, bot_data=bot_data, args=["Bob"]))
     assert upd_ok.message.reply_html.await_count == 2
     assert "[pt-BR] Você foi convidado!" in upd_ok.message.reply_html.await_args_list[1].args[0]
     assert invite_guide.has_cached_guide("pt-BR")
@@ -539,7 +502,7 @@ async def test_invite_sends_admin_fallback_notice_on_validation_failure(
     )
 
     upd = _make_admin_invite_update()
-    await cmd_invite(upd, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Ana"]))
+    await cmd_invite(upd, make_context(bot=bot, bot_data=bot_data, args=["Ana"]))
 
     assert upd.message.reply_html.await_count == 3
     assert (
@@ -558,7 +521,7 @@ async def test_invite_sends_admin_error_notice_when_guide_send_fails_with_telegr
         side_effect=[None, TelegramError("Bad Request: can't parse entities"), None]
     )
     upd = _make_admin_invite_update(reply_html=reply_html)
-    await cmd_invite(upd, SimpleNamespace(bot=bot, bot_data=bot_data, args=["Carlos"]))
+    await cmd_invite(upd, make_context(bot=bot, bot_data=bot_data, args=["Carlos"]))
 
     assert reply_html.await_count == 3
     assert "Carlos" in reply_html.await_args_list[0].args[0]
@@ -566,3 +529,38 @@ async def test_invite_sends_admin_error_notice_when_guide_send_fails_with_telegr
     assert "Admin notice (do not forward)" in err_notice
     assert "TelegramError" in err_notice
     assert "can't parse entities" not in err_notice
+
+
+@pytest.mark.asyncio
+async def test_cmd_users_chunks_long_output_and_revoke_clears_synced_hashes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings: Settings,
+) -> None:
+    """cmd_users splits output exceeding 4096 chars; cmd_revoke drops synced_command_hashes."""
+    from app.telegram.features.admin_users import cmd_revoke, cmd_users
+
+    db = await make_db(tmp_path, admin_id=None)
+    await db.ensure_admin_user(100, username="admin_u", display_name="Admin")
+    for idx in range(60):
+        uid = 5000 + idx
+        tok, _ = await db.create_invite_token(created_by=100, label=f"u{idx}")
+        await db.redeem_invite_token(tok, telegram_user_id=uid, display_name="X" * 70)
+
+    users_upd = make_update(user_id=100)
+    reply_html = users_upd.message.reply_html
+    bot_data = {
+        "settings": settings,
+        "db": db,
+        "synced_command_hashes": {5000: "hash-a", 100: "hash-admin"},
+    }
+    await cmd_users(users_upd, make_context(bot_data=bot_data))
+    assert reply_html.await_count >= 2
+    assert all(len(call.args[0]) <= 4096 for call in reply_html.await_args_list)
+
+    monkeypatch.setattr(
+        "app.telegram.features.account.revoke_google_token", AsyncMock(return_value=True)
+    )
+    await cmd_revoke(make_update(user_id=100), make_context(args=["5000"], bot_data=bot_data))
+    assert 5000 not in bot_data["synced_command_hashes"]
+    assert 100 in bot_data["synced_command_hashes"]

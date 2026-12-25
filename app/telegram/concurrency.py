@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -52,10 +50,6 @@ class UserLockManager:
             return
         self._waiters.pop(user_id, None)
         self._locks.pop(user_id, None)
-
-    def active_lock_count(self) -> int:
-        """Return the number of currently tracked per-user lock entries."""
-        return len(self._locks)
 
 
 def get_user_locks(bot_data: dict[str, Any] | None) -> UserLockManager:

@@ -141,7 +141,6 @@ python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).de
 | `GOOGLE_CLIENT_SECRET` | **Yes** | — | Google Cloud OAuth 2.0 Web Client Secret. |
 | `GOOGLE_REDIRECT_URI` | **Yes** | `http://127.0.0.1:8080/oauth/callback` | Set to `https://<your-machine>.<your-tailnet>.ts.net/oauth/callback`. |
 | `DATABASE_PATH` | No | `data/health_coach.db` | SQLite database path (set to `/app/data/health_coach.db` automatically in `docker-compose.yml`). |
-| `MEDIA_CACHE_DIR` | No | `data/media_cache` | Legacy media cleanup directory (set to `/app/data/media_cache` in `docker-compose.yml`; new meal photos stay in memory). |
 | `I18N_LOCALES_DIR` | No | `locales` | Ephemeral lazy locale cache path (set to `/app/locales` automatically in `docker-compose.yml`). |
 | `OAUTH_HOST` | No | `127.0.0.1` | Set to `0.0.0.0` automatically inside `docker-compose.yml` (host port still binds `127.0.0.1:8080:8080`). |
 | `OAUTH_PORT` | No | `8080` | Local FastAPI port. |
@@ -151,7 +150,7 @@ python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).de
 | `DRAFT_TTL_MINUTES` | No | `30` | Expiration window for unconfirmed meal drafts (`5..180`). |
 | `UNDO_RETENTION_DAYS` | No | `7` | Retention window in days for post-save Undo entries (`1..90`). |
 | `COACH_HISTORY_LIMIT` | No | `14` | Per-user Coach short-term memory message limit (`2..40`). |
-| `OPENFOODFACTS_USER_AGENT` | No | `MiniHealthCoach/0.1 (...)` | Descriptive `User-Agent` sent to Open Food Facts API v2. |
+| `OPENFOODFACTS_USER_AGENT` | No | `MiniHealthCoach/<version> (...)` | Descriptive `User-Agent` sent to Open Food Facts API v2 (uses `app.__version__`). |
 
 > **No `.env` LLM or Weekly Schedule Variables:** LLM keys are configured per user via `/llm` (BYOK), and weekly summaries are opt-in per user via `/profile`.
 
@@ -181,42 +180,18 @@ From an external device (e.g., phone on cellular with Tailscale OFF):
 The image and Compose stack enforce:
 - Unprivileged runtime user `appuser` (`10001:10001`)
 - `cap_drop: [ALL]` and `no-new-privileges:true`
-- Persistent named volume `health-coach-data` mounted at `/app/data` (`health_coach.db`, plus legacy `media_cache/` cleanup on upgraded volumes)
+- Persistent named volume `health-coach-data` mounted at `/app/data` (`health_coach.db` and WAL/SHM files)
 - Ephemeral `/app/locales` inside the container (regenerated lazily on demand per language)
 - Bounded container log rotation (`json-file`, `max-size: 10m`, `max-file: 3`, capped at 30 MB) to prevent disk exhaustion on error loops
 
 ### Updating to a New Version
 
-> **Note:** Upgrading from a pre-encryption database runs an automatic, **one-way** startup migration (`Database.init()`) that encrypts legacy personal, health, conversation, and identity columns in place and runs `VACUUM`. Startup `Database.init()` also applies idempotent schema migrations automatically (such as adding v0.3.0 Coach Style, extended profile, and announcement columns/tables) without manual SQL steps. **Back up `health-coach-data` first** and keep your existing `TOKEN_ENCRYPTION_KEY` unchanged in `.env` — downgrading back to an older commit after migration is not supported without restoring the pre-upgrade backup.
+> **Note:** On startup, `Database.init()` calls `init_schema_and_verify_key()` (`app/db/schema.py`), which initializes missing tables in WAL mode and verifies `TOKEN_ENCRYPTION_KEY` against existing encrypted rows. **Back up `health-coach-data` first** and keep your existing `TOKEN_ENCRYPTION_KEY` unchanged in `.env`.
 
 ```bash
 git pull
 docker compose up -d --build
 ```
-
-### Upgrading from Single-User (`main`) to Multi-User BYOK
-
-If you are upgrading an existing single-user deployment from `main`:
-
-1. **Back up the existing `health-coach-data` volume first** (see [Backup & Restore](#8-backup--restore) below).
-2. **Update `.env`:**
-   - Rename `ALLOWED_TELEGRAM_USER_ID` → `ADMIN_TELEGRAM_USER_ID`.
-   - Ensure `TOKEN_ENCRYPTION_KEY` is set to a valid Fernet key (now mandatory at startup).
-   - Update `GOOGLE_REDIRECT_URI` to your Tailscale Funnel callback URL (`https://<your-machine>.<your-tailnet>.ts.net/oauth/callback`) and ensure the same URI is authorized in Google Cloud Console.
-   - Remove deprecated single-user variables (`PUBLIC_BASE_URL`, `I18N_CONFIG_DIR`, `LLM_*`, central provider API key/base-URL variables, and `WEEKLY_SUMMARY_*`).
-3. **Switch Tailscale from Serve to Funnel (`/oauth/callback` only):**
-   ```bash
-   tailscale serve reset
-   tailscale funnel reset
-   tailscale funnel --bg --set-path /oauth/callback http://127.0.0.1:8080/oauth/callback
-   ```
-4. **Reset the single-user SQLite volume and redeploy** (because the SQLite schema transitioned from single-user `id=1` tables to multi-tenant `users` foreign keys):
-   ```bash
-   git pull
-   docker compose down -v
-   docker compose up -d --build
-   ```
-5. **Complete the 3-step admin onboarding in Telegram** (`/start` → `/llm` → language/timezone → `/auth`).
 
 ---
 
@@ -231,7 +206,7 @@ If you are upgrading an existing single-user deployment from `main`:
 3. **List users:**
    - `/users` — shows all registered users, roles, languages/timezones, and pending invite count.
 4. **Revoke a member:**
-   - `/revoke <telegram_user_id>` — revokes their Google OAuth token, cancels pending retries, wipes `media_cache/<user_id>/`, clears `BotCommandScopeChat`, and cascade-deletes all SQLite rows. (Admin self-revocation is blocked.)
+   - `/revoke <telegram_user_id>` — revokes their Google OAuth token, cancels pending retries, clears `BotCommandScopeChat`, and cascade-deletes all SQLite rows. (Admin self-revocation is blocked.)
 5. **Broadcast operational notices (`/announce`):**
    - `/announce [text]` (or send `/announce` alone and reply with the message; `/cancel` aborts) creates an ephemeral 30-minute confirmation preview with **0 LLM calls**, showing recipient counts (`Send now (09:00–18:00 local)`, `Queue for 09:00 local time`, `Skipped (24h anti-spam cooldown)`) and target locales.
    - On **Confirm**, the bot translates once per eligible recipient locale via your BYOK `FAST` model (falling back cleanly to the original text per locale if `/llm` is unconfigured or translation fails), sends immediately to users in `09:00–18:00` local time (`Semaphore(3)`, `0.05s` throttle, `RetryAfter` backoff), and stores off-hours messages Fernet-encrypted in `pending_announcements` to be dispatched every 15 minutes once each recipient's `09:00` local window opens.
@@ -263,6 +238,8 @@ docker run --rm -v health-coach-data:/data -v "$(pwd)":/backup alpine \
 docker compose up -d --build
 ```
 
+> **Parallel Staging & Auto-Deploy:** To run an isolated staging container (`health-coach-bot-staging` on `127.0.0.1:8081`) alongside production — including sanitized DB snapshots (`scripts/sync_staging_db.sh`) and optional `systemd` timer auto-deploy — see the **[Staging & Auto-Deploy Guide](STAGING_GUIDE.md)**.
+
 ---
 
 ## 9. Operational Troubleshooting
@@ -272,5 +249,6 @@ docker compose up -d --build
 | Startup fails: `TOKEN_ENCRYPTION_KEY is required` | Missing or invalid Fernet key in `.env` | Generate a key with `Fernet.generate_key()` and set `TOKEN_ENCRYPTION_KEY` in `.env`. |
 | `InvalidToken` / decryption error on startup or read | `TOKEN_ENCRYPTION_KEY` changed after DB creation | Restore the original `TOKEN_ENCRYPTION_KEY` or reset with `docker compose down -v` (fresh DB). |
 | `/oauth/callback` unreachable from phone | Tailscale Funnel not running or wrong path | Run `tailscale funnel status` and ensure `--set-path /oauth/callback http://127.0.0.1:8080/oauth/callback` is active. |
-| Google `redirect_uri_mismatch` | `GOOGLE_REDIRECT_URI` differs from Google Cloud Console | Match `https://<node>.ts.net/oauth/callback` identically in both `.env` and Google Cloud Credentials. |
+| Production `/oauth/callback` stopped working after staging setup | `tailscale serve` was run on port `443`, disabling Funnel | Reset and re-register both routes with `tailscale funnel --bg --set-path /oauth/callback http://127.0.0.1:8080/oauth/callback` and `tailscale funnel --bg --set-path /staging/oauth/callback http://127.0.0.1:8081/oauth/callback`. |
+| Google `redirect_uri_mismatch` | `GOOGLE_REDIRECT_URI` differs from Google Cloud Console | Match `https://<node>.ts.net/oauth/callback` (production) or `/staging/oauth/callback` (staging) identically in the corresponding `.env*` file and Google Cloud Credentials. |
 | Users hit 7-day OAuth expiry | Google Cloud app is still in *Testing* mode | Publish app to **In Production** (<=100 users) or set `OAUTH_TESTING_EXPIRY_ALERT=true`. |

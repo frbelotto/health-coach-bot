@@ -1,6 +1,6 @@
-FROM python:3.12-slim
+FROM python:3.15-slim
 
-COPY --from=ghcr.io/astral-sh/uv:0.12 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.14 /uv /uvx /bin/
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -28,7 +28,7 @@ RUN uv sync --frozen --no-dev
 # Create an unprivileged runtime user and grant ownership only to writable data/locale dirs
 RUN groupadd --system --gid 10001 appuser \
     && useradd --system --uid 10001 --gid appuser --create-home --home-dir /home/appuser --shell /usr/sbin/nologin appuser \
-    && mkdir -p /app/data/media_cache /app/locales \
+    && mkdir -p /app/data /app/locales \
     && chown -R appuser:appuser /app/data /app/locales
 
 USER appuser
