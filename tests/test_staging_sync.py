@@ -405,9 +405,12 @@ def test_staging_docs_warn_about_shared_oauth_revocation_and_ci_pins_setup_uv() 
     """Staging template/docs warn about RFC 7009 cross-revocation and CI pins setup-uv."""
     env_example = (REPO_ROOT / ".env.staging.example").read_text(encoding="utf-8")
     assert "RFC 7009" in env_example
+    staging_guide = (REPO_ROOT / "docs" / "STAGING_GUIDE.md").read_text(encoding="utf-8")
+    assert "RFC 7009" in staging_guide
+    assert "cp .env.staging ../health-coach-bot-staging/.env.staging" not in staging_guide
+    assert "health-coach-staging-deploy.timer" in staging_guide
     setup_guide = (REPO_ROOT / "docs" / "SETUP_GUIDE.md").read_text(encoding="utf-8")
-    assert "RFC 7009" in setup_guide
-    assert "cp .env.staging ../health-coach-bot-staging/.env.staging" not in setup_guide
+    assert "STAGING_GUIDE.md" in setup_guide
 
     ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "astral-sh/setup-uv@v10.4.2" in ci_yml

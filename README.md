@@ -97,7 +97,8 @@ When you connect an allowlisted provider (`google`, `openai`, `anthropic`, `open
 ## Documentation
 
 - **[User Guide](docs/USER_GUIDE.md)** — End-user manual covering invite onboarding, `/llm` BYOK setup, `/auth`, meal/barcode logging, `/today`, `/summary`, `/profile` (Coach Style personas, 7-Day Memory, HENI, Strategy & Plan, weekly scheduling), `/disconnect`, and `/delete_data`.
-- **[Setup & Deployment Guide](docs/SETUP_GUIDE.md)** — Step-by-step VPS, Tailscale Funnel, Google Cloud OAuth 2.0 (`In Production` <= 100 users), Docker Compose, parallel VPS staging environment (`scripts/sync_staging_db.sh`), admin operations (`/invite`, `/users`, `/revoke`, `/announce`), and backup/restore instructions.
+- **[Setup & Deployment Guide](docs/SETUP_GUIDE.md)** — Step-by-step VPS, Tailscale Funnel, Google Cloud OAuth 2.0 (`In Production` <= 100 users), Docker Compose, admin operations (`/invite`, `/users`, `/revoke`, `/announce`), and backup/restore instructions.
+- **[Staging & Auto-Deploy Guide](docs/STAGING_GUIDE.md)** — Isolated parallel VPS staging stack (`git worktree`, `docker-compose.staging.yml`), sanitized DB snapshots (`scripts/sync_staging_db.sh`), and optional `systemd` timer auto-deploy with Telegram notifications.
 - **[Architecture](docs/ARCHITECTURE.md)** — Multi-tenant design, sequence diagrams, SQLite schema, security boundaries, and ADRs.
 - **[Security Policy](SECURITY.md)** — Threat model, BYOK isolation controls, operator checklist, and vulnerability reporting.
 - **[License](LICENSE)** — PolyForm Noncommercial License 1.0.0.

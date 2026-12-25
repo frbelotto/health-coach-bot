@@ -155,4 +155,4 @@ You are always in control of your data:
 
 ---
 
-> **For Group Administrators:** VPS deployment, Tailscale Funnel configuration, staging synchronization, and administrator commands (`/invite`, `/users`, `/revoke`, `/announce`) are documented in the **[Setup & Deployment Guide](SETUP_GUIDE.md)**.
+> **For Group Administrators:** VPS deployment, Tailscale Funnel configuration, and administrator commands (`/invite`, `/users`, `/revoke`, `/announce`) are documented in the **[Setup & Deployment Guide](SETUP_GUIDE.md)**. Parallel staging setup, DB synchronization, and optional `systemd` auto-deploy are in the **[Staging & Auto-Deploy Guide](STAGING_GUIDE.md)**.
