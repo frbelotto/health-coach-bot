@@ -1,7 +1,5 @@
 """Open Food Facts API v2 HTTP client and normalized product models."""
 
-from __future__ import annotations
-
 import logging
 import math
 import re

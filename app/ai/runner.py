@@ -1,7 +1,5 @@
 """Shared timeout and async context-manager runner for Pydantic AI agents."""
 
-from __future__ import annotations
-
 import asyncio
 from typing import Any
 

@@ -1,7 +1,5 @@
 """Fernet field encryption and SHA-256 token hashing helpers for SQLite."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from typing import Any

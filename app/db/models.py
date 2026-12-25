@@ -1,7 +1,5 @@
 """Dataclasses, constants, and UTC timestamp helpers for SQLite persistence."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from datetime import UTC, datetime
 

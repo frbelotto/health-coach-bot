@@ -1,7 +1,5 @@
 """Lazy BYOK translation and disk cache for the forwardable Telegram invite guide."""
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import html
@@ -88,14 +86,16 @@ class RenderedInviteGuide:
         return self.fallback_reason is not None
 
 
-_AI_FALLBACK_LABELS: dict[AIErrorKind, str] = {
-    AIErrorKind.HIGH_DEMAND: "AI provider temporarily overloaded (503 high demand: {summary})",
-    AIErrorKind.RATE_LIMIT: "AI provider rate limit reached (429: {summary})",
-    AIErrorKind.QUOTA_EXCEEDED: "AI provider usage quota exceeded ({summary})",
-    AIErrorKind.INVALID_API_KEY: "AI API key rejected (invalid or expired — update via /llm; {summary})",
-    AIErrorKind.SERVER_ERROR: "AI provider temporary server error ({summary})",
-    AIErrorKind.CONNECTION: "AI provider connection or timeout error ({summary})",
-}
+_AI_FALLBACK_LABELS: frozendict[AIErrorKind, str] = frozendict(
+    {
+        AIErrorKind.HIGH_DEMAND: "AI provider temporarily overloaded (503 high demand: {summary})",
+        AIErrorKind.RATE_LIMIT: "AI provider rate limit reached (429: {summary})",
+        AIErrorKind.QUOTA_EXCEEDED: "AI provider usage quota exceeded ({summary})",
+        AIErrorKind.INVALID_API_KEY: "AI API key rejected (invalid or expired — update via /llm; {summary})",
+        AIErrorKind.SERVER_ERROR: "AI provider temporary server error ({summary})",
+        AIErrorKind.CONNECTION: "AI provider connection or timeout error ({summary})",
+    }
+)
 
 
 def _describe_ai_fallback_reason(classification: AIErrorClassification) -> str:

@@ -1,7 +1,5 @@
 """Inline callback handler for onboarding confirmation and Step 3 Coach Style selection."""
 
-from __future__ import annotations
-
 import html
 import logging
 

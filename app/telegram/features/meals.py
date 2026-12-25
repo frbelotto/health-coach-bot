@@ -1,7 +1,5 @@
 """Meal analysis, draft preview/refinement pipelines, keyboards, and photo handling."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 from datetime import datetime
@@ -88,7 +86,8 @@ async def download_media_bytes(
     error_key: str,
 ) -> bytes | None:
     """Validate media size and download bytes from Telegram while keeping typing active."""
-    assert update.message
+    if update.message is None:
+        return None
     file_size = getattr(media_obj, "file_size", None)
     if isinstance(file_size, int) and file_size > _MAX_MEDIA_DOWNLOAD_BYTES:
         await update.message.reply_text(i18n.msg("errors.media_too_large"))
@@ -160,7 +159,8 @@ async def _send_draft_preview_safe(
     is_retry: bool,
 ) -> Any:
     """Deliver a meal draft preview HTML message safely for both initial and retry flows."""
-    assert update.message and update.effective_chat
+    if update.message is None or update.effective_chat is None:
+        raise RuntimeError("Missing Telegram message or chat for meal draft preview.")
     bot = getattr(context, "bot", None)
     if is_retry and bot is not None:
         return await send_message_safe(
@@ -199,7 +199,8 @@ async def send_new_draft_preview(
     is_retry: bool = False,
 ) -> None:
     """Create a meal draft row and send its inline preview message."""
-    assert update.message and update.effective_user and update.effective_chat
+    if not (update.message and update.effective_user and update.effective_chat):
+        raise RuntimeError("Missing Telegram update context for new meal draft.")
     granularity = analysis.recommended_granularity
     draft = await db.create_meal_draft(
         telegram_user_id=update.effective_user.id,
@@ -290,7 +291,8 @@ async def refine_existing_draft(
     is_retry: bool = False,
 ) -> str | None:
     """Refine an active meal draft in place and refresh its Telegram preview message."""
-    assert update.message and update.effective_chat and update.effective_user
+    if not (update.message and update.effective_chat and update.effective_user):
+        return "draft_inactive"
     in_flight = get_in_flight_drafts(context.bot_data)
     in_flight.add(draft_id)
     try:
@@ -384,7 +386,8 @@ async def handle_meal_photo(
     raw_bytes: bytes,
 ) -> None:
     """Optimize a meal photo in memory and analyze it into a new meal draft."""
-    assert update.message
+    if update.message is None:
+        return
     user_id = user.telegram_user_id
     try:
         optimized = await asyncio.to_thread(optimize_image_bytes, raw_bytes)

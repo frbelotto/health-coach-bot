@@ -1,7 +1,5 @@
 """Shared Google OAuth 2.0 endpoints, scopes, auth URL builder, refresh, and revocation."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 import secrets

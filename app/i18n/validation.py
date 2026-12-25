@@ -1,7 +1,5 @@
 """Catalog validation, targeted repair helpers, and immutable per-user i18n view."""
 
-from __future__ import annotations
-
 import logging
 from dataclasses import dataclass
 from typing import Any

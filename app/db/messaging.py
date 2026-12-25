@@ -1,7 +1,5 @@
 """Admin announcements queue and persisted Coach conversation history."""
 
-from __future__ import annotations
-
 from datetime import UTC, datetime
 
 from app.db.base import DatabaseBase

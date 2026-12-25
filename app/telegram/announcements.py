@@ -1,7 +1,5 @@
 """Manual /announce broadcast engine with throttled delivery and anti-spam safeguards."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
@@ -24,7 +22,7 @@ from app.telegram.messaging import send_with_retry_after
 
 logger = logging.getLogger(__name__)
 
-AnnouncementTranslatorFn = Callable[..., Awaitable[str]]
+type AnnouncementTranslatorFn = Callable[..., Awaitable[str]]
 
 ANNOUNCEMENT_DISPATCH_INTERVAL_SECONDS = 900
 ANNOUNCEMENT_THROTTLE_SECONDS = 0.05

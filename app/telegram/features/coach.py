@@ -1,7 +1,5 @@
 """Health Coach views and AI workflows: /today, /summary, weekly job runner, and Strategy 30d."""
 
-from __future__ import annotations
-
 import logging
 from datetime import datetime, timedelta
 from typing import Any
@@ -133,7 +131,8 @@ async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     is_retry=is_retry,
                 )
                 return
-            assert text is not None
+            if text is None:
+                raise RuntimeError("Weekly summary generation returned no text without auth error.")
             await reply_text_for_flow(update, context, text, is_retry=is_retry)
 
         await execute_ai_flow(

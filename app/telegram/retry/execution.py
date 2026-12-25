@@ -1,7 +1,5 @@
 """Execution and failure-recovery helpers for queued AI retry tasks."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 import time
@@ -21,10 +19,10 @@ from app.telegram.retry.models import RetryTask, RetryTaskStatus, TerminalCallba
 
 logger = logging.getLogger(__name__)
 
-NotifyFn = Callable[..., Awaitable[bool]]
-ExecuteFn = Callable[..., Awaitable[str]]
-ScheduleFn = Callable[..., bool]
-DropFn = Callable[[RetryTask, RetryTaskStatus], TerminalCallback | None]
+type NotifyFn = Callable[..., Awaitable[bool]]
+type ExecuteFn = Callable[..., Awaitable[str]]
+type ScheduleFn = Callable[..., bool]
+type DropFn = Callable[[RetryTask, RetryTaskStatus], TerminalCallback | None]
 
 
 async def fire_on_terminal(
@@ -215,7 +213,12 @@ async def handle_retry_exception(
         )
         return
 
-    logger.exception("Permanent error during AI retry %s (%s)", task.task_id, task.task_label)
+    logger.error(
+        "Permanent error during AI retry %s (%s)",
+        task.task_id,
+        task.task_label,
+        exc_info=exc,
+    )
     on_terminal = drop(task, RetryTaskStatus.FAILED)
     await fire_on_terminal(task.task_id, on_terminal, "failed")
     err_key = (
@@ -269,7 +272,8 @@ async def run_locked_retry_attempt(
     if task.task_id not in tasks or task.status != RetryTaskStatus.PROCESSING:
         return "unavailable"
 
-    assert task.operation is not None
+    if task.operation is None:
+        return "unavailable"
     try:
         task.running_task = asyncio.current_task()
         async with keep_typing(bot, task.chat_id):

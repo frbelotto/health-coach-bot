@@ -1,7 +1,5 @@
 """Barcode command handling, local image decoding, Open Food Facts lookup, and draft routing."""
 
-from __future__ import annotations
-
 import html
 import re
 from datetime import datetime
@@ -91,7 +89,8 @@ async def process_barcode_photo(
     consumption_text: str,
 ) -> None:
     """Decode barcode locally, query Open Food Facts, and open a meal draft or contribution hint."""
-    assert update.message
+    if update.message is None:
+        return
     bot = getattr(context, "bot", None)
     chat_id = effective_chat_id(update)
     async with keep_typing(bot, chat_id, chat=update.message.chat):
@@ -147,7 +146,8 @@ async def process_barcode_photo(
 
     now_local = datetime.now(i18n.tz)
     if consumption_text.strip():
-        assert update.effective_user
+        if update.effective_user is None:
+            return
         product_context = format_product_context_for_llm(lookup.product, consumption_text)
         user_id = update.effective_user.id
         llm_config = await get_user_llm_config_or_prompt(update, context, user_id, i18n)

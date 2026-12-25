@@ -1,7 +1,5 @@
 """User accounts, identity refresh, locale, weekly summary, privacy, and offboarding."""
 
-from __future__ import annotations
-
 from typing import Any
 from zoneinfo import ZoneInfo
 

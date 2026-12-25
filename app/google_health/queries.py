@@ -1,7 +1,5 @@
 """Concurrent Google Health API v4 summary and meal-context query helpers."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 from collections.abc import Awaitable
@@ -258,7 +256,7 @@ async def get_health_range_summary(
                 (p.get("sedentaryPeriod") or {}).get("durationSum")
             )
             if sec and sec > 0:
-                days_map[d].sedentary_minutes = int(round(sec / 60.0))
+                days_map[d].sedentary_minutes = round(sec / 60.0)
 
     for p in res["sleep"]:
         if (parsed := parse_sleep_point(p, tz)) and (

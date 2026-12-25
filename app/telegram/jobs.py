@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import asyncio
 import html
 import logging
@@ -236,7 +234,8 @@ async def _dispatch_weekly_summary_for_user(
                 await _send_error_safe(f"🔐 {active_i18n.msg(f'auth_errors.{auth_exc.error_key}')}")
                 await _mark_done()
                 return None
-            assert summary_text is not None
+            if summary_text is None:
+                raise RuntimeError("Weekly summary generation returned no text without auth error.")
             try:
                 sent = await send_message_safe(
                     context.bot,

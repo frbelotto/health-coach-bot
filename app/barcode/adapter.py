@@ -1,7 +1,5 @@
 """Layer-3 adapters turning normalized BarcodeProduct data into meal drafts and LLM context."""
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -40,7 +38,7 @@ def build_meal_analysis_from_product(
 ) -> MealAnalysisResult:
     """Build a MealAnalysisResult deterministically (zero LLM) from Open Food Facts data."""
     display_name = _display_name(product)
-    amount = product.serving_quantity if product.serving_quantity else 100.0
+    amount = product.serving_quantity or 100.0
     factor = amount / 100.0
     portion_desc = (
         product.serving_size_label

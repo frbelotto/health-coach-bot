@@ -1,7 +1,5 @@
 """Barcode decoding and Open Food Facts HTTP client package (Layer 1 public facade)."""
 
-from __future__ import annotations
-
 from app.barcode.client import (
     OPENFOODFACTS_API_URL,
     OPENFOODFACTS_CONTRIBUTE_URL,

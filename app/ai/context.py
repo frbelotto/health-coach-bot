@@ -1,7 +1,5 @@
 """Prompt context formatters shared across meal analysis, Coach chat, and Strategy."""
 
-from __future__ import annotations
-
 from datetime import date, timedelta
 
 from app.ai.history import RECENT_TIPS_PREFIX, STRATEGY_CONTEXT_PREFIX

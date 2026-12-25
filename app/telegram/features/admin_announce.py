@@ -1,7 +1,5 @@
 """Admin broadcast command, preview builder, callbacks, and text capture for /announce."""
 
-from __future__ import annotations
-
 import html
 import logging
 import re
@@ -255,7 +253,8 @@ async def handle_announce_text_capture(
     text: str,
 ) -> bool:
     """Capture admin announcement draft text when awaiting ``/announce`` input."""
-    assert update.message
+    if update.message is None:
+        return False
     user_id = user.telegram_user_id
     announce_states = context.bot_data.get(ADMIN_ANNOUNCE_STATES_KEY)
     if not isinstance(announce_states, dict) or not is_admin(user, settings):

@@ -1,7 +1,5 @@
 """Invite token creation, atomic redemption, and pending-count queries."""
 
-from __future__ import annotations
-
 import secrets
 from datetime import timedelta
 

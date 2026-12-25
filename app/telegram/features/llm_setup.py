@@ -1,7 +1,5 @@
 """BYOK LLM setup and management feature (/llm command, llm:* callbacks, and key/tier capture)."""
 
-from __future__ import annotations
-
 import html
 import logging
 

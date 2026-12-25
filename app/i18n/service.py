@@ -1,7 +1,5 @@
 """Lazy BYOK UI catalog localization service built on LocalizedCacheBase."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
@@ -38,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 _MAX_DEGRADED_LOCALE_RATIO = 0.10
 
-CatalogTranslatorFn = Callable[
+type CatalogTranslatorFn = Callable[
     ..., Awaitable[tuple[dict[str, str], dict[str, str], dict[str, str]]]
 ]
 
@@ -337,7 +335,7 @@ class I18nService(LocalizedCacheBase[LocaleCatalog]):
         return self._english_view.bot_commands(is_admin=is_admin)
 
 
-I18nLike = I18nService | UserI18nView
+type I18nLike = I18nService | UserI18nView
 
 
 def i18n_for_user(

@@ -1,7 +1,5 @@
 """OAuth CSRF state tokens and Google Health credential persistence."""
 
-from __future__ import annotations
-
 from datetime import timedelta
 
 from app.db.base import DatabaseBase

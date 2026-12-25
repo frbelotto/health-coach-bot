@@ -1,7 +1,5 @@
 """Asynchronous SQLite persistence package preserving the unified Database facade."""
 
-from __future__ import annotations
-
 from app.db.base import DatabaseBase
 from app.db.crypto import hash_invite_token, hash_oauth_state
 from app.db.invites import InvitesMixin

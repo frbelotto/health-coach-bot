@@ -1,7 +1,5 @@
 """Account lifecycle handlers: /start, /auth, /disconnect, /delete_data, and offboarding."""
 
-from __future__ import annotations
-
 import html
 import logging
 from typing import Any

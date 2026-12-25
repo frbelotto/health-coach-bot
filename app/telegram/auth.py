@@ -1,7 +1,5 @@
 """Shared authorization, identity, and Telegram command-menu helpers."""
 
-from __future__ import annotations
-
 import html
 import logging
 import re

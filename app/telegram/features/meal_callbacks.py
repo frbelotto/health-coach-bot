@@ -1,7 +1,5 @@
 """Meal draft inline callbacks: granularity toggle, cancel, save/rollback, and undo."""
 
-from __future__ import annotations
-
 import html
 import logging
 from datetime import datetime

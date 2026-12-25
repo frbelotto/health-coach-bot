@@ -1,7 +1,5 @@
 """Constants, status enum, and task model for the in-memory AI retry queue."""
 
-from __future__ import annotations
-
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -18,8 +16,8 @@ AI_RETRY_MAX_GLOBAL_PENDING: int = 100
 AI_RETRY_MANUAL_TTL_HOURS: int = 24
 AI_RETRY_MAX_CONCURRENCY: int = 3
 
-RetryOperation = Callable[[bool], Awaitable[str | None]]
-TerminalCallback = Callable[[str], Awaitable[None]]
+type RetryOperation = Callable[[bool], Awaitable[str | None]]
+type TerminalCallback = Callable[[str], Awaitable[None]]
 
 
 class RetryTaskStatus(StrEnum):

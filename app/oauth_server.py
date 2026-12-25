@@ -1,11 +1,9 @@
-from __future__ import annotations
-
 import contextlib
 import html
 import logging
 import re
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Annotated, Any
 
 import httpx2
 from fastapi import FastAPI, HTTPException, Query
@@ -29,18 +27,20 @@ from app.i18n.service import I18nService, i18n_for_user
 
 logger = logging.getLogger(__name__)
 
-OAUTH_SECURITY_HEADERS = {
-    "Cache-Control": "no-store",
-    "Pragma": "no-cache",
-    "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
-    "X-Frame-Options": "DENY",
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
-}
+OAUTH_SECURITY_HEADERS: frozendict[str, str] = frozendict(
+    {
+        "Cache-Control": "no-store",
+        "Pragma": "no-cache",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "X-Frame-Options": "DENY",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+    }
+)
 _SAFE_OAUTH_ERROR_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _CODE_TAG_RE = re.compile(r"&lt;(/?)code&gt;")
 
-OAuthCompleteCallback = Callable[[int, str, str | None, list[str] | None], Awaitable[None]]
+type OAuthCompleteCallback = Callable[[int, str, str | None, list[str] | None], Awaitable[None]]
 
 
 def _escape_oauth_text(text: str, *, allow_code: bool = False) -> str:
@@ -311,9 +311,9 @@ def create_oauth_app(
 
     @app.get("/oauth/callback", response_class=HTMLResponse)
     async def oauth_callback(
-        code: str | None = Query(default=None),
-        state: str | None = Query(default=None),
-        error: str | None = Query(default=None),
+        code: Annotated[str | None, Query()] = None,
+        state: Annotated[str | None, Query()] = None,
+        error: Annotated[str | None, Query()] = None,
     ) -> HTMLResponse:
         page_title = active_i18n.msg("oauth_page.title")
 

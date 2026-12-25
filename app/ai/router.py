@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 from pydantic_ai import Agent, BinaryContent
 
 from app.ai.factory import ModelRole, build_model

@@ -1,23 +1,15 @@
 """Local EAN/UPC retail barcode decoding backed by Pillow and zxing-cpp."""
 
-from __future__ import annotations
-
 import asyncio
 import io
 import logging
 from weakref import WeakKeyDictionary
 
-import zxingcpp
-from PIL import Image, ImageOps
+lazy import zxingcpp
+lazy from PIL import Image, ImageOps
 
 logger = logging.getLogger(__name__)
 
-_RETAIL_FORMATS = (
-    zxingcpp.BarcodeFormat.EAN13,
-    zxingcpp.BarcodeFormat.EAN8,
-    zxingcpp.BarcodeFormat.UPCA,
-    zxingcpp.BarcodeFormat.UPCE,
-)
 _MAX_BARCODE_IMAGE_PIXELS = 25_000_000
 _MAX_BARCODE_DIM = 2400
 _BARCODE_DECODE_CONCURRENCY = 2
@@ -25,6 +17,16 @@ _BARCODE_DECODE_TIMEOUT_SECONDS = 15.0
 _BARCODE_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
     WeakKeyDictionary()
 )
+
+
+def _retail_formats() -> tuple[zxingcpp.BarcodeFormat, ...]:
+    """Return supported retail barcode formats without eagerly importing zxingcpp."""
+    return (
+        zxingcpp.BarcodeFormat.EAN13,
+        zxingcpp.BarcodeFormat.EAN8,
+        zxingcpp.BarcodeFormat.UPCA,
+        zxingcpp.BarcodeFormat.UPCE,
+    )
 
 
 def _get_barcode_semaphore() -> asyncio.Semaphore:
@@ -77,16 +79,19 @@ def decode_barcode_from_image(raw_bytes: bytes) -> str | None:
                     normalized = transposed
 
                 try:
-                    results = zxingcpp.read_barcodes(normalized, formats=_RETAIL_FORMATS)
+                    retail_formats = _retail_formats()
+                    results = zxingcpp.read_barcodes(normalized, formats=retail_formats)
                     code = _extract_digits_from_results(results)
                     if code:
                         return code
 
                     # Fallback pass with grayscale + autocontrast for dim or low-contrast photos
-                    with normalized.convert("L") as gray_base:
-                        with ImageOps.autocontrast(gray_base) as gray:
-                            results = zxingcpp.read_barcodes(gray, formats=_RETAIL_FORMATS)
-                            return _extract_digits_from_results(results)
+                    with (
+                        normalized.convert("L") as gray_base,
+                        ImageOps.autocontrast(gray_base) as gray,
+                    ):
+                        results = zxingcpp.read_barcodes(gray, formats=retail_formats)
+                        return _extract_digits_from_results(results)
                 finally:
                     if normalized is not transposed:
                         normalized.close()

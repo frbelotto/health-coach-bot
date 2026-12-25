@@ -1,7 +1,5 @@
 """Inline keyboard and HTML panel builders for BYOK /llm setup and model management."""
 
-from __future__ import annotations
-
 import html
 from typing import Literal
 
@@ -10,13 +8,15 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from app.db import Database
 from app.llm_types import PROVIDER_PRESETS, AllowedProvider, UserLLMConfig
 
-ModelTier = Literal["default", "fast", "coach", "fallbacks"]
-MODEL_TIERS: dict[str, ModelTier] = {
-    "default": "default",
-    "fast": "fast",
-    "coach": "coach",
-    "fallbacks": "fallbacks",
-}
+type ModelTier = Literal["default", "fast", "coach", "fallbacks"]
+MODEL_TIERS: frozendict[str, ModelTier] = frozendict(
+    {
+        "default": "default",
+        "fast": "fast",
+        "coach": "coach",
+        "fallbacks": "fallbacks",
+    }
+)
 
 
 def build_provider_selection_keyboard(*, show_back: bool = False) -> InlineKeyboardMarkup:

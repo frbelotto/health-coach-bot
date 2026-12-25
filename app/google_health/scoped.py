@@ -1,7 +1,5 @@
 """Tenant-scoped Google Health client protocol, wrapper, and domain exceptions."""
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol
 

@@ -1,7 +1,5 @@
 """Resilient Telegram messaging primitives shared across handlers, jobs, and services."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 from datetime import timedelta

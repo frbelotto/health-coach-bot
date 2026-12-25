@@ -1,7 +1,5 @@
 """Thin inline callback dispatcher routing authorized updates to domain feature handlers."""
 
-from __future__ import annotations
-
 import contextlib
 import logging
 from typing import TYPE_CHECKING
@@ -123,7 +121,9 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             return
 
         if action in ("toggle", "cancel", "save", "undo"):
-            assert gh_client is not None
+            if gh_client is None:
+                logger.error("GoogleHealthClient missing while handling meal callback %s", action)
+                return
             await handle_meal_callback(
                 context=context,
                 query=query,

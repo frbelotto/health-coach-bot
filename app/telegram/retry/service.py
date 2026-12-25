@@ -1,7 +1,5 @@
 """Business-agnostic, multi-user in-memory retry queue for transient AI failures."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 import random

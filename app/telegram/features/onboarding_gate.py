@@ -1,7 +1,5 @@
 """Group -1 message onboarding gate and lazy locale regeneration helpers."""
 
-from __future__ import annotations
-
 import html
 import logging
 from datetime import datetime
@@ -304,11 +302,7 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
             except ZoneInfoNotFoundError, ValueError:
                 tz_error_note = tz_error_note or f"unknown timezone '{candidate_tz}'"
 
-        has_lang = bool(state.language_code and state.language_name)
-        has_tz = bool(state.iana_timezone)
-
-        if has_lang and has_tz:
-            assert state.language_code and state.language_name and state.iana_timezone
+        if state.language_code and state.language_name and state.iana_timezone:
             state.stage = "awaiting_confirmation"
             now_local = datetime.now(ZoneInfo(state.iana_timezone)).strftime("%Y-%m-%d %H:%M")
             await update.message.reply_html(
@@ -326,15 +320,16 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
             raise ApplicationHandlerStop
 
         state.stage = "awaiting_input"
-        if not has_lang and not has_tz:
-            await update.message.reply_html(i18n.onboarding("missing_both"))
-        elif not has_lang and has_tz:
-            assert state.iana_timezone
-            await update.message.reply_html(
-                i18n.onboarding("missing_language", iana_timezone=html.escape(state.iana_timezone))
-            )
-        elif has_lang and tz_error_note:
-            assert state.language_name and state.language_code
+        if not state.language_code or not state.language_name:
+            if not state.iana_timezone:
+                await update.message.reply_html(i18n.onboarding("missing_both"))
+            else:
+                await update.message.reply_html(
+                    i18n.onboarding(
+                        "missing_language", iana_timezone=html.escape(state.iana_timezone)
+                    )
+                )
+        elif tz_error_note:
             await update.message.reply_html(
                 i18n.onboarding(
                     "invalid_timezone",
@@ -344,7 +339,6 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
                 )
             )
         else:
-            assert state.language_name and state.language_code
             await update.message.reply_html(
                 i18n.onboarding(
                     "missing_timezone",

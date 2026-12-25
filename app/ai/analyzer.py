@@ -1,13 +1,11 @@
-from __future__ import annotations
-
 import io
 import logging
 from datetime import datetime
 
-from PIL import Image, ImageOps
 from pydantic import ValidationError
 from pydantic_ai import Agent, BinaryContent, ModelRetry, RunContext
 from pydantic_ai.messages import ModelMessagesTypeAdapter
+lazy from PIL import Image, ImageOps
 
 from app.ai.factory import ModelRole, build_model
 from app.ai.history import strip_system_prompt_parts
@@ -25,13 +23,20 @@ _ANALYZER_TIMEOUT_SECONDS = 90.0
 def optimize_image_bytes(raw_bytes: bytes, max_side: int = 1280, quality: int = 85) -> bytes:
     """Resize and normalize EXIF orientation of photos to save tokens."""
     with Image.open(io.BytesIO(raw_bytes)) as img:
-        img = ImageOps.exif_transpose(img)
-        if img.mode != "RGB":
-            img = img.convert("RGB")
-        img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-        out = io.BytesIO()
-        img.save(out, format="JPEG", quality=quality, optimize=True)
-        return out.getvalue()
+        transposed = ImageOps.exif_transpose(img)
+        try:
+            rgb = transposed.convert("RGB") if transposed.mode != "RGB" else transposed
+            try:
+                rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+                out = io.BytesIO()
+                rgb.save(out, format="JPEG", quality=quality, optimize=True)
+                return out.getvalue()
+            finally:
+                if rgb is not transposed:
+                    rgb.close()
+        finally:
+            if transposed is not img:
+                transposed.close()
 
 
 def create_analyzer_agent(

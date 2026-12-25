@@ -1,7 +1,5 @@
 """Business-hours scheduling, timezone checks, and recipient classification for /announce."""
 
-from __future__ import annotations
-
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta

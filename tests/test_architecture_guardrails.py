@@ -195,3 +195,68 @@ def test_all_app_modules_within_max_loc() -> None:
             rel = py_file.relative_to(APP_ROOT.parent)
             oversized.append(f"{rel}: {line_count} LOC (max {max_loc})")
     assert not oversized, "Oversized modules under app/:\n" + "\n".join(oversized)
+
+
+def test_ai_factory_lazy_imports_provider_sdks() -> None:
+    """Importing `app.ai.factory` must not eagerly load provider SDKs or model modules."""
+    script = (
+        "import sys; "
+        "import app.ai.factory as factory; "
+        "sdk_prefixes = ('anthropic', 'openai', 'groq', 'mistralai'); "
+        "model_modules = ("
+        "    'pydantic_ai.models.anthropic', "
+        "    'pydantic_ai.models.openai', "
+        "    'pydantic_ai.models.groq', "
+        "    'pydantic_ai.models.mistral', "
+        "    'pydantic_ai.models.openrouter', "
+        "    'pydantic_ai.models.google', "
+        "); "
+        "leaked_before = ["
+        "    m for m in sys.modules "
+        "    if any(m == p or m.startswith(p + '.') for p in sdk_prefixes) "
+        "    or m in model_modules"
+        "]; "
+        "assert not leaked_before, f'Eagerly imported LLM modules: {sorted(leaked_before)}'; "
+        "from pydantic_ai.models.fallback import FallbackModel; "
+        "from tests.conftest import TEST_LLM_CONFIG; "
+        "model = factory.build_model(TEST_LLM_CONFIG); "
+        "assert isinstance(model, FallbackModel), f'Expected FallbackModel, got {type(model)}'; "
+        "non_google_models = model_modules[:-1]; "
+        "leaked_after = ["
+        "    m for m in sys.modules "
+        "    if any(m == p or m.startswith(p + '.') for p in sdk_prefixes) "
+        "    or m in non_google_models"
+        "]; "
+        "assert not leaked_after, f'Unexpected non-Google LLM modules loaded: {sorted(leaked_after)}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_no_future_annotations_or_production_asserts_in_app() -> None:
+    """Forbid `from __future__ import annotations` (PEP 649) and `assert` statements under `app/`."""
+    future_violations: list[str] = []
+    assert_violations: list[str] = []
+    for py_file in sorted(APP_ROOT.rglob("*.py")):
+        rel = py_file.relative_to(APP_ROOT.parent)
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.ImportFrom)
+                and node.module == "__future__"
+                and any(alias.name == "annotations" for alias in node.names)
+            ):
+                future_violations.append(f"{rel}:{node.lineno}")
+            elif isinstance(node, ast.Assert):
+                assert_violations.append(f"{rel}:{node.lineno}")
+    assert not future_violations, (
+        "Found `from __future__ import annotations` under app/:\n" + "\n".join(future_violations)
+    )
+    assert not assert_violations, "Found production `assert` statements under app/:\n" + "\n".join(
+        assert_violations
+    )

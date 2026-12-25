@@ -1,7 +1,5 @@
 """Shared locale cache base class, path guards, JSON I/O, and HTML/format validators."""
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import json
@@ -218,7 +216,7 @@ def normalize_translation(candidate: str, base_text: str) -> str:
 
 
 def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    """Atomically write a UTF-8 JSON file using a same-directory temp file and os.replace."""
+    """Atomically write a UTF-8 JSON file using a same-directory temp file and Path.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
 
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
@@ -227,7 +225,7 @@ def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle, ensure_ascii=False, indent=2)
             handle.write("\n")
-        os.replace(tmp_path, path)
+        tmp_path.replace(path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise

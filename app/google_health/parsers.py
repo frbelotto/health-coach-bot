@@ -1,7 +1,5 @@
 """Parsers and rollup reducers for Google Health API v4 data points."""
 
-from __future__ import annotations
-
 from datetime import date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -48,12 +46,22 @@ def civil_date_from_rollup(point: dict[str, Any]) -> date | None:
     return _parse_date_dict((point.get("civilStartTime") or {}).get("date"))
 
 
+_NUTRIENT_FIELD_MAP: frozendict[str, str] = frozendict(
+    {
+        "PROTEIN": "protein",
+        "DIETARY_FIBER": "fiber",
+        "SUGAR": "sugar",
+        "SATURATED_FAT": "saturated_fat",
+    }
+)
+
+
 def parse_iso_dt(value: str | None) -> datetime | None:
     """Parse an ISO-8601 timestamp (including trailing ``Z``), returning None on failure."""
     if not value:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return datetime.fromisoformat(value)
     except ValueError:
         return None
 
@@ -88,17 +96,11 @@ def _parse_sample_local_dt(sample_time: dict[str, Any] | None, tz: ZoneInfo) -> 
 
 def _extract_nutrients(nutrients: list[dict[str, Any]] | None, qty_key: str) -> dict[str, float]:
     out = {"protein": 0.0, "fiber": 0.0, "sugar": 0.0, "saturated_fat": 0.0, "sodium_mg": 0.0}
-    mapping = {
-        "PROTEIN": "protein",
-        "DIETARY_FIBER": "fiber",
-        "SUGAR": "sugar",
-        "SATURATED_FAT": "saturated_fat",
-    }
     for nut in nutrients or []:
         name = nut.get("nutrient")
         grams = float((nut.get("quantity") or {}).get(qty_key) or 0.0)
-        if name in mapping:
-            out[mapping[name]] = grams
+        if name in _NUTRIENT_FIELD_MAP:
+            out[_NUTRIENT_FIELD_MAP[name]] = grams
         elif name == "SODIUM":
             out["sodium_mg"] = round(grams * 1000.0, 1)
     return out
@@ -210,7 +212,7 @@ def parse_exercise_point(point: dict[str, Any], tz: ZoneInfo) -> ExerciseSummary
         display_name=str(raw_display).strip() or None if raw_display else None,
         duration_minutes=max(int((end_dt - start_dt).total_seconds() // 60), 1),
         calories_kcal=calories,
-        active_duration_minutes=max(int(round(active_sec / 60.0)), 1)
+        active_duration_minutes=max(round(active_sec / 60.0), 1)
         if active_sec and active_sec > 0
         else None,
         distance_km=round(dist_mm / 1_000_000.0, 2) if dist_mm and dist_mm > 0 else None,

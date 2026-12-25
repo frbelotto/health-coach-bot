@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
@@ -9,19 +7,19 @@ from typing import Any
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import ModelAPIError, OutputTokenLimitExceeded, UserError
 from pydantic_ai.models import Model
-from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.fallback import FallbackModel
-from pydantic_ai.models.google import GoogleModel
-from pydantic_ai.models.groq import GroqModel
-from pydantic_ai.models.mistral import MistralModel
-from pydantic_ai.models.openai import OpenAIChatModel
-from pydantic_ai.models.openrouter import OpenRouterModel
-from pydantic_ai.providers.anthropic import AnthropicProvider
-from pydantic_ai.providers.google import GoogleProvider
-from pydantic_ai.providers.groq import GroqProvider
-from pydantic_ai.providers.mistral import MistralProvider
-from pydantic_ai.providers.openai import OpenAIProvider
-from pydantic_ai.providers.openrouter import OpenRouterProvider
+lazy from pydantic_ai.models.anthropic import AnthropicModel
+lazy from pydantic_ai.models.google import GoogleModel
+lazy from pydantic_ai.models.groq import GroqModel
+lazy from pydantic_ai.models.mistral import MistralModel
+lazy from pydantic_ai.models.openai import OpenAIChatModel
+lazy from pydantic_ai.models.openrouter import OpenRouterModel
+lazy from pydantic_ai.providers.anthropic import AnthropicProvider
+lazy from pydantic_ai.providers.google import GoogleProvider
+lazy from pydantic_ai.providers.groq import GroqProvider
+lazy from pydantic_ai.providers.mistral import MistralProvider
+lazy from pydantic_ai.providers.openai import OpenAIProvider
+lazy from pydantic_ai.providers.openrouter import OpenRouterProvider
 
 from app.ai.errors import AIErrorKind, classify_ai_error
 from app.llm_types import (
@@ -34,15 +32,6 @@ from app.llm_types import (
 logger = logging.getLogger(__name__)
 
 _UNSUPPORTED_MEDIA_MARKERS = ("audio", "binary content", "not supported", "unsupported")
-
-_PROVIDER_SPECS: dict[AllowedProvider, tuple[type[Any], type[Model]]] = {
-    AllowedProvider.GOOGLE: (GoogleProvider, GoogleModel),
-    AllowedProvider.OPENAI: (OpenAIProvider, OpenAIChatModel),
-    AllowedProvider.ANTHROPIC: (AnthropicProvider, AnthropicModel),
-    AllowedProvider.OPENROUTER: (OpenRouterProvider, OpenRouterModel),
-    AllowedProvider.GROQ: (GroqProvider, GroqModel),
-    AllowedProvider.MISTRAL: (MistralProvider, MistralModel),
-}
 
 
 def _should_fallback_on_exception(exc: Exception) -> bool:
@@ -74,10 +63,21 @@ class ModelRole(StrEnum):
 
 
 def _get_provider_spec(provider: AllowedProvider) -> tuple[type[Any], type[Model]]:
-    spec = _PROVIDER_SPECS.get(provider)
-    if spec is None:
-        raise ValueError(f"Unsupported LLM provider '{provider}'.")
-    return spec
+    match provider:
+        case AllowedProvider.GOOGLE:
+            return GoogleProvider, GoogleModel
+        case AllowedProvider.OPENAI:
+            return OpenAIProvider, OpenAIChatModel
+        case AllowedProvider.ANTHROPIC:
+            return AnthropicProvider, AnthropicModel
+        case AllowedProvider.OPENROUTER:
+            return OpenRouterProvider, OpenRouterModel
+        case AllowedProvider.GROQ:
+            return GroqProvider, GroqModel
+        case AllowedProvider.MISTRAL:
+            return MistralProvider, MistralModel
+        case _:
+            raise ValueError(f"Unsupported LLM provider '{provider}'.")
 
 
 def _build_provider(provider: AllowedProvider, api_key: str) -> Any:

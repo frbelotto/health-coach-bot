@@ -1,7 +1,5 @@
 """User profile, Coach Style personas, weekly summary schedule, and related text captures."""
 
-from __future__ import annotations
-
 import html
 import logging
 import re
@@ -391,7 +389,8 @@ async def handle_profile_text_capture(
     text: str,
 ) -> bool:
     """Capture custom Coach persona prompt or weekly summary ``HH:MM`` text if active."""
-    assert update.message
+    if update.message is None:
+        return False
     user_id = user.telegram_user_id
 
     custom_states: dict[int, Any] = context.bot_data.get(CUSTOM_PERSONA_STATES_KEY, {})

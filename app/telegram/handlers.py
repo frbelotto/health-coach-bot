@@ -1,7 +1,5 @@
 """Message router for /cancel, free-form text/voice intake, intent routing, and Coach dispatch."""
 
-from __future__ import annotations
-
 import logging
 from datetime import datetime
 

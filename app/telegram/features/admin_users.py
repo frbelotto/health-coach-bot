@@ -1,7 +1,5 @@
 """Admin user-management commands: /invite, /users, and /revoke."""
 
-from __future__ import annotations
-
 import html
 import logging
 from typing import Any

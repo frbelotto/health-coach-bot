@@ -1,7 +1,5 @@
 """Meal drafts, undoable logged entries, coach tips, and periodic cleanup."""
 
-from __future__ import annotations
-
 import json
 from datetime import datetime, timedelta
 from typing import Any
