@@ -31,7 +31,7 @@ from app.telegram.auth import (
     sync_user_commands,
 )
 from app.telegram.concurrency import get_user_locks
-from app.telegram.deps import build_persona_keyboard_rows
+from app.telegram.deps import build_persona_keyboard_rows, resolve_reply_target
 from app.telegram.features.account import build_start_welcome_html
 from app.telegram.features.llm_setup import (
     build_provider_selection_keyboard,
@@ -62,10 +62,7 @@ def _get_chat_type(update: Update) -> str | None:
     chat = getattr(update, "effective_chat", None)
     chat_type = getattr(chat, "type", None) if chat is not None else None
     if chat_type is None:
-        msg = getattr(update, "message", None)
-        if msg is None:
-            query = getattr(update, "callback_query", None)
-            msg = getattr(query, "message", None) if query is not None else None
+        msg = resolve_reply_target(update)
         msg_chat = getattr(msg, "chat", None) if msg is not None else None
         chat_type = getattr(msg_chat, "type", None) if msg_chat is not None else None
     return chat_type if isinstance(chat_type, str) else None

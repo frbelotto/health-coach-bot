@@ -12,12 +12,14 @@ from telegram.error import Forbidden, NetworkError, RetryAfter
 
 from app.db import Database
 from app.i18n.service import I18nService
-from app.telegram.announcements import (
-    broadcast_admin_announcement,
-    dispatch_due_pending_announcements,
+from app.telegram.announcement_schedule import (
     get_announce_queue_status,
     is_within_business_hours,
     next_business_window_utc,
+)
+from app.telegram.announcements import (
+    broadcast_admin_announcement,
+    dispatch_due_pending_announcements,
 )
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.features.admin import build_announce_preview_and_keyboard, cmd_announce
@@ -460,7 +462,7 @@ async def test_announce_length_cap_bad_request_invalid_tz_and_extended_retry_aft
 
 def test_announcements_handle_value_error_from_invalid_zoneinfo() -> None:
     """Timezones triggering ValueError in ZoneInfo return safe defaults instead of raising."""
-    from app.telegram.announcements import _has_valid_timezone
+    from app.telegram.announcement_schedule import _has_valid_timezone
 
     ref_utc = datetime(2026, 12, 14, 14, 0, tzinfo=UTC)
     for bad_tz in ("../UTC", "America/../New_York", "/UTC"):

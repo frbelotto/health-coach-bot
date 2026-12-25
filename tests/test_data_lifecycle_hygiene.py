@@ -19,7 +19,7 @@ from app.telegram.callbacks import handle_callback_query
 from app.telegram.features.meals import handle_photo
 from app.telegram.handlers import handle_text
 from app.telegram.jobs import periodic_cleanup_job
-from app.telegram.retry_queue import RetryQueueService, RetryTask, RetryTaskStatus
+from app.telegram.retry import RetryQueueService, RetryTask, RetryTaskStatus
 from tests.conftest import (
     TEST_FERNET_KEY,
     TEST_LLM_CONFIG,

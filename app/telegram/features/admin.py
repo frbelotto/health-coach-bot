@@ -18,14 +18,14 @@ from app.config import Settings
 from app.db import Database, UserRecord
 from app.i18n.invite_guide import InviteGuideService
 from app.i18n.service import normalize_language_code
-from app.telegram.announcements import (
-    ADMIN_ANNOUNCE_DRAFTS_KEY,
-    ADMIN_ANNOUNCE_MAX_LENGTH,
-    ADMIN_ANNOUNCE_STATES_KEY,
-    AdminAnnouncementDraft,
-    broadcast_admin_announcement,
+from app.telegram.announcement_schedule import (
     classify_announce_recipients,
     get_announce_queue_status,
+)
+from app.telegram.announcements import (
+    ADMIN_ANNOUNCE_MAX_LENGTH,
+    AdminAnnouncementDraft,
+    broadcast_admin_announcement,
 )
 from app.telegram.auth import (
     INVITE_START_PREFIX,
@@ -41,6 +41,8 @@ from app.telegram.messaging import (
     reply_html_safe,
 )
 from app.telegram.state import (
+    ADMIN_ANNOUNCE_DRAFTS_KEY,
+    ADMIN_ANNOUNCE_STATES_KEY,
     ANNOUNCE_STATE_TTL,
     clear_conflicting_text_states,
     get_ephemeral_state,

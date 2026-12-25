@@ -23,7 +23,7 @@ from app.telegram.features.profile import handle_profile_callback
 from app.telegram.messaging import answer_callback_safe, edit_query_message_safe
 
 if TYPE_CHECKING:
-    from app.telegram.retry_queue import RetryQueueService
+    from app.telegram.retry import RetryQueueService
 
 logger = logging.getLogger(__name__)
 

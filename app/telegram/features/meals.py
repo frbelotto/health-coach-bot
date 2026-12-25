@@ -41,15 +41,14 @@ from app.google_health.scoped import (
     ScopedGoogleHealthClient,
 )
 from app.llm_types import UserLLMConfig
-from app.telegram.concurrency import get_user_locks
 from app.telegram.deps import (
     I18nLike,
+    authorized_user_context,
     build_coach_deps,
     effective_chat_id,
     execute_ai_flow,
-    get_authorized_and_i18n,
     get_user_llm_config_or_prompt,
-    refresh_user_and_i18n,
+    refresh_for_retry,
     scope_gh_client,
 )
 from app.telegram.formatters import format_meal_preview, format_post_save_daily_totals
@@ -154,32 +153,6 @@ async def _download_media_bytes(
         logger.warning("Failed to download Telegram media for user=%s: %s", user_id, exc)
         await update.message.reply_text(i18n.msg(error_key))
         return None
-
-
-async def _refresh_for_retry(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    db: Database,
-    user_id: int,
-    user: UserRecord,
-    i18n: I18nLike,
-    llm_config: UserLLMConfig,
-    is_retry: bool,
-) -> tuple[UserRecord, I18nLike, UserLLMConfig] | None:
-    """Re-fetch user, locale view, and BYOK LLM config on background retry runs."""
-    if not is_retry:
-        return user, i18n, llm_config
-    ref = await refresh_user_and_i18n(context, user_id)
-    if ref is None:
-        return None
-    active_user, active_i18n = ref
-    active_llm = await db.get_user_llm_config(user_id)
-    if active_llm is None:
-        await reply_text_for_flow(
-            update, context, active_i18n.msg("llm.not_configured"), is_retry=True
-        )
-        return None
-    return active_user, active_i18n, active_llm
 
 
 async def _build_meal_context(
@@ -369,8 +342,14 @@ async def _refine_existing_draft(
     in_flight = get_in_flight_drafts(context.bot_data)
     in_flight.add(draft_id)
     try:
-        refreshed = await _refresh_for_retry(
-            update, context, db, user.telegram_user_id, user, i18n, llm_config, is_retry
+        refreshed = await refresh_for_retry(
+            update,
+            context,
+            user=user,
+            i18n=i18n,
+            llm_config=llm_config,
+            is_retry=is_retry,
+            db=db,
         )
         if refreshed is None:
             return "draft_inactive"
@@ -444,18 +423,17 @@ async def _refine_existing_draft(
 
 async def cmd_barcode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /barcode by placing the user in a short-lived awaiting-photo state."""
-    auth = await get_authorized_and_i18n(update, context)
-    if auth is None or not update.message or not update.effective_user:
+    if not update.message or not update.effective_user:
         return
-    user_id = update.effective_user.id
     consumption_text = " ".join(context.args).strip() if context.args else ""
-    async with get_user_locks(context.bot_data).acquire(user_id):
-        refreshed = await refresh_user_and_i18n(context, user_id)
-        if refreshed is None:
+    async with authorized_user_context(update, context) as auth:
+        if auth is None:
             return
-        _, i18n = refreshed
+        user, i18n = auth
         pending: dict[int, Any] = context.bot_data.setdefault(BARCODE_PENDING_KEY, {})
-        set_ephemeral_state(pending, user_id, consumption_text, ttl=BARCODE_PENDING_TTL)
+        set_ephemeral_state(
+            pending, user.telegram_user_id, consumption_text, ttl=BARCODE_PENDING_TTL
+        )
     await update.message.reply_text(i18n.msg("barcode.awaiting_photo"))
 
 
@@ -535,8 +513,14 @@ async def _process_barcode_photo(
             return
 
         async def _run_barcode_scaling(is_retry: bool) -> None:
-            ref = await _refresh_for_retry(
-                update, context, db, user_id, user, i18n, llm_config, is_retry
+            ref = await refresh_for_retry(
+                update,
+                context,
+                user=user,
+                i18n=i18n,
+                llm_config=llm_config,
+                is_retry=is_retry,
+                db=db,
             )
             if ref is None:
                 return
@@ -580,16 +564,14 @@ async def _process_barcode_photo(
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle meal photos by optimizing the image in memory and creating a draft."""
     settings: Settings = context.bot_data["settings"]
-    auth = await get_authorized_and_i18n(update, context)
-    if auth is None or not update.message or not update.message.photo or not update.effective_user:
+    if not update.message or not update.message.photo or not update.effective_user:
         return
     db: Database = context.bot_data["db"]
-    user_id = update.effective_user.id
-    async with get_user_locks(context.bot_data).acquire(user_id):
-        refreshed = await refresh_user_and_i18n(context, user_id)
-        if refreshed is None:
+    async with authorized_user_context(update, context) as auth:
+        if auth is None:
             return
-        user, i18n = refreshed
+        user, i18n = auth
+        user_id = user.telegram_user_id
         raw_bytes = await _download_media_bytes(
             update=update,
             context=context,
@@ -630,8 +612,14 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             return
 
         async def _run_photo(is_retry: bool) -> None:
-            ref = await _refresh_for_retry(
-                update, context, db, user_id, user, i18n, llm_config, is_retry
+            ref = await refresh_for_retry(
+                update,
+                context,
+                user=user,
+                i18n=i18n,
+                llm_config=llm_config,
+                is_retry=is_retry,
+                db=db,
             )
             if ref is None:
                 return
@@ -664,20 +652,13 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def handle_image_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle uncompressed image documents when sent for /barcode scanning."""
     settings: Settings = context.bot_data["settings"]
-    auth = await get_authorized_and_i18n(update, context)
-    if (
-        auth is None
-        or not update.message
-        or not update.message.document
-        or not update.effective_user
-    ):
+    if not update.message or not update.message.document or not update.effective_user:
         return
-    user_id = update.effective_user.id
-    async with get_user_locks(context.bot_data).acquire(user_id):
-        refreshed = await refresh_user_and_i18n(context, user_id)
-        if refreshed is None:
+    async with authorized_user_context(update, context) as auth:
+        if auth is None:
             return
-        user, i18n = refreshed
+        user, i18n = auth
+        user_id = user.telegram_user_id
         is_barcode_cmd, caption_text = _extract_barcode_caption(update.message.caption)
         pending_text = _pop_active_barcode_pending(context, user_id)
         if not is_barcode_cmd and pending_text is None:
@@ -759,8 +740,14 @@ async def handle_meal_or_coach_input(
 
     async def _run_routed(is_retry: bool) -> None:
         nonlocal resolved_intent
-        ref = await _refresh_for_retry(
-            update, context, db, user_id, user, i18n, llm_config, is_retry
+        ref = await refresh_for_retry(
+            update,
+            context,
+            user=user,
+            i18n=i18n,
+            llm_config=llm_config,
+            is_retry=is_retry,
+            db=db,
         )
         if ref is None:
             return
@@ -816,18 +803,16 @@ async def handle_meal_or_coach_input(
 async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle voice/audio messages by refining an active draft, logging a meal, or Coach chat."""
     settings: Settings = context.bot_data["settings"]
-    auth = await get_authorized_and_i18n(update, context)
-    if auth is None or not update.message or not update.effective_user:
+    if not update.message or not update.effective_user:
         return
     voice = update.message.voice or update.message.audio
     if not voice:
         return
-    user_id = update.effective_user.id
-    async with get_user_locks(context.bot_data).acquire(user_id):
-        refreshed = await refresh_user_and_i18n(context, user_id)
-        if refreshed is None:
+    async with authorized_user_context(update, context) as auth:
+        if auth is None:
             return
-        user, i18n = refreshed
+        user, i18n = auth
+        user_id = user.telegram_user_id
         audio_bytes = await _download_media_bytes(
             update=update,
             context=context,

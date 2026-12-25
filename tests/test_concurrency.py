@@ -22,7 +22,7 @@ from app.telegram.features.admin import cmd_revoke
 from app.telegram.features.coach import cmd_today
 from app.telegram.features.meals import handle_photo
 from app.telegram.handlers import handle_text
-from app.telegram.retry_queue import RetryQueueService
+from app.telegram.retry import RetryQueueService
 from tests.conftest import (
     TEST_FERNET_KEY,
     TEST_LLM_CONFIG,
@@ -503,3 +503,165 @@ async def test_sqlite_busy_timeout_and_concurrent_multiuser_writes(tmp_path: Pat
         assert profile is not None and profile.goal == f"goal-{uid}"
 
     await asyncio.gather(*(write_user_data(uid) for uid in user_ids))
+
+
+@pytest.mark.asyncio
+async def test_refresh_for_retry_refetches_and_handles_removed_key_or_user(
+    tmp_path: Path,
+) -> None:
+    """refresh_for_retry re-fetches user/i18n/llm and returns None (sending llm.not_configured) when key removed."""
+    from app.llm_types import AllowedProvider, UserLLMConfig
+    from app.telegram.deps import refresh_for_retry
+
+    settings = make_test_settings(
+        tmp_path, database_path=tmp_path / "test.db", i18n_locales_dir=tmp_path / "i18n" / "locales"
+    )
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    await db.save_user_llm_config(100, TEST_LLM_CONFIG)
+    i18n = I18nService(settings.i18n_locales_dir)
+    user = await db.get_user(100)
+    assert user is not None
+    bot = StubBot()
+    ctx = SimpleNamespace(
+        bot=bot,
+        job_queue=None,
+        bot_data={"settings": settings, "db": db, "i18n": i18n},
+    )
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=100),
+        effective_chat=SimpleNamespace(id=100),
+        message=SimpleNamespace(message_id=42, reply_text=AsyncMock()),
+    )
+
+    # is_retry=False passes through original references untouched
+    passthrough = await refresh_for_retry(
+        update,
+        ctx,
+        user=user,
+        i18n=i18n,
+        llm_config=TEST_LLM_CONFIG,
+        is_retry=False,
+    )
+    assert passthrough == (user, i18n, TEST_LLM_CONFIG)
+
+    # Update user timezone and LLM config; is_retry=True must return fresh records
+    await db.update_user_locale(
+        100, language_code="en-US", language_name="English", iana_timezone="America/New_York"
+    )
+    updated_llm = UserLLMConfig.from_preset(
+        AllowedProvider.GOOGLE,
+        "AIzaSyUpdatedKeyForTesting1234567890",
+    )
+    await db.save_user_llm_config(100, updated_llm)
+    refreshed = await refresh_for_retry(
+        update,
+        ctx,
+        user=user,
+        i18n=i18n,
+        llm_config=TEST_LLM_CONFIG,
+        is_retry=True,
+    )
+    assert refreshed is not None
+    active_user, active_i18n, active_llm = refreshed
+    assert active_user.iana_timezone == "America/New_York"
+    assert active_i18n.iana_timezone == "America/New_York"
+    assert active_llm.api_key == updated_llm.api_key
+    assert bot.sent == []
+
+    # Removing the user's BYOK key returns None and notifies llm.not_configured
+    await db.delete_user_llm_config(100)
+    missing_key = await refresh_for_retry(
+        update,
+        ctx,
+        user=user,
+        i18n=i18n,
+        llm_config=TEST_LLM_CONFIG,
+        is_retry=True,
+    )
+    assert missing_key is None
+    assert len(bot.sent) == 1
+    assert bot.sent[0]["chat_id"] == 100
+    assert bot.sent[0]["text"] == active_i18n.msg("llm.not_configured")
+
+    # Deleting the user returns None without sending a message
+    await db.delete_user_completely(100)
+    missing_user = await refresh_for_retry(
+        update,
+        ctx,
+        user=user,
+        i18n=i18n,
+        llm_config=TEST_LLM_CONFIG,
+        is_retry=True,
+    )
+    assert missing_user is None
+    assert len(bot.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_authorized_user_context_locks_and_rechecks_existence(
+    tmp_path: Path,
+) -> None:
+    """authorized_user_context acquires per-user lock and re-checks user existence inside lock."""
+    from app.telegram.deps import authorized_user_context
+
+    settings = make_test_settings(
+        tmp_path, database_path=tmp_path / "test.db", i18n_locales_dir=tmp_path / "i18n" / "locales"
+    )
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    await _add_member(db, 200)
+    i18n = I18nService(settings.i18n_locales_dir)
+    user_locks = UserLockManager()
+    ctx = SimpleNamespace(
+        bot=StubBot(),
+        job_queue=None,
+        bot_data={"settings": settings, "db": db, "i18n": i18n, USER_LOCKS_KEY: user_locks},
+    )
+
+    # Unauthorized user yields None without allocating a lock
+    unauth_update = SimpleNamespace(effective_user=SimpleNamespace(id=999))
+    async with authorized_user_context(unauth_update, ctx) as auth:
+        assert auth is None
+        assert 999 not in user_locks._locks
+
+    # Authorized user holds lock and sees fresh DB state updated while waiting
+    auth_update = SimpleNamespace(effective_user=SimpleNamespace(id=200))
+    entered = asyncio.Event()
+
+    async def enter_context() -> str | None:
+        async with authorized_user_context(auth_update, ctx) as auth:
+            entered.set()
+            assert auth is not None
+            assert 200 in user_locks._locks
+            user, user_i18n = auth
+            assert user.iana_timezone == user_i18n.iana_timezone
+            return user.iana_timezone
+
+    async with user_locks.acquire(200):
+        task = asyncio.create_task(enter_context())
+        await asyncio.sleep(0.02)
+        assert not entered.is_set()
+        await db.update_user_locale(
+            200, language_code="en-US", language_name="English", iana_timezone="Europe/London"
+        )
+    assert await task == "Europe/London"
+    assert len(user_locks._locks) == 0
+
+    # User deleted while waiting for lock yields None
+    entered_deleted = asyncio.Event()
+
+    async def enter_after_delete() -> tuple[Any, Any] | None:
+        async with authorized_user_context(auth_update, ctx) as auth:
+            entered_deleted.set()
+            return auth
+
+    async with user_locks.acquire(200):
+        task_del = asyncio.create_task(enter_after_delete())
+        await asyncio.sleep(0.02)
+        assert not entered_deleted.is_set()
+        await db.delete_user_completely(200)
+    assert await task_del is None
+    assert len(user_locks._locks) == 0

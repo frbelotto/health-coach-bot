@@ -18,7 +18,7 @@ from app.main import _handle_telegram_error, build_telegram_application
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.features.onboarding import handle_onboarding_callback
 from app.telegram.handlers import handle_text
-from app.telegram.retry_queue import RetryQueueService
+from app.telegram.retry import RetryQueueService
 from app.telegram.state import get_or_create_onboarding_state as get_user_onboarding_state
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 

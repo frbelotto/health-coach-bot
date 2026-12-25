@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import TYPE_CHECKING, Any
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING
 
 from telegram import InlineKeyboardButton, Update
 from telegram.error import TelegramError
@@ -19,11 +21,13 @@ from app.google_health.scoped import ScopedGoogleHealthClient
 from app.i18n.service import I18nLike, I18nService, UserI18nView, i18n_for_user
 from app.llm_types import UserLLMConfig
 from app.telegram.auth import get_authorized_user
-from app.telegram.messaging import send_message_safe
+from app.telegram.chunking import resolve_reply_target
+from app.telegram.concurrency import get_user_locks
+from app.telegram.messaging import reply_text_for_flow, send_message_safe
 from app.telegram.progress import ProgressTracker
 
 if TYPE_CHECKING:
-    from app.telegram.retry_queue import RetryOperation, RetryQueueService
+    from app.telegram.retry import RetryOperation, RetryQueueService
 
 logger = logging.getLogger(__name__)
 
@@ -31,16 +35,6 @@ logger = logging.getLogger(__name__)
 def effective_chat_id(update: Update) -> int | None:
     """Return the effective chat ID safely for both real Updates and test stubs."""
     return getattr(getattr(update, "effective_chat", None), "id", None)
-
-
-def resolve_reply_target(update: Update) -> Any:
-    """Return the Telegram message object for either Message or CallbackQuery updates."""
-    if getattr(update, "message", None) is not None:
-        return update.message
-    query = getattr(update, "callback_query", None)
-    if query is not None and getattr(query, "message", None) is not None:
-        return query.message
-    return None
 
 
 async def refresh_user_and_i18n(
@@ -82,6 +76,54 @@ async def get_user_llm_config_or_prompt(
     if llm_config is None and update.message:
         await update.message.reply_text(user_i18n.msg("llm.not_configured"))
     return llm_config
+
+
+async def refresh_for_retry(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    user: UserRecord,
+    i18n: I18nLike,
+    llm_config: UserLLMConfig,
+    is_retry: bool,
+    db: Database | None = None,
+) -> tuple[UserRecord, I18nLike, UserLLMConfig] | None:
+    """Re-fetch user, locale view, and BYOK LLM config on background retry runs."""
+    if not is_retry:
+        return user, i18n, llm_config
+    user_id = user.telegram_user_id
+    ref = await refresh_user_and_i18n(context, user_id)
+    if ref is None:
+        return None
+    active_user, active_i18n = ref
+    resolved_db = db if db is not None else context.bot_data["db"]
+    active_llm = await resolved_db.get_user_llm_config(user_id)
+    if active_llm is None:
+        await reply_text_for_flow(
+            update, context, active_i18n.msg("llm.not_configured"), is_retry=True
+        )
+        return None
+    return active_user, active_i18n, active_llm
+
+
+@asynccontextmanager
+async def authorized_user_context(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> AsyncIterator[tuple[UserRecord, UserI18nView] | None]:
+    """Authorize sender, acquire per-user lock, and re-fetch user/i18n inside the lock.
+
+    Yields ``None`` if the sender is unauthorized or was revoked before lock acquisition.
+    """
+    auth = await get_authorized_and_i18n(update, context)
+    if auth is None:
+        yield None
+        return
+    user, _i18n = auth
+    user_id = user.telegram_user_id
+    async with get_user_locks(context.bot_data).acquire(user_id):
+        refreshed = await refresh_user_and_i18n(context, user_id)
+        yield refreshed
 
 
 def scope_gh_client(

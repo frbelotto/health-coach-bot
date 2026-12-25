@@ -21,7 +21,7 @@ from app.telegram.features.admin import (
     cmd_users,
 )
 from app.telegram.features.onboarding import handle_onboarding_message
-from app.telegram.retry_queue import RetryQueueService
+from app.telegram.retry import RetryQueueService
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 

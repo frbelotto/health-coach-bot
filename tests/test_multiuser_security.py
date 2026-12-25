@@ -973,7 +973,7 @@ async def test_revoke_and_delete_data_cancel_only_target_user_retries(
     """Verify /revoke cancels target's retries without touching admin."""
     from app.ai.errors import ModelUnavailableError
     from app.telegram.features.admin import cmd_revoke
-    from app.telegram.retry_queue import RetryQueueService
+    from app.telegram.retry import RetryQueueService
 
     settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)

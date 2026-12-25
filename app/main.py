@@ -52,7 +52,7 @@ from app.telegram.features.profile import cmd_profile
 from app.telegram.handlers import cmd_cancel, handle_text
 from app.telegram.jobs import register_jobs
 from app.telegram.messaging import send_message_safe
-from app.telegram.retry_queue import RetryQueueService
+from app.telegram.retry import RetryQueueService
 
 logging.basicConfig(
     level=logging.INFO,

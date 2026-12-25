@@ -266,7 +266,7 @@ async def test_cancel_onboarding_custom_sends_welcome_and_profile_clears_danglin
     tmp_path: Path,
 ) -> None:
     """/cancel during onboarding custom style sends /start welcome; /profile and callbacks clear stale states."""
-    from app.telegram.announcements import ADMIN_ANNOUNCE_STATES_KEY
+    from app.telegram.state import ADMIN_ANNOUNCE_STATES_KEY
 
     settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)

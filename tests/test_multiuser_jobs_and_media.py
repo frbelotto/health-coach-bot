@@ -14,7 +14,7 @@ from app.google_health.client import GoogleHealthClient
 from app.i18n.service import I18nService
 from app.llm_types import AllowedProvider, UserLLMConfig
 from app.telegram.jobs import check_oauth_expiry_job, register_jobs, weekly_summary_dispatcher_job
-from app.telegram.retry_queue import RetryQueueService
+from app.telegram.retry import RetryQueueService
 from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
 
@@ -331,7 +331,7 @@ async def test_periodic_cleanup_job_protects_inflight_and_isolates_errors(
 ) -> None:
     """periodic_cleanup_job protects in-flight drafts, isolates errors, and purges TTL state."""
     from app.telegram.jobs import periodic_cleanup_job
-    from app.telegram.retry_queue import RetryTask, RetryTaskStatus
+    from app.telegram.retry import RetryTask, RetryTaskStatus
     from app.telegram.state import (
         IN_FLIGHT_DRAFT_IDS_KEY,
         WEEKLY_TIME_STATES_KEY,

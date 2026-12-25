@@ -36,8 +36,8 @@ from app.db import Database
 from app.google_health.models import MealType
 from app.i18n._common import is_valid_telegram_html as _is_valid_telegram_html
 from app.i18n.service import I18nService, _validate_catalog
+from app.telegram.chunking import html_to_plain_text
 from app.telegram.features.meals import cmd_barcode, handle_image_document, handle_photo
-from app.telegram.messaging import html_to_plain_text
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 

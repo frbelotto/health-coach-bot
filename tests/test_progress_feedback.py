@@ -22,7 +22,7 @@ from app.telegram.features.meals import _process_barcode_photo
 from app.telegram.features.onboarding import resolve_user_i18n
 from app.telegram.messaging import delete_message_safe
 from app.telegram.progress import ProgressTracker, keep_typing
-from app.telegram.retry_queue import RetryQueueService
+from app.telegram.retry import RetryQueueService
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, RecordingBot, make_test_settings
 
 
@@ -373,11 +373,11 @@ async def test_send_and_edit_safe_chunking_independent_fallbacks_and_not_modifie
     """Verify >4096 chunking, independent reply+HTML fallback, and Message-is-not-modified handling."""
     from telegram.error import BadRequest
 
+    from app.telegram.chunking import split_telegram_text
     from app.telegram.messaging import (
         edit_message_safe,
         edit_query_message_safe,
         send_message_safe,
-        split_telegram_text,
     )
 
     long_text = "\n\n".join(["Paragraph " + ("A" * 500) for _ in range(12)])
@@ -431,7 +431,7 @@ async def test_retry_queue_forbidden_purges_and_ephemeral_ttl_helpers(tmp_path: 
     from pydantic_ai.exceptions import ModelUnavailableError
     from telegram.error import Forbidden
 
-    from app.telegram.retry_queue import RetryQueueService
+    from app.telegram.retry import RetryQueueService
     from app.telegram.state import (
         WEEKLY_TIME_STATES_KEY,
         get_ephemeral_state,

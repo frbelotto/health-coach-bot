@@ -44,7 +44,7 @@ from app.telegram.features.coach import cmd_summary
 from app.telegram.features.meals import handle_photo
 from app.telegram.handlers import handle_text
 from app.telegram.jobs import periodic_cleanup_job, weekly_summary_dispatcher_job
-from app.telegram.retry_queue import RetryQueueService, RetryTaskStatus
+from app.telegram.retry import RetryQueueService, RetryTaskStatus
 from tests.conftest import (
     TEST_FERNET_KEY,
     TEST_LLM_CONFIG,
@@ -969,6 +969,7 @@ async def test_job_queue_none_sends_manual_notice_not_scheduled(
 @pytest.mark.asyncio
 async def test_handle_retry_exception_scheduler_error_falls_back_to_manual(
     env_bundle: SimpleNamespace,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Scheduler RuntimeError inside _handle_retry_exception falls back cleanly to AWAITING_MANUAL."""
     rq = RetryQueueService(retry_delays=(120, 300))
@@ -991,22 +992,66 @@ async def test_handle_retry_exception_scheduler_error_falls_back_to_manual(
         def run_once(self, *_args: Any, **_kwargs: Any) -> Any:
             raise RuntimeError("scheduler down")
 
-    await rq.execute_task(
-        task_id,
-        bot=env_bundle.bot,
-        job_queue=BrokenJobQueue(),
-        i18n=env_bundle.i18n,
-        manual_trigger=False,
-    )
+    with caplog.at_level("WARNING", logger="app.telegram.retry.execution"):
+        await rq.execute_task(
+            task_id,
+            bot=env_bundle.bot,
+            job_queue=BrokenJobQueue(),
+            i18n=env_bundle.i18n,
+            manual_trigger=False,
+        )
     assert task.status == RetryTaskStatus.AWAITING_MANUAL
     assert env_bundle.bot.edited_messages[-1]["text"] == expected_manual
+    assert not any("Next in " in rec.message for rec in caplog.records)
 
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="app.telegram.retry.execution"):
+        await rq.execute_task(
+            task_id,
+            bot=env_bundle.bot,
+            job_queue=BrokenJobQueue(),
+            i18n=env_bundle.i18n,
+            manual_trigger=True,
+        )
+    assert task.status == RetryTaskStatus.AWAITING_MANUAL
+    assert env_bundle.bot.edited_messages[-1]["text"] == expected_manual
+    assert not any("re-entered auto-retry" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_weekly_aborted_outcome_does_not_show_resolved_message(
+    env_bundle: SimpleNamespace,
+) -> None:
+    """When a retried weekly summary returns 'weekly_aborted', show already_finished instead of resolved."""
+    rq = RetryQueueService(retry_delays=(120,))
+    calls = 0
+
+    async def op(is_retry: bool) -> str | None:
+        nonlocal calls
+        calls += 1
+        if not is_retry:
+            raise ModelUnavailableError("m", "503")
+        return "weekly_aborted"
+
+    await rq.run_with_retry(
+        operation=op,
+        bot=env_bundle.bot,
+        job_queue=env_bundle.job_queue,
+        i18n=env_bundle.i18n,
+        telegram_user_id=555,
+        chat_id=555,
+        task_label="weekly_summary",
+    )
+    task_id = next(iter(rq._tasks))  # noqa: SLF001
     await rq.execute_task(
         task_id,
         bot=env_bundle.bot,
-        job_queue=BrokenJobQueue(),
+        job_queue=env_bundle.job_queue,
         i18n=env_bundle.i18n,
         manual_trigger=True,
     )
-    assert task.status == RetryTaskStatus.AWAITING_MANUAL
-    assert env_bundle.bot.edited_messages[-1]["text"] == expected_manual
+    assert calls == 2
+    assert rq.get_task(task_id) is None
+    assert env_bundle.bot.edited_messages[-1]["text"] == env_bundle.i18n.msg(
+        "ai_retry.already_finished"
+    )

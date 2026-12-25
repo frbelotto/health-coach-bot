@@ -14,15 +14,15 @@ from app.db import Database, UserRecord
 from app.google_health.client import GoogleHealthClient
 from app.google_health.queries import get_daily_summary, get_health_range_summary
 from app.google_health.scoped import GoogleHealthAPIError, GoogleHealthAuthError
-from app.telegram.concurrency import get_user_locks
 from app.telegram.deps import (
     I18nLike,
+    authorized_user_context,
     build_coach_deps,
     effective_chat_id,
     execute_ai_flow,
     get_authorized_and_i18n,
     get_user_llm_config_or_prompt,
-    refresh_user_and_i18n,
+    refresh_for_retry,
     scope_gh_client,
 )
 from app.telegram.formatters import format_daily_summary
@@ -94,34 +94,31 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /summary by pre-fetching 7-day Google Health data and running a single Coach request."""
-    auth = await get_authorized_and_i18n(update, context)
-    if auth is None or not update.message or not update.effective_user:
+    if not update.message or not update.effective_user:
         return
-    user, i18n = auth
-    user_id = user.telegram_user_id
-    async with get_user_locks(context.bot_data).acquire(user_id):
-        refreshed = await refresh_user_and_i18n(context, user_id)
-        if refreshed is None:
+    async with authorized_user_context(update, context) as auth:
+        if auth is None:
             return
-        user, i18n = refreshed
+        user, i18n = auth
+        user_id = user.telegram_user_id
         db: Database = context.bot_data["db"]
         llm_config = await get_user_llm_config_or_prompt(update, context, user_id, i18n)
         if llm_config is None:
             return
 
         async def _run_summary(is_retry: bool) -> None:
-            active_user, active_i18n, active_llm = user, i18n, llm_config
-            if is_retry:
-                ref = await refresh_user_and_i18n(context, user_id)
-                if ref is None:
-                    return
-                active_user, active_i18n = ref
-                active_llm = await db.get_user_llm_config(user_id)
-                if active_llm is None:
-                    await reply_text_for_flow(
-                        update, context, active_i18n.msg("llm.not_configured"), is_retry=True
-                    )
-                    return
+            ref = await refresh_for_retry(
+                update,
+                context,
+                user=user,
+                i18n=i18n,
+                llm_config=llm_config,
+                is_retry=is_retry,
+                db=db,
+            )
+            if ref is None:
+                return
+            active_user, active_i18n, active_llm = ref
             text, auth_exc = await fetch_and_generate_weekly_summary(
                 context=context,
                 user=active_user,
@@ -169,18 +166,18 @@ async def handle_strategy_callback(
         return
 
     async def _run_strategy(is_retry: bool) -> None:
-        cur_user, cur_i18n, cur_llm = active_user, i18n, llm_config
-        if is_retry:
-            ref = await refresh_user_and_i18n(context, user_id)
-            if ref is None:
-                return
-            cur_user, cur_i18n = ref
-            cur_llm = await db.get_user_llm_config(user_id)
-            if cur_llm is None:
-                await reply_text_for_flow(
-                    update, context, cur_i18n.msg("llm.not_configured"), is_retry=True
-                )
-                return
+        ref = await refresh_for_retry(
+            update,
+            context,
+            user=active_user,
+            i18n=i18n,
+            llm_config=llm_config,
+            is_retry=is_retry,
+            db=db,
+        )
+        if ref is None:
+            return
+        cur_user, cur_i18n, cur_llm = ref
         deps = build_coach_deps(context, cur_user, cur_llm, cur_i18n)
         reply = await run_strategy_reality_check(deps)
         await reply_text_for_flow(update, context, reply, is_retry=is_retry)

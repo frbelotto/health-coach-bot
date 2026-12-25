@@ -26,7 +26,7 @@ from app.telegram.messaging import (
     parse_retry_after_seconds,
     send_message_safe,
 )
-from app.telegram.retry_queue import RetryQueueService
+from app.telegram.retry import RetryQueueService
 from app.telegram.state import IN_FLIGHT_DRAFT_IDS_KEY, purge_expired_ephemeral_states
 
 logger = logging.getLogger(__name__)
@@ -206,7 +206,7 @@ async def _dispatch_weekly_summary_for_user(
             )
             await _mark_done()
 
-        async def _run_weekly_summary(is_retry: bool) -> None:
+        async def _run_weekly_summary(is_retry: bool) -> str | None:
             active_user = user
             active_i18n = user_i18n
             active_llm = llm_config
@@ -215,14 +215,14 @@ async def _dispatch_weekly_summary_for_user(
                 refreshed_user = await db.get_user(uid)
                 if refreshed_user is None or not refreshed_user.weekly_summary_enabled:
                     await _mark_done()
-                    return
+                    return "weekly_aborted"
                 active_user = refreshed_user
                 active_i18n = i18n_for_user(i18n, active_user)
                 refreshed_llm = await db.get_user_llm_config(uid)
                 refreshed_tokens = await db.get_oauth_tokens(uid)
                 if refreshed_llm is None or refreshed_tokens is None:
                     await _mark_done()
-                    return
+                    return "weekly_aborted"
                 active_llm = refreshed_llm
 
             summary_text, auth_exc = await fetch_and_generate_weekly_summary(
@@ -235,7 +235,7 @@ async def _dispatch_weekly_summary_for_user(
             if auth_exc is not None:
                 await _send_error_safe(f"🔐 {active_i18n.msg(f'auth_errors.{auth_exc.error_key}')}")
                 await _mark_done()
-                return
+                return None
             assert summary_text is not None
             try:
                 sent = await send_message_safe(
@@ -249,9 +249,10 @@ async def _dispatch_weekly_summary_for_user(
                     active_user.telegram_user_id,
                 )
                 await _mark_done()
-                return
+                return None
             if sent is not None:
                 await _mark_done()
+            return None
 
         retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
         try:

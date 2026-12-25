@@ -13,12 +13,10 @@ from telegram.ext import ContextTypes
 from app.ai.personas import CoachBehaviorConfig, CoachPersona
 from app.db import Database, UserRecord
 from app.llm_types import MAX_CUSTOM_PERSONA_CHARS, PROVIDER_PRESETS
-from app.telegram.concurrency import get_user_locks
 from app.telegram.deps import (
     I18nLike,
+    authorized_user_context,
     build_persona_keyboard_rows,
-    get_authorized_and_i18n,
-    refresh_user_and_i18n,
 )
 from app.telegram.features.account import build_start_welcome_html
 from app.telegram.features.coach import handle_strategy_callback
@@ -149,17 +147,14 @@ async def render_profile_message(
 
 async def cmd_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /profile deterministically to display/clear the user's profile and settings."""
-    auth = await get_authorized_and_i18n(update, context)
-    if auth is None or not update.message or not update.effective_user:
+    if not update.message or not update.effective_user:
         return
     db: Database = context.bot_data["db"]
-    user_id = update.effective_user.id
-
-    async with get_user_locks(context.bot_data).acquire(user_id):
-        refreshed = await refresh_user_and_i18n(context, user_id)
-        if refreshed is None:
+    async with authorized_user_context(update, context) as auth:
+        if auth is None:
             return
-        user, i18n = refreshed
+        user, i18n = auth
+        user_id = user.telegram_user_id
         clear_conflicting_text_states(context.bot_data, user_id)
 
         if context.args and context.args[0].lower() in ("clear", "reset"):

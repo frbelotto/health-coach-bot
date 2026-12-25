@@ -25,7 +25,7 @@ from app.llm_types import AllowedProvider
 
 if TYPE_CHECKING:
     from app.db import Database
-    from app.telegram.retry_queue import RetryQueueService
+    from app.telegram.retry import RetryQueueService
 
 logger = logging.getLogger(__name__)
 

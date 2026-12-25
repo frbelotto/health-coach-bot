@@ -7,8 +7,7 @@ from telegram.ext import ContextTypes
 
 from app.config import Settings
 from app.db import Database
-from app.telegram.concurrency import get_user_locks
-from app.telegram.deps import get_authorized_and_i18n, refresh_user_and_i18n
+from app.telegram.deps import authorized_user_context
 from app.telegram.features.account import build_start_welcome_html
 from app.telegram.features.admin import handle_announce_text_capture
 from app.telegram.features.meals import handle_meal_or_coach_input
@@ -19,17 +18,13 @@ from app.telegram.state import cancel_active_user_state
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Cancel any active ephemeral text-input setup flow for the authenticated user."""
-    auth = await get_authorized_and_i18n(update, context)
-    if auth is None or not update.message:
+    if not update.message:
         return
-    user, _i18n = auth
-    uid = user.telegram_user_id
-
-    async with get_user_locks(context.bot_data).acquire(uid):
-        refreshed = await refresh_user_and_i18n(context, uid)
-        if refreshed is None:
+    async with authorized_user_context(update, context) as auth:
+        if auth is None:
             return
-        user, i18n = refreshed
+        user, i18n = auth
+        uid = user.telegram_user_id
         cancelled = cancel_active_user_state(context.bot_data, uid)
         if not cancelled:
             await update.message.reply_text(i18n.msg("cancel.nothing_active"))
@@ -55,20 +50,17 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Route free-form text messages to active capture flows, draft refinement, or Coach chat."""
     settings: Settings = context.bot_data["settings"]
-    auth = await get_authorized_and_i18n(update, context)
-    if auth is None or not update.message or not update.message.text or not update.effective_user:
+    if not update.message or not update.message.text or not update.effective_user:
         return
 
     text = update.message.text.strip()
     if not text:
         return
 
-    user_id = update.effective_user.id
-    async with get_user_locks(context.bot_data).acquire(user_id):
-        refreshed = await refresh_user_and_i18n(context, user_id)
-        if refreshed is None:
+    async with authorized_user_context(update, context) as auth:
+        if auth is None:
             return
-        user, i18n = refreshed
+        user, i18n = auth
         db: Database = context.bot_data["db"]
 
         if await handle_announce_text_capture(

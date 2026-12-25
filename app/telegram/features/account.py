@@ -13,8 +13,7 @@ from app.config import Settings
 from app.db import Database, UserRecord
 from app.google_health.oauth import build_authorization_url, revoke_google_token
 from app.telegram.auth import extract_invite_token, handle_invite_redemption
-from app.telegram.concurrency import get_user_locks
-from app.telegram.deps import I18nLike, get_authorized_and_i18n, refresh_user_and_i18n
+from app.telegram.deps import I18nLike, authorized_user_context, get_authorized_and_i18n
 from app.telegram.messaging import edit_query_message_safe
 from app.telegram.state import purge_user_runtime_and_external_state
 
@@ -85,16 +84,13 @@ async def cmd_auth(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_disconnect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /disconnect by revoking and deleting the user's Google Health OAuth tokens."""
-    auth = await get_authorized_and_i18n(update, context)
-    if auth is None or not update.message:
+    if not update.message:
         return
-    user, _i18n = auth
     db: Database = context.bot_data["db"]
-    async with get_user_locks(context.bot_data).acquire(user.telegram_user_id):
-        refreshed = await refresh_user_and_i18n(context, user.telegram_user_id)
-        if refreshed is None:
+    async with authorized_user_context(update, context) as auth:
+        if auth is None:
             return
-        user, i18n = refreshed
+        user, i18n = auth
         tokens = await db.get_oauth_tokens(user.telegram_user_id)
         if tokens is None:
             await update.message.reply_text(i18n.msg("disconnect.not_connected"))
