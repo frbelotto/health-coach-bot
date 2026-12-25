@@ -30,8 +30,8 @@ from app.ai.prompts import build_analyzer_system_prompt, build_coach_system_prom
 from app.db import Database
 from app.i18n.service import I18nService
 from app.telegram.callbacks import handle_callback_query
-from app.telegram.features.admin import cmd_revoke
-from app.telegram.features.onboarding import resolve_user_i18n
+from app.telegram.features.admin_users import cmd_revoke
+from app.telegram.features.onboarding_gate import resolve_user_i18n
 from app.telegram.features.profile import cmd_profile
 from app.telegram.handlers import cmd_cancel, handle_text
 from app.telegram.state import CUSTOM_PERSONA_STATES_KEY

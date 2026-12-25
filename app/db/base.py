@@ -19,8 +19,8 @@ from app.db.models import (
     OAuthTokenRecord,
     UserProfileRecord,
     UserRecord,
-    _parse_iso,
-    _utc_now,
+    parse_iso,
+    utc_now,
 )
 from app.db.schema import init_schema_and_verify_key
 from app.fs_utils import restrict_path_permissions
@@ -97,12 +97,12 @@ class DatabaseBase(FernetCryptoMixin):
                 if row["last_weekly_summary_key"] is not None
                 else None
             ),
-            privacy_accepted_at=_parse_iso(
+            privacy_accepted_at=parse_iso(
                 str(row["privacy_accepted_at"]) if row["privacy_accepted_at"] else None
             ),
-            created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
-            updated_at=_parse_iso(str(row["updated_at"])) or _utc_now(),
-            last_announced_at=_parse_iso(
+            created_at=parse_iso(str(row["created_at"])) or utc_now(),
+            updated_at=parse_iso(str(row["updated_at"])) or utc_now(),
+            last_announced_at=parse_iso(
                 str(row["last_announced_at"]) if row["last_announced_at"] else None
             ),
             coach_persona=str(row["coach_persona"] or "gentle_nutritionist"),
@@ -116,10 +116,10 @@ class DatabaseBase(FernetCryptoMixin):
             token_hash=str(row["token_hash"]),
             created_by=int(row["created_by"]),
             label=self._decrypt(str(row["label"] or "")),
-            expires_at=_parse_iso(str(row["expires_at"])) or _utc_now(),
+            expires_at=parse_iso(str(row["expires_at"])) or utc_now(),
             used_by=int(row["used_by"]) if row["used_by"] is not None else None,
-            used_at=_parse_iso(str(row["used_at"]) if row["used_at"] else None),
-            created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
+            used_at=parse_iso(str(row["used_at"]) if row["used_at"] else None),
+            created_at=parse_iso(str(row["created_at"])) or utc_now(),
         )
 
     def _row_to_oauth_record(self, row: aiosqlite.Row, *, prefix: str = "") -> OAuthTokenRecord:
@@ -127,8 +127,8 @@ class DatabaseBase(FernetCryptoMixin):
             telegram_user_id=int(row[f"{prefix}telegram_user_id"]),
             access_token=self._decrypt(str(row[f"{prefix}access_token"])),
             refresh_token=self._decrypt(str(row[f"{prefix}refresh_token"])),
-            expires_at=_parse_iso(str(row[f"{prefix}expires_at"])) or _utc_now(),
-            refresh_issued_at=_parse_iso(str(row[f"{prefix}refresh_issued_at"])) or _utc_now(),
+            expires_at=parse_iso(str(row[f"{prefix}expires_at"])) or utc_now(),
+            refresh_issued_at=parse_iso(str(row[f"{prefix}refresh_issued_at"])) or utc_now(),
             scope=str(row[f"{prefix}scope"]),
             expiry_alert_sent=bool(row[f"{prefix}expiry_alert_sent"]),
         )
@@ -149,9 +149,9 @@ class DatabaseBase(FernetCryptoMixin):
                 if row["message_history_json"]
                 else None
             ),
-            created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
-            updated_at=_parse_iso(str(row["updated_at"])) or _utc_now(),
-            expires_at=_parse_iso(str(row["expires_at"])) or _utc_now(),
+            created_at=parse_iso(str(row["created_at"])) or utc_now(),
+            updated_at=parse_iso(str(row["updated_at"])) or utc_now(),
+            expires_at=parse_iso(str(row["expires_at"])) or utc_now(),
         )
 
     def _row_to_logged_entry(self, row: aiosqlite.Row) -> LoggedEntryRecord:
@@ -162,7 +162,7 @@ class DatabaseBase(FernetCryptoMixin):
             data_type=str(row["data_type"]),
             resource_names=self._decrypt_json_list(row["resource_names_json"]),
             summary_text=self._decrypt(str(row["summary_text"] or "")),
-            created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
+            created_at=parse_iso(str(row["created_at"])) or utc_now(),
             coach_tip=self._decrypt(str(row["coach_tip"] or "")),
             meal_type=str(row["meal_type"] or ""),
         )
@@ -174,7 +174,7 @@ class DatabaseBase(FernetCryptoMixin):
             dietary_preferences=self._decrypt(str(row["dietary_preferences"] or "")),
             restrictions=self._decrypt(str(row["restrictions"] or "")),
             notes=self._decrypt(str(row["notes"] or "")),
-            updated_at=_parse_iso(str(row["updated_at"])) or _utc_now(),
+            updated_at=parse_iso(str(row["updated_at"])) or utc_now(),
             routine_and_training=self._decrypt(str(row["routine_and_training"] or "")),
             active_plan=self._decrypt(str(row["active_plan"] or "")),
         )

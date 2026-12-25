@@ -6,7 +6,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.db.base import DatabaseBase
-from app.db.models import UserRecord, _iso, _utc_now
+from app.db.models import UserRecord, iso, utc_now
 
 
 class UsersMixin(DatabaseBase):
@@ -20,7 +20,7 @@ class UsersMixin(DatabaseBase):
         display_name: str | None = None,
     ) -> UserRecord:
         """Idempotently bootstrap or promote the configured administrator account."""
-        now = _iso(_utc_now())
+        now = iso(utc_now())
         enc_username = self._encrypt_optional(username)
         enc_display_name = self._encrypt_optional(display_name)
         async with self._connect() as conn:
@@ -109,7 +109,7 @@ class UsersMixin(DatabaseBase):
                 (
                     self._encrypt_optional(username),
                     self._encrypt_optional(display_name),
-                    _iso(_utc_now()),
+                    iso(utc_now()),
                     telegram_user_id,
                 ),
             )
@@ -128,7 +128,7 @@ class UsersMixin(DatabaseBase):
 
     async def reset_user_personal_data(self, telegram_user_id: int) -> None:
         """Purge personal data atomically for an account while preserving role."""
-        now = _iso(_utc_now())
+        now = iso(utc_now())
         async with self._connect() as conn:
             await conn.execute("BEGIN IMMEDIATE")
 
@@ -181,7 +181,7 @@ class UsersMixin(DatabaseBase):
     ) -> UserRecord:
         """Persist a user's preferred language and validated IANA timezone."""
         ZoneInfo(iana_timezone)
-        now = _iso(_utc_now())
+        now = iso(utc_now())
         async with self._connect() as conn:
             await conn.execute(
                 """
@@ -212,7 +212,7 @@ class UsersMixin(DatabaseBase):
 
     async def mark_weekly_summary_sent(self, telegram_user_id: int, week_key: str) -> None:
         """Record the ISO week key after successful or terminal weekly summary delivery."""
-        now = _iso(_utc_now())
+        now = iso(utc_now())
         async with self._connect() as conn:
             await conn.execute(
                 """
@@ -236,7 +236,7 @@ class UsersMixin(DatabaseBase):
     ) -> UserRecord:
         """Update per-user weekly summary toggle and/or custom local day and time."""
         fields: list[str] = ["updated_at = ?"]
-        values: list[Any] = [_iso(_utc_now())]
+        values: list[Any] = [iso(utc_now())]
 
         if enabled is not None:
             fields.append("weekly_summary_enabled = ?")
@@ -273,7 +273,7 @@ class UsersMixin(DatabaseBase):
 
     async def mark_privacy_accepted(self, telegram_user_id: int) -> UserRecord:
         """Record explicit user acceptance of the privacy and non-medical notice."""
-        now = _iso(_utc_now())
+        now = iso(utc_now())
         async with self._connect() as conn:
             cur = await conn.execute(
                 """

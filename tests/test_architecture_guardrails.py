@@ -114,3 +114,84 @@ def test_invite_guide_has_no_private_imports_from_i18n_service() -> None:
                 if alias.name.startswith("_"):
                     bad_imports.append(alias.name)
     assert not bad_imports, f"Private imports from app.i18n.service: {bad_imports}"
+
+
+def _collect_all_imports(path: Path) -> set[str]:
+    """Collect all imported module names (top-level, local, and TYPE_CHECKING)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                modules.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            modules.add(node.module)
+    return modules
+
+
+def _matches_prefix(module: str, prefix: str) -> bool:
+    return module == prefix or module.startswith(f"{prefix}.")
+
+
+def test_six_layer_import_boundaries() -> None:
+    """Enforce the 6-layer DAG import boundaries across `app/`."""
+    rules: list[tuple[tuple[str, ...], set[str]]] = [
+        (("app.db",), {"pydantic_ai", "app.ai", "app.i18n", "app.barcode", "app.telegram"}),
+        (("app.google_health",), {"app.ai", "app.i18n", "app.barcode", "app.telegram"}),
+        (("app.ai",), {"app.i18n", "app.barcode", "app.telegram"}),
+        (("app.barcode.decoder", "app.barcode.client"), {"app.ai", "app.i18n", "app.telegram"}),
+        (("app.barcode.adapter",), {"app.telegram"}),
+    ]
+    violations: list[str] = []
+    for py_file in sorted(APP_ROOT.rglob("*.py")):
+        mod = _module_name_for(py_file)
+        imports = _collect_all_imports(py_file)
+        for src_prefixes, forbidden in rules:
+            if not any(_matches_prefix(mod, src) for src in src_prefixes):
+                continue
+            for imp in sorted(imports):
+                for bad in sorted(forbidden):
+                    if _matches_prefix(imp, bad):
+                        violations.append(f"{mod} imports forbidden {imp} (rule: {bad})")
+    assert not violations, "Six-layer import boundary violations:\n" + "\n".join(violations)
+
+
+def test_no_private_cross_module_imports() -> None:
+    """Forbid `from app.x import _y` across modules (allowing `app.i18n._common` inside `app.i18n.*`)."""
+    violations: list[str] = []
+    for py_file in sorted(APP_ROOT.rglob("*.py")):
+        mod = _module_name_for(py_file)
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom) or not node.module:
+                continue
+            if node.level > 0:
+                package_parts = (
+                    mod.split(".")[:-1] if py_file.name != "__init__.py" else mod.split(".")
+                )
+                base_parts = package_parts[: len(package_parts) - (node.level - 1)]
+                target = ".".join([*base_parts, node.module])
+            else:
+                target = node.module
+            if not _matches_prefix(target, "app"):
+                continue
+            if target == "app.i18n._common" and _matches_prefix(mod, "app.i18n"):
+                continue
+            for alias in node.names:
+                if alias.name.startswith("_") and not (
+                    alias.name.startswith("__") and alias.name.endswith("__")
+                ):
+                    violations.append(f"{mod}: from {target} import {alias.name}")
+    assert not violations, "Private cross-module imports found:\n" + "\n".join(violations)
+
+
+def test_all_app_modules_within_max_loc() -> None:
+    """Every Python file under `app/` must stay strictly <= 450 LOC."""
+    max_loc = 450
+    oversized: list[str] = []
+    for py_file in sorted(APP_ROOT.rglob("*.py")):
+        line_count = len(py_file.read_text(encoding="utf-8").splitlines())
+        if line_count > max_loc:
+            rel = py_file.relative_to(APP_ROOT.parent)
+            oversized.append(f"{rel}: {line_count} LOC (max {max_loc})")
+    assert not oversized, "Oversized modules under app/:\n" + "\n".join(oversized)

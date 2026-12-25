@@ -15,9 +15,9 @@ from app.db.models import (
     LoggedEntryRecord,
     MealDraftRecord,
     RecentCoachTip,
-    _iso,
-    _parse_iso,
-    _utc_now,
+    iso,
+    parse_iso,
+    utc_now,
 )
 
 
@@ -35,7 +35,7 @@ class MealsMixin(DatabaseBase):
         ttl_minutes: int = 30,
         expire_previous: bool = True,
     ) -> MealDraftRecord:
-        now = _utc_now()
+        now = utc_now()
         expires_at = now + timedelta(minutes=ttl_minutes)
         async with self._connect() as conn:
             if expire_previous:
@@ -45,7 +45,7 @@ class MealsMixin(DatabaseBase):
                     SET status = 'expired', updated_at = ?
                     WHERE telegram_user_id = ? AND status = 'active'
                     """,
-                    (_iso(now), telegram_user_id),
+                    (iso(now), telegram_user_id),
                 )
             cur = await conn.execute(
                 """
@@ -61,9 +61,9 @@ class MealsMixin(DatabaseBase):
                     granularity_mode,
                     self._encrypt(draft_json),
                     self._encrypt_optional(message_history_json),
-                    _iso(now),
-                    _iso(now),
-                    _iso(expires_at),
+                    iso(now),
+                    iso(now),
+                    iso(expires_at),
                 ),
             )
             draft_id = int(cur.lastrowid)
@@ -81,7 +81,7 @@ class MealsMixin(DatabaseBase):
             return self._row_to_draft(row) if row else None
 
     async def get_active_meal_draft(self, telegram_user_id: int) -> MealDraftRecord | None:
-        now = _iso(_utc_now())
+        now = iso(utc_now())
         async with self._connect() as conn:
             cur = await conn.execute(
                 """
@@ -106,8 +106,8 @@ class MealsMixin(DatabaseBase):
         ttl_minutes: int | None = None,
     ) -> None:
         fields: list[str] = ["updated_at = ?"]
-        now = _utc_now()
-        values: list[Any] = [_iso(now)]
+        now = utc_now()
+        values: list[Any] = [iso(now)]
 
         if preview_message_id is not None:
             fields.append("preview_message_id = ?")
@@ -126,7 +126,7 @@ class MealsMixin(DatabaseBase):
             values.append(self._encrypt(message_history_json))
         if ttl_minutes is not None:
             fields.append("expires_at = ?")
-            values.append(_iso(now + timedelta(minutes=ttl_minutes)))
+            values.append(iso(now + timedelta(minutes=ttl_minutes)))
 
         values.append(draft_id)
         sql = f"UPDATE meal_drafts SET {', '.join(fields)} WHERE id = ?"
@@ -174,7 +174,7 @@ class MealsMixin(DatabaseBase):
         now_dt: datetime,
         retention_days: int,
     ) -> int:
-        cutoff = _iso(now_dt - timedelta(days=max(retention_days, 1)))
+        cutoff = iso(now_dt - timedelta(days=max(retention_days, 1)))
         cur = await conn.execute(
             "DELETE FROM logged_entries WHERE created_at <= ?",
             (cutoff,),
@@ -188,7 +188,7 @@ class MealsMixin(DatabaseBase):
         now_dt: datetime,
         retention_days: int = INVITE_TOKEN_PURGE_DAYS,
     ) -> int:
-        cutoff = _iso(now_dt - timedelta(days=max(retention_days, 1)))
+        cutoff = iso(now_dt - timedelta(days=max(retention_days, 1)))
         cur = await conn.execute(
             """
             DELETE FROM invite_tokens
@@ -219,8 +219,8 @@ class MealsMixin(DatabaseBase):
         invite_retention_days: int = INVITE_TOKEN_PURGE_DAYS,
     ) -> CleanupStats:
         """Purge expired/finalized drafts, stale undo entries, old invites, and expired OAuth states."""
-        now_dt = _utc_now()
-        now_iso = _iso(now_dt)
+        now_dt = utc_now()
+        now_iso = iso(now_dt)
         async with self._connect() as conn:
             await conn.execute("BEGIN IMMEDIATE")
             deleted_drafts = await self._purge_meal_drafts_in_conn(
@@ -242,7 +242,7 @@ class MealsMixin(DatabaseBase):
                 conn,
                 now_iso=now_iso,
             )
-            stale_announce_cutoff = _iso(now_dt - timedelta(days=7))
+            stale_announce_cutoff = iso(now_dt - timedelta(days=7))
             cur = await conn.execute(
                 "DELETE FROM pending_announcements WHERE created_at <= ?",
                 (stale_announce_cutoff,),
@@ -268,7 +268,7 @@ class MealsMixin(DatabaseBase):
         coach_tip: str = "",
         meal_type: str = "",
     ) -> LoggedEntryRecord:
-        now = _utc_now()
+        now = utc_now()
         clean_tip = coach_tip.strip()
         clean_meal_type = meal_type.strip()
         async with self._connect() as conn:
@@ -286,7 +286,7 @@ class MealsMixin(DatabaseBase):
                     data_type,
                     self._encrypt(json.dumps(resource_names)),
                     self._encrypt(summary_text),
-                    _iso(now),
+                    iso(now),
                     self._encrypt(clean_tip),
                     clean_meal_type,
                 ),
@@ -313,7 +313,7 @@ class MealsMixin(DatabaseBase):
         within_days: int = 7,
     ) -> list[RecentCoachTip]:
         """Return recent non-empty meal coach tips for short-term accountability memory."""
-        cutoff = _iso(_utc_now() - timedelta(days=max(within_days, 1)))
+        cutoff = iso(utc_now() - timedelta(days=max(within_days, 1)))
         max_rows = max(limit, 1)
         async with self._connect() as conn:
             cur = await conn.execute(
@@ -338,7 +338,7 @@ class MealsMixin(DatabaseBase):
                 continue
             tips.append(
                 RecentCoachTip(
-                    created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
+                    created_at=parse_iso(str(row["created_at"])) or utc_now(),
                     summary_text=self._decrypt(str(row["summary_text"] or "")),
                     meal_type=str(row["meal_type"] or ""),
                     coach_tip=tip_text,

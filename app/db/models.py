@@ -8,18 +8,18 @@ from datetime import UTC, datetime
 INVITE_TOKEN_PURGE_DAYS = 30
 SQLITE_BUSY_TIMEOUT_MS = 5000
 _SQLITE_DELETE_CHUNK_SIZE = 500
-_UNSET = object()
+UNSET = object()
 
 
-def _utc_now() -> datetime:
+def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-def _iso(dt: datetime) -> str:
+def iso(dt: datetime) -> str:
     return dt.astimezone(UTC).isoformat()
 
 
-def _parse_iso(value: str | None) -> datetime | None:
+def parse_iso(value: str | None) -> datetime | None:
     if not value:
         return None
     dt = datetime.fromisoformat(value)

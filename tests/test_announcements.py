@@ -22,7 +22,7 @@ from app.telegram.announcements import (
     dispatch_due_pending_announcements,
 )
 from app.telegram.callbacks import handle_callback_query
-from app.telegram.features.admin import build_announce_preview_and_keyboard, cmd_announce
+from app.telegram.features.admin_announce import build_announce_preview_and_keyboard, cmd_announce
 from app.telegram.handlers import handle_text
 from app.telegram.jobs import pending_announcement_dispatcher_job
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
@@ -401,7 +401,7 @@ async def test_announce_length_cap_bad_request_invalid_tz_and_extended_retry_aft
     from telegram.error import BadRequest, RetryAfter
 
     from app.telegram.announcements import ADMIN_ANNOUNCE_MAX_LENGTH
-    from app.telegram.features.admin import build_announce_preview_and_keyboard
+    from app.telegram.features.admin_announce import build_announce_preview_and_keyboard
 
     settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
@@ -462,10 +462,10 @@ async def test_announce_length_cap_bad_request_invalid_tz_and_extended_retry_aft
 
 def test_announcements_handle_value_error_from_invalid_zoneinfo() -> None:
     """Timezones triggering ValueError in ZoneInfo return safe defaults instead of raising."""
-    from app.telegram.announcement_schedule import _has_valid_timezone
+    from app.telegram.announcement_schedule import has_valid_timezone
 
     ref_utc = datetime(2026, 12, 14, 14, 0, tzinfo=UTC)
     for bad_tz in ("../UTC", "America/../New_York", "/UTC"):
         assert is_within_business_hours(bad_tz, now_utc=ref_utc) is False
         assert next_business_window_utc(bad_tz, now_utc=ref_utc) == ref_utc
-        assert _has_valid_timezone(bad_tz) is False
+        assert has_valid_timezone(bad_tz) is False

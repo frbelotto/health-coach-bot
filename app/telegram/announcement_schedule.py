@@ -91,7 +91,7 @@ def next_business_window_utc(
     return local_open.astimezone(UTC)
 
 
-def _has_valid_timezone(iana_timezone: str | None) -> bool:
+def has_valid_timezone(iana_timezone: str | None) -> bool:
     """Return True when ``iana_timezone`` resolves to a valid ZoneInfo."""
     if not iana_timezone:
         return False
@@ -129,7 +129,7 @@ async def classify_announce_recipients(
             user.last_announced_at is not None and user.last_announced_at > cutoff
         ):
             skipped_cooldown.append(user)
-        elif not _has_valid_timezone(user.iana_timezone):
+        elif not has_valid_timezone(user.iana_timezone):
             logger.warning(
                 "Skipping announcement recipient user=%s with invalid timezone %r.",
                 user.telegram_user_id,

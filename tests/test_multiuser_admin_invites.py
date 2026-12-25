@@ -15,12 +15,12 @@ from app.i18n.invite_guide import InviteGuideService
 from app.i18n.service import I18nService
 from app.telegram.auth import extract_invite_token, sync_user_commands
 from app.telegram.features.account import cmd_start
-from app.telegram.features.admin import (
+from app.telegram.features.admin_users import (
     cmd_invite,
     cmd_revoke,
     cmd_users,
 )
-from app.telegram.features.onboarding import handle_onboarding_message
+from app.telegram.features.onboarding_gate import handle_onboarding_message
 from app.telegram.retry import RetryQueueService
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
@@ -563,7 +563,7 @@ async def test_cmd_users_chunks_long_output_and_revoke_clears_synced_hashes(
     tmp_path: Path,
 ) -> None:
     """cmd_users splits output exceeding 4096 chars; cmd_revoke drops synced_command_hashes."""
-    from app.telegram.features.admin import cmd_revoke, cmd_users
+    from app.telegram.features.admin_users import cmd_revoke, cmd_users
 
     settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)

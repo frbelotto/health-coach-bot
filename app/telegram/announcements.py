@@ -15,8 +15,8 @@ from app.db import Database, UserRecord
 from app.i18n.service import normalize_language_code
 from app.i18n.translator import translate_announcement_text
 from app.telegram.announcement_schedule import (
-    _has_valid_timezone,
     classify_announce_recipients,
+    has_valid_timezone,
     is_within_business_hours,
     next_business_window_utc,
 )
@@ -291,7 +291,7 @@ async def dispatch_due_pending_announcements(
 
         ready_rows = []
         for rec, user in due_rows:
-            if not _has_valid_timezone(user.iana_timezone):
+            if not has_valid_timezone(user.iana_timezone):
                 logger.warning(
                     "Deleting queued announcement id=%s for user=%s with invalid timezone %r.",
                     rec.id,

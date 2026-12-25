@@ -35,7 +35,8 @@ from app.barcode.decoder import (
 from app.db import Database
 from app.google_health.models import MealType
 from app.i18n._common import is_valid_telegram_html as _is_valid_telegram_html
-from app.i18n.service import I18nService, _validate_catalog
+from app.i18n.service import I18nService
+from app.i18n.validation import validate_catalog
 from app.telegram.chunking import html_to_plain_text
 from app.telegram.features.barcode import cmd_barcode, handle_image_document
 from app.telegram.handlers import handle_photo
@@ -696,7 +697,7 @@ def test_telegram_html_validation_and_catalog_fallback(tmp_path: Path) -> None:
         "auth.instructions": ("🔐 <b>Conectar</b>\n\n[Autorizar com Google]({google_url})"),
         "auth.privacy_notice": "🛡️ <b>Privacidade</b>: Seus dados ficam isolados.",
     }
-    validated = _validate_catalog(corrupted_translated, base_catalog, "messages")
+    validated = validate_catalog(corrupted_translated, base_catalog, "messages")
     assert validated["barcode.not_found"] == base_catalog["barcode.not_found"]
     assert validated["auth.instructions"] == base_catalog["auth.instructions"]
     assert validated["auth.privacy_notice"] == "🛡️ <b>Privacidade</b>: Seus dados ficam isolados."
@@ -713,7 +714,7 @@ def test_telegram_html_validation_and_catalog_fallback(tmp_path: Path) -> None:
         ),
     }
     assert (
-        _validate_catalog(broken_href_translated, broken_href_catalog, "messages")[
+        validate_catalog(broken_href_translated, broken_href_catalog, "messages")[
             "auth.instructions"
         ]
         == broken_href_catalog["auth.instructions"]

@@ -22,20 +22,20 @@ from app.i18n._common import (
 )
 from app.i18n.service import (
     I18nService,
-    _collect_repair_entries,
-    _validate_catalog,
     normalize_language_code,
 )
 from app.i18n.translator import (
     OnboardingParseResult,
 )
+from app.i18n.validation import (
+    collect_repair_entries,
+    validate_catalog,
+)
 from app.oauth_server import create_oauth_app
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.features.coach import cmd_today
-from app.telegram.features.onboarding import (
-    handle_onboarding_callback,
-    handle_onboarding_message,
-)
+from app.telegram.features.onboarding import handle_onboarding_callback
+from app.telegram.features.onboarding_gate import handle_onboarding_message
 from app.telegram.features.profile import cmd_profile
 from app.telegram.handlers import handle_text
 from app.telegram.state import get_or_create_onboarding_state as get_user_onboarding_state
@@ -65,7 +65,7 @@ async def test_3_step_onboarding_flow_and_unauthorized_gate(
     i18n = I18nService(settings.i18n_locales_dir)
 
     parse_mock = AsyncMock()
-    monkeypatch.setattr("app.telegram.features.onboarding.parse_onboarding_input", parse_mock)
+    monkeypatch.setattr("app.telegram.features.onboarding_gate.parse_onboarding_input", parse_mock)
 
     # 1. Stranger is silently stopped
     unauth_reply = AsyncMock()
@@ -387,7 +387,7 @@ async def test_profile_inline_settings_and_custom_weekly_schedule(tmp_path: Path
 
 @pytest.mark.asyncio
 async def test_english_shortcut_skips_llm_and_validator_falls_back_per_key(tmp_path: Path) -> None:
-    """English skips LLM calls; _validate_catalog falls back per key on bad HTML/placeholders."""
+    """English skips LLM calls; validate_catalog falls back per key on bad HTML/placeholders."""
     i18n = I18nService(tmp_path / "locales")
     translator_spy = AsyncMock()
     view = await i18n.ensure_locale(
@@ -405,7 +405,7 @@ async def test_english_shortcut_skips_llm_and_validator_falls_back_per_key(tmp_p
         "bad_html": 'Tap <a href="https://example.com">here</a>',
         "bad_fmt": "Total: {kcal}",
     }
-    validated = _validate_catalog(
+    validated = validate_catalog(
         {
             "ok": "Olá <b>{name}</b>",
             "bad_html": "Toque [aqui](https://example.com)",
@@ -430,7 +430,7 @@ async def test_two_pass_targeted_repair_and_unescaping(tmp_path: Path) -> None:
     pass1[2]["today.header"] = "📅 <b>Daily Summary ({date})</b>"  # untranslated
     pass1[2]["meal.coach_tip"] = "🧠 <b>Dica:</b>\\n{tip}"
 
-    subset, hints = _collect_repair_entries(pass1[2], i18n._base_messages, "messages")  # noqa: SLF001
+    subset, hints = collect_repair_entries(pass1[2], i18n._base_messages, "messages")  # noqa: SLF001
     assert "today.header" in subset
     assert "messages.today.header" in hints
     assert _normalize_translation("Linha 1\\nLinha 2", "Line 1\nLine 2") == "Linha 1\nLinha 2"

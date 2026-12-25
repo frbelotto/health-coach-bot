@@ -17,7 +17,7 @@ from app.telegram.auth import get_authorized_user
 from app.telegram.concurrency import get_user_locks
 from app.telegram.deps import scope_gh_client
 from app.telegram.features.account import handle_deldata_callback, handle_privacy_callback
-from app.telegram.features.admin import handle_announce_callback
+from app.telegram.features.admin_announce import handle_announce_callback
 from app.telegram.features.meal_callbacks import handle_meal_callback
 from app.telegram.features.profile import handle_profile_callback
 from app.telegram.messaging import answer_callback_safe, edit_query_message_safe

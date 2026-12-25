@@ -18,7 +18,7 @@ from app.i18n.service import I18nService
 from app.main import build_telegram_application
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.concurrency import TELEGRAM_CONCURRENT_UPDATES, USER_LOCKS_KEY, UserLockManager
-from app.telegram.features.admin import cmd_revoke
+from app.telegram.features.admin_users import cmd_revoke
 from app.telegram.features.coach import cmd_today
 from app.telegram.handlers import handle_photo, handle_text
 from app.telegram.retry import RetryQueueService

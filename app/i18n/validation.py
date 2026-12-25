@@ -31,7 +31,7 @@ COMMAND_ORDER = (
 ADMIN_COMMAND_ORDER = ("invite", "users", "revoke", "announce")
 
 
-def _validate_catalog(
+def validate_catalog(
     translated: dict[str, str],
     template: dict[str, str],
     catalog_name: str,
@@ -59,7 +59,7 @@ def _validate_catalog(
     return validated
 
 
-def _has_invalid_entries(translated: dict[str, str], template: dict[str, str]) -> bool:
+def has_invalid_entries(translated: dict[str, str], template: dict[str, str]) -> bool:
     """Return True if any entry in a catalog fails hard validation."""
     return any(
         diagnose_translation_issue(translated.get(key), base_text) is not None
@@ -67,7 +67,7 @@ def _has_invalid_entries(translated: dict[str, str], template: dict[str, str]) -
     )
 
 
-def _collect_repair_entries(
+def collect_repair_entries(
     translated: dict[str, str],
     template: dict[str, str],
     catalog_name: str,
@@ -92,7 +92,7 @@ def _collect_repair_entries(
     return subset, hints
 
 
-def _merge_repaired(
+def merge_repaired(
     original: dict[str, str],
     repaired: dict[str, str],
     retry_subset: dict[str, str],

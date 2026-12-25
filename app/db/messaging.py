@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from app.db.base import DatabaseBase
-from app.db.models import PendingAnnouncementRecord, UserRecord, _iso, _parse_iso, _utc_now
+from app.db.models import PendingAnnouncementRecord, UserRecord, iso, parse_iso, utc_now
 
 
 class MessagingMixin(DatabaseBase):
@@ -18,7 +18,7 @@ class MessagingMixin(DatabaseBase):
         announced_at: datetime | None = None,
     ) -> None:
         """Record the timestamp when a user was last sent an admin /announce broadcast."""
-        ts = _iso(announced_at or _utc_now())
+        ts = iso(announced_at or utc_now())
         async with self._connect() as conn:
             await conn.execute(
                 """
@@ -39,7 +39,7 @@ class MessagingMixin(DatabaseBase):
         deliver_after: datetime,
     ) -> PendingAnnouncementRecord:
         """Encrypt and queue an off-hours /announce message for local business-hours delivery."""
-        now = _utc_now()
+        now = utc_now()
         async with self._connect() as conn:
             cur = await conn.execute(
                 """
@@ -50,8 +50,8 @@ class MessagingMixin(DatabaseBase):
                 (
                     telegram_user_id,
                     self._encrypt(message_text),
-                    _iso(deliver_after),
-                    _iso(now),
+                    iso(deliver_after),
+                    iso(now),
                 ),
             )
             ann_id = int(cur.lastrowid)
@@ -70,7 +70,7 @@ class MessagingMixin(DatabaseBase):
         now_utc: datetime | None = None,
     ) -> list[tuple[PendingAnnouncementRecord, UserRecord]]:
         """Return queued announcements whose ``deliver_after`` timestamp is due."""
-        now_iso = _iso(now_utc or _utc_now())
+        now_iso = iso(now_utc or utc_now())
         async with self._connect() as conn:
             cur = await conn.execute(
                 """
@@ -96,8 +96,8 @@ class MessagingMixin(DatabaseBase):
                 id=int(row["p_id"]),
                 telegram_user_id=int(row["p_telegram_user_id"]),
                 message_text=self._decrypt(str(row["p_message_text"])),
-                deliver_after=_parse_iso(str(row["p_deliver_after"])) or _utc_now(),
-                created_at=_parse_iso(str(row["p_created_at"])) or _utc_now(),
+                deliver_after=parse_iso(str(row["p_deliver_after"])) or utc_now(),
+                created_at=parse_iso(str(row["p_created_at"])) or utc_now(),
             )
             results.append((rec, self._row_to_user(row)))
         return results
@@ -154,6 +154,6 @@ class MessagingMixin(DatabaseBase):
                     messages_json = excluded.messages_json,
                     updated_at = excluded.updated_at
                 """,
-                (telegram_user_id, self._encrypt(messages_json), _iso(_utc_now())),
+                (telegram_user_id, self._encrypt(messages_json), iso(utc_now())),
             )
             await conn.commit()

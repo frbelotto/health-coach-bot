@@ -7,7 +7,7 @@ from datetime import timedelta
 
 from app.db.base import DatabaseBase
 from app.db.crypto import hash_invite_token
-from app.db.models import InviteTokenRecord, _iso, _utc_now
+from app.db.models import InviteTokenRecord, iso, utc_now
 
 
 class InvitesMixin(DatabaseBase):
@@ -15,7 +15,7 @@ class InvitesMixin(DatabaseBase):
 
     async def count_pending_invites(self) -> int:
         """Return the count of unused, unexpired invite tokens."""
-        now = _iso(_utc_now())
+        now = iso(utc_now())
         async with self._connect() as conn:
             cur = await conn.execute(
                 "SELECT COUNT(*) AS cnt FROM invite_tokens WHERE used_by IS NULL AND expires_at > ?",
@@ -34,7 +34,7 @@ class InvitesMixin(DatabaseBase):
         """Generate a single-use invite token, persisting only its SHA-256 hash."""
         raw_token = secrets.token_urlsafe(24)
         token_hash = hash_invite_token(raw_token)
-        now = _utc_now()
+        now = utc_now()
         expires_at = now + timedelta(days=max(ttl_days, 1))
         clean_label = label.strip()[:64]
 
@@ -45,7 +45,7 @@ class InvitesMixin(DatabaseBase):
                     token_hash, created_by, label, expires_at, created_at
                 ) VALUES (?, ?, ?, ?, ?)
                 """,
-                (token_hash, created_by, self._encrypt(clean_label), _iso(expires_at), _iso(now)),
+                (token_hash, created_by, self._encrypt(clean_label), iso(expires_at), iso(now)),
             )
             cur = await conn.execute(
                 "SELECT * FROM invite_tokens WHERE token_hash = ?",
@@ -76,8 +76,8 @@ class InvitesMixin(DatabaseBase):
             return "invalid", None
 
         token_hash = hash_invite_token(raw_token.strip())
-        now_dt = _utc_now()
-        now = _iso(now_dt)
+        now_dt = utc_now()
+        now = iso(now_dt)
 
         async with self._invite_lock, self._connect() as conn:
             await conn.execute("BEGIN IMMEDIATE")

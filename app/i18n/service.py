@@ -27,10 +27,10 @@ from app.i18n.validation import (
     COMMAND_ORDER,
     LocaleCatalog,
     UserI18nView,
-    _collect_repair_entries,
-    _has_invalid_entries,
-    _merge_repaired,
-    _validate_catalog,
+    collect_repair_entries,
+    has_invalid_entries,
+    merge_repaired,
+    validate_catalog,
 )
 from app.llm_types import UserLLMConfig
 
@@ -112,9 +112,9 @@ class I18nService(LocalizedCacheBase[LocaleCatalog]):
             return None
 
         if not is_english_code(norm_locale) and (
-            _has_invalid_entries(loaded_buttons, self._base_buttons)
-            or _has_invalid_entries(loaded_commands, self._base_commands)
-            or _has_invalid_entries(loaded_messages, self._base_messages)
+            has_invalid_entries(loaded_buttons, self._base_buttons)
+            or has_invalid_entries(loaded_commands, self._base_commands)
+            or has_invalid_entries(loaded_messages, self._base_messages)
         ):
             logger.warning(
                 "Persisted locale %s contains invalid HTML or placeholder entries; scheduling regeneration.",
@@ -123,9 +123,9 @@ class I18nService(LocalizedCacheBase[LocaleCatalog]):
             return None
 
         return LocaleCatalog(
-            buttons=_validate_catalog(loaded_buttons, self._base_buttons, "buttons"),
-            commands=_validate_catalog(loaded_commands, self._base_commands, "commands"),
-            messages=_validate_catalog(loaded_messages, self._base_messages, "messages"),
+            buttons=validate_catalog(loaded_buttons, self._base_buttons, "buttons"),
+            commands=validate_catalog(loaded_commands, self._base_commands, "commands"),
+            messages=validate_catalog(loaded_messages, self._base_messages, "messages"),
         )
 
     def _write_persisted(self, norm_locale: str, value: LocaleCatalog) -> None:
@@ -215,13 +215,13 @@ class I18nService(LocalizedCacheBase[LocaleCatalog]):
                     commands=self._base_commands,
                     messages=self._base_messages,
                 )
-                retry_buttons, button_hints = _collect_repair_entries(
+                retry_buttons, button_hints = collect_repair_entries(
                     raw_buttons, self._base_buttons, "buttons"
                 )
-                retry_commands, command_hints = _collect_repair_entries(
+                retry_commands, command_hints = collect_repair_entries(
                     raw_commands, self._base_commands, "commands"
                 )
-                retry_messages, message_hints = _collect_repair_entries(
+                retry_messages, message_hints = collect_repair_entries(
                     raw_messages, self._base_messages, "messages"
                 )
                 repair_hints = {**button_hints, **command_hints, **message_hints}
@@ -256,9 +256,9 @@ class I18nService(LocalizedCacheBase[LocaleCatalog]):
                                 commands=retry_commands,
                                 messages=retry_messages,
                             )
-                        raw_buttons = _merge_repaired(raw_buttons, rep_buttons, retry_buttons)
-                        raw_commands = _merge_repaired(raw_commands, rep_commands, retry_commands)
-                        raw_messages = _merge_repaired(raw_messages, rep_messages, retry_messages)
+                        raw_buttons = merge_repaired(raw_buttons, rep_buttons, retry_buttons)
+                        raw_commands = merge_repaired(raw_commands, rep_commands, retry_commands)
+                        raw_messages = merge_repaired(raw_messages, rep_messages, retry_messages)
                     except Exception as exc:
                         logger.warning(
                             "Targeted i18n repair retry failed for %s (%s); keeping valid partial translations.",
@@ -266,13 +266,13 @@ class I18nService(LocalizedCacheBase[LocaleCatalog]):
                             exc,
                         )
 
-                _, post_button_hints = _collect_repair_entries(
+                _, post_button_hints = collect_repair_entries(
                     raw_buttons, self._base_buttons, "buttons"
                 )
-                _, post_command_hints = _collect_repair_entries(
+                _, post_command_hints = collect_repair_entries(
                     raw_commands, self._base_commands, "commands"
                 )
-                _, post_message_hints = _collect_repair_entries(
+                _, post_message_hints = collect_repair_entries(
                     raw_messages, self._base_messages, "messages"
                 )
                 total_entries = (
@@ -284,9 +284,9 @@ class I18nService(LocalizedCacheBase[LocaleCatalog]):
                 degraded_ratio = (degraded_count / total_entries) if total_entries else 0.0
 
                 catalog = LocaleCatalog(
-                    buttons=_validate_catalog(raw_buttons, self._base_buttons, "buttons"),
-                    commands=_validate_catalog(raw_commands, self._base_commands, "commands"),
-                    messages=_validate_catalog(raw_messages, self._base_messages, "messages"),
+                    buttons=validate_catalog(raw_buttons, self._base_buttons, "buttons"),
+                    commands=validate_catalog(raw_commands, self._base_commands, "commands"),
+                    messages=validate_catalog(raw_messages, self._base_messages, "messages"),
                 )
                 if degraded_ratio > _MAX_DEGRADED_LOCALE_RATIO:
                     logger.warning(

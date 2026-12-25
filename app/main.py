@@ -35,14 +35,13 @@ from app.telegram.concurrency import (
     UserLockManager,
 )
 from app.telegram.features.account import cmd_auth, cmd_delete_data, cmd_disconnect, cmd_start
-from app.telegram.features.admin import cmd_announce, cmd_invite, cmd_revoke, cmd_users
+from app.telegram.features.admin_announce import cmd_announce
+from app.telegram.features.admin_users import cmd_invite, cmd_revoke, cmd_users
 from app.telegram.features.barcode import cmd_barcode, handle_image_document
 from app.telegram.features.coach import cmd_summary, cmd_today
 from app.telegram.features.llm_setup import cmd_llm
-from app.telegram.features.onboarding import (
-    handle_onboarding_callback,
-    handle_onboarding_message,
-)
+from app.telegram.features.onboarding import handle_onboarding_callback
+from app.telegram.features.onboarding_gate import handle_onboarding_message
 from app.telegram.features.profile import cmd_profile
 from app.telegram.handlers import cmd_cancel, handle_photo, handle_text, handle_voice_or_audio
 from app.telegram.jobs import register_jobs

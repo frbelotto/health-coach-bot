@@ -8,9 +8,9 @@ from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 
-_FERNET_PREFIX = "fernet:"
+FERNET_PREFIX = "fernet:"
 
-_ENCRYPTED_COLUMN_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+ENCRYPTED_COLUMN_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("users", "telegram_user_id", ("username", "display_name", "coach_custom_prompt")),
     ("invite_tokens", "token_hash", ("label",)),
     (
@@ -78,7 +78,7 @@ class FernetCryptoMixin:
         if not value:
             return value
         token = self._fernet.encrypt(value.encode("utf-8")).decode("utf-8")
-        return f"{_FERNET_PREFIX}{token}"
+        return f"{FERNET_PREFIX}{token}"
 
     def _decrypt(self, value: str) -> str:
         """Decrypt a ``fernet:``-prefixed ciphertext or fail closed on plaintext.
@@ -90,9 +90,9 @@ class FernetCryptoMixin:
         """
         if not value:
             return value
-        if not value.startswith(_FERNET_PREFIX):
+        if not value.startswith(FERNET_PREFIX):
             raise RuntimeError("Database field is missing expected encryption prefix.")
-        raw = value.removeprefix(_FERNET_PREFIX).encode("utf-8")
+        raw = value.removeprefix(FERNET_PREFIX).encode("utf-8")
         try:
             return self._fernet.decrypt(raw).decode("utf-8")
         except InvalidToken as exc:

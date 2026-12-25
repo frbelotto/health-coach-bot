@@ -9,11 +9,11 @@ from pydantic import SecretStr
 
 from app.db.base import DatabaseBase
 from app.db.models import (
-    _UNSET,
+    UNSET,
     UserProfileRecord,
     UserRecord,
-    _iso,
-    _utc_now,
+    iso,
+    utc_now,
 )
 from app.llm_types import MAX_CUSTOM_PERSONA_CHARS, AllowedProvider, UserLLMConfig
 
@@ -23,7 +23,7 @@ class ProfilesMixin(DatabaseBase):
 
     async def save_user_llm_config(self, telegram_user_id: int, config: UserLLMConfig) -> None:
         """Encrypt and persist a user's BYOK LLM configuration."""
-        now = _iso(_utc_now())
+        now = iso(utc_now())
         encrypted_key = self._encrypt(config.api_key.get_secret_value())
         fallbacks_json = json.dumps(config.fallback_models)
         async with self._connect() as conn:
@@ -105,7 +105,7 @@ class ProfilesMixin(DatabaseBase):
         routine_and_training: str | None = None,
         active_plan: str | None = None,
     ) -> UserProfileRecord:
-        now = _iso(_utc_now())
+        now = iso(utc_now())
         async with self._connect() as conn:
             await conn.execute("BEGIN IMMEDIATE")
             cur = await conn.execute(
@@ -179,7 +179,7 @@ class ProfilesMixin(DatabaseBase):
         telegram_user_id: int,
         *,
         persona: str | None = None,
-        custom_prompt: Any = _UNSET,
+        custom_prompt: Any = UNSET,
         history_feedback_enabled: bool | None = None,
         life_impact_enabled: bool | None = None,
     ) -> UserRecord:
@@ -190,12 +190,12 @@ class ProfilesMixin(DatabaseBase):
             - Encrypts non-empty ``custom_prompt`` at rest with Fernet.
         """
         fields: list[str] = ["updated_at = ?"]
-        values: list[Any] = [_iso(_utc_now())]
+        values: list[Any] = [iso(utc_now())]
 
         if persona is not None:
             fields.append("coach_persona = ?")
             values.append(persona.strip())
-        if custom_prompt is not _UNSET:
+        if custom_prompt is not UNSET:
             if custom_prompt is None:
                 fields.append("coach_custom_prompt = ?")
                 values.append(None)

@@ -6,7 +6,7 @@ from collections.abc import Callable
 
 import aiosqlite
 
-from app.db.crypto import _ENCRYPTED_COLUMN_SPECS, _FERNET_PREFIX
+from app.db.crypto import ENCRYPTED_COLUMN_SPECS, FERNET_PREFIX
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS users (
@@ -144,11 +144,11 @@ async def _verify_existing_ciphertext_key(
     decrypt: Callable[[str], str],
 ) -> None:
     """Verify ``TOKEN_ENCRYPTION_KEY`` against existing ``fernet:`` samples on startup."""
-    for table, _pk_col, columns in _ENCRYPTED_COLUMN_SPECS:
+    for table, _pk_col, columns in ENCRYPTED_COLUMN_SPECS:
         for col in columns:
             cur = await conn.execute(
                 f"SELECT {col} FROM {table} WHERE substr({col}, 1, 7) = ? LIMIT 1",
-                (_FERNET_PREFIX,),
+                (FERNET_PREFIX,),
             )
             row = await cur.fetchone()
             if row is not None:

@@ -19,10 +19,10 @@ from app.i18n.service import I18nService, normalize_language_code
 from app.llm_types import AllowedProvider, KeyValidationStatus, UserLLMConfig
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.features.account import cmd_start
-from app.telegram.features.admin import cmd_invite, cmd_revoke, cmd_users
+from app.telegram.features.admin_users import cmd_invite, cmd_revoke, cmd_users
 from app.telegram.features.coach import cmd_today
 from app.telegram.features.llm_setup import handle_llm_callback, handle_llm_text_input
-from app.telegram.features.onboarding import handle_onboarding_message
+from app.telegram.features.onboarding_gate import handle_onboarding_message
 from app.telegram.features.profile import cmd_profile
 from app.telegram.formatters import format_profile
 from app.telegram.handlers import handle_text
@@ -921,7 +921,7 @@ async def test_revoke_triggers_google_token_revocation(
     tmp_path: Path,
 ) -> None:
     """Verify admin /revoke revokes the target member's Google OAuth token before DB purge."""
-    from app.telegram.features.admin import cmd_revoke
+    from app.telegram.features.admin_users import cmd_revoke
 
     settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
@@ -972,7 +972,7 @@ async def test_revoke_and_delete_data_cancel_only_target_user_retries(
 ) -> None:
     """Verify /revoke cancels target's retries without touching admin."""
     from app.ai.errors import ModelUnavailableError
-    from app.telegram.features.admin import cmd_revoke
+    from app.telegram.features.admin_users import cmd_revoke
     from app.telegram.retry import RetryQueueService
 
     settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")

@@ -22,7 +22,7 @@ from app.telegram.deps import (
     refresh_for_retry,
 )
 from app.telegram.features.account import build_start_welcome_html
-from app.telegram.features.admin import handle_announce_text_capture
+from app.telegram.features.admin_announce import handle_announce_text_capture
 from app.telegram.features.barcode import (
     extract_barcode_caption,
     pop_active_barcode_pending,

@@ -12,15 +12,15 @@ from telegram.ext import ContextTypes
 
 from app.ai.personas import CoachBehaviorConfig, CoachPersona
 from app.db import Database, UserRecord
+from app.i18n.service import I18nLike
 from app.llm_types import MAX_CUSTOM_PERSONA_CHARS, PROVIDER_PRESETS
 from app.telegram.deps import (
-    I18nLike,
     authorized_user_context,
     build_persona_keyboard_rows,
 )
 from app.telegram.features.account import build_start_welcome_html
 from app.telegram.features.coach import handle_strategy_callback
-from app.telegram.features.llm_setup import render_llm_entry_view
+from app.telegram.features.llm_views import render_llm_entry_view
 from app.telegram.formatters import (
     format_coach_style_menu,
     format_profile,
@@ -174,37 +174,44 @@ async def cmd_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await reply_html_safe(update.message, text, reply_markup=keyboard)
 
 
-async def handle_profile_callback(
+async def _edit_coach_menu(
+    query: Any, user: UserRecord, i18n: I18nLike, *, switched: bool = False
+) -> None:
+    """Render and edit the Coach Style submenu message."""
+    await edit_query_message_safe(
+        query,
+        text=format_coach_style_menu(user, i18n=i18n, switched=switched),
+        parse_mode="HTML",
+        reply_markup=build_coach_style_keyboard(user, i18n=i18n),
+    )
+
+
+async def _edit_profile_view(query: Any, db: Database, user: UserRecord, i18n: I18nLike) -> None:
+    """Render and edit the top-level /profile view."""
+    text, kb = await render_profile_message(db, user, i18n)
+    await edit_query_message_safe(query, text=text, parse_mode="HTML", reply_markup=kb)
+
+
+async def _handle_coach_style_callback(
     *,
-    update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     query: Any,
     target: str,
     active_user: UserRecord,
     db: Database,
     i18n: I18nLike,
+    time_states: dict[int, Any],
+    custom_states: dict[int, Any],
 ) -> None:
-    """Handle ``prof:*`` inline callbacks (caller holds ``UserLockManager``)."""
+    """Handle Coach Style persona selection and opt-in toggle callbacks."""
     user_id = active_user.telegram_user_id
-    time_states: dict[int, Any] = context.bot_data.setdefault(WEEKLY_TIME_STATES_KEY, {})
-    custom_states: dict[int, Any] = context.bot_data.setdefault(CUSTOM_PERSONA_STATES_KEY, {})
-    if target != "persona_custom":
-        custom_states.pop(user_id, None)
-
     if target == "coach":
         time_states.pop(user_id, None)
-        await edit_query_message_safe(
-            query,
-            text=format_coach_style_menu(active_user, i18n=i18n),
-            parse_mode="HTML",
-            reply_markup=build_coach_style_keyboard(active_user, i18n=i18n),
-        )
+        await _edit_coach_menu(query, active_user, i18n)
         return
-
     if target.startswith("persona:"):
-        slug = target.split(":", 1)[1]
         try:
-            chosen = CoachPersona(slug)
+            chosen = CoachPersona(target.split(":", 1)[1])
         except ValueError:
             return
         if chosen == CoachPersona.CUSTOM:
@@ -212,92 +219,57 @@ async def handle_profile_callback(
         time_states.pop(user_id, None)
         updated_user = await db.update_user_coach_settings(user_id, persona=chosen.value)
         await db.clear_coach_messages(user_id)
-        await edit_query_message_safe(
-            query,
-            text=format_coach_style_menu(updated_user, i18n=i18n, switched=True),
-            parse_mode="HTML",
-            reply_markup=build_coach_style_keyboard(updated_user, i18n=i18n),
-        )
+        await _edit_coach_menu(query, updated_user, i18n, switched=True)
         return
-
     if target == "persona_custom":
         clear_conflicting_text_states(context.bot_data, user_id, keep=CUSTOM_PERSONA_STATES_KEY)
         set_ephemeral_state(custom_states, user_id, "profile")
+        back_kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton(i18n.button("profile_back"), callback_data="prof:coach")]]
+        )
         await edit_query_message_safe(
             query,
             text=i18n.msg("coach_style.custom_prompt_ask"),
             parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton(i18n.button("profile_back"), callback_data="prof:coach")]]
-            ),
+            reply_markup=back_kb,
         )
         return
+    field_kwarg = (
+        {"history_feedback_enabled": not active_user.coach_history_feedback_enabled}
+        if target == "toggle_history"
+        else {"life_impact_enabled": not active_user.coach_life_impact_enabled}
+    )
+    await _edit_coach_menu(query, await db.update_user_coach_settings(user_id, **field_kwarg), i18n)
 
-    if target == "toggle_history":
-        updated_user = await db.update_user_coach_settings(
-            user_id, history_feedback_enabled=not active_user.coach_history_feedback_enabled
-        )
-        await edit_query_message_safe(
-            query,
-            text=format_coach_style_menu(updated_user, i18n=i18n),
-            parse_mode="HTML",
-            reply_markup=build_coach_style_keyboard(updated_user, i18n=i18n),
-        )
-        return
 
-    if target == "toggle_heni":
-        updated_user = await db.update_user_coach_settings(
-            user_id, life_impact_enabled=not active_user.coach_life_impact_enabled
-        )
-        await edit_query_message_safe(
-            query,
-            text=format_coach_style_menu(updated_user, i18n=i18n),
-            parse_mode="HTML",
-            reply_markup=build_coach_style_keyboard(updated_user, i18n=i18n),
-        )
-        return
-
-    if target == "strategy":
-        time_states.pop(user_id, None)
-        await handle_strategy_callback(
-            update=update,
-            context=context,
-            query=query,
-            active_user=active_user,
-            db=db,
-            i18n=i18n,
-        )
-        return
-
-    if target == "toggle_weekly":
+async def _handle_weekly_schedule_callback(
+    *,
+    context: ContextTypes.DEFAULT_TYPE,
+    query: Any,
+    target: str,
+    active_user: UserRecord,
+    db: Database,
+    i18n: I18nLike,
+    time_states: dict[int, Any],
+) -> None:
+    """Handle weekly summary enable/disable toggle and day/hour selector callbacks."""
+    user_id = active_user.telegram_user_id
+    if target in ("toggle_weekly", "schedule"):
         has_schedule = (
             active_user.weekly_summary_day_of_week is not None
             and active_user.weekly_summary_hour is not None
             and active_user.weekly_summary_minute is not None
         )
-        if not has_schedule:
-            time_states.pop(user_id, None)
-            await edit_query_message_safe(
-                query,
-                text=i18n.msg(
-                    "profile.weekly_pick_day",
-                    current=html.escape(i18n.msg("profile.weekly_not_set")),
-                    timezone=html.escape(i18n.iana_timezone),
-                ),
-                parse_mode="HTML",
-                reply_markup=build_weekly_days_keyboard(i18n),
+        if target == "toggle_weekly" and has_schedule:
+            updated_user = await db.update_user_weekly_summary(
+                user_id, enabled=not active_user.weekly_summary_enabled
             )
+            await _edit_profile_view(query, db, updated_user, i18n)
             return
-        updated_user = await db.update_user_weekly_summary(
-            user_id, enabled=not active_user.weekly_summary_enabled
-        )
-        text, kb = await render_profile_message(db, updated_user, i18n)
-        await edit_query_message_safe(query, text=text, parse_mode="HTML", reply_markup=kb)
-        return
-
-    if target == "schedule":
         time_states.pop(user_id, None)
-        schedule = format_weekly_schedule_label(active_user, i18n=i18n)
+        schedule = (
+            format_weekly_schedule_label(active_user, i18n=i18n) if target == "schedule" else None
+        )
         current_display = (
             f"{html.escape(schedule[0])} {schedule[1]}"
             if schedule is not None
@@ -314,7 +286,6 @@ async def handle_profile_callback(
             reply_markup=build_weekly_days_keyboard(i18n),
         )
         return
-
     if target.startswith("wday:"):
         try:
             day_idx = int(target.split(":", 1)[1])
@@ -335,26 +306,67 @@ async def handle_profile_callback(
             reply_markup=build_weekly_hours_keyboard(day_idx, i18n),
         )
         return
-
-    if target.startswith("whour:"):
-        parts = target.split(":")
-        if len(parts) != 3:
-            return
-        try:
-            day_idx = int(parts[1])
-            hour_val = int(parts[2])
-            updated_user = await db.update_user_weekly_summary(
-                user_id, enabled=True, day_of_week=day_idx, hour=hour_val, minute=0
-            )
-        except ValueError:
-            return
-        time_states.pop(user_id, None)
-        text, kb = await render_profile_message(db, updated_user, i18n)
-        await edit_query_message_safe(query, text=text, parse_mode="HTML", reply_markup=kb)
+    parts = target.split(":")
+    if len(parts) != 3:
         return
+    try:
+        updated_user = await db.update_user_weekly_summary(
+            user_id, enabled=True, day_of_week=int(parts[1]), hour=int(parts[2]), minute=0
+        )
+    except ValueError:
+        return
+    time_states.pop(user_id, None)
+    await _edit_profile_view(query, db, updated_user, i18n)
 
-    if target == "lang_tz":
-        time_states.pop(user_id, None)
+
+async def handle_profile_callback(
+    *,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    query: Any,
+    target: str,
+    active_user: UserRecord,
+    db: Database,
+    i18n: I18nLike,
+) -> None:
+    """Handle ``prof:*`` inline callbacks (caller holds ``UserLockManager``)."""
+    user_id = active_user.telegram_user_id
+    time_states: dict[int, Any] = context.bot_data.setdefault(WEEKLY_TIME_STATES_KEY, {})
+    custom_states: dict[int, Any] = context.bot_data.setdefault(CUSTOM_PERSONA_STATES_KEY, {})
+    if target != "persona_custom":
+        custom_states.pop(user_id, None)
+
+    if target in ("coach", "persona_custom", "toggle_history", "toggle_heni") or target.startswith(
+        "persona:"
+    ):
+        await _handle_coach_style_callback(
+            context=context,
+            query=query,
+            target=target,
+            active_user=active_user,
+            db=db,
+            i18n=i18n,
+            time_states=time_states,
+            custom_states=custom_states,
+        )
+        return
+    if target in ("toggle_weekly", "schedule") or target.startswith(("wday:", "whour:")):
+        await _handle_weekly_schedule_callback(
+            context=context,
+            query=query,
+            target=target,
+            active_user=active_user,
+            db=db,
+            i18n=i18n,
+            time_states=time_states,
+        )
+        return
+    time_states.pop(user_id, None)
+    if target == "strategy":
+        await handle_strategy_callback(
+            update=update, context=context, query=query, active_user=active_user, db=db, i18n=i18n
+        )
+    elif target == "lang_tz":
         if await db.get_user_llm_config(user_id) is None:
             await edit_query_message_safe(query, text=i18n.msg("llm.not_configured"))
             return
@@ -362,18 +374,11 @@ async def handle_profile_callback(
         await edit_query_message_safe(
             query, text=i18n.msg("profile.lang_tz_prompt"), parse_mode="HTML"
         )
-        return
-
-    if target == "llm":
-        time_states.pop(user_id, None)
+    elif target == "llm":
         panel_html, kb = await render_llm_entry_view(db, user_id)
         await edit_query_message_safe(query, text=panel_html, parse_mode="HTML", reply_markup=kb)
-        return
-
-    if target == "back":
-        time_states.pop(user_id, None)
-        text, kb = await render_profile_message(db, active_user, i18n)
-        await edit_query_message_safe(query, text=text, parse_mode="HTML", reply_markup=kb)
+    elif target == "back":
+        await _edit_profile_view(query, db, active_user, i18n)
 
 
 async def handle_profile_text_capture(

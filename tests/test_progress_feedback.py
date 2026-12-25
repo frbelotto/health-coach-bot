@@ -19,7 +19,7 @@ from app.i18n.service import I18nService
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.features.barcode import process_barcode_photo
 from app.telegram.features.coach import cmd_today
-from app.telegram.features.onboarding import resolve_user_i18n
+from app.telegram.features.onboarding_gate import resolve_user_i18n
 from app.telegram.messaging import delete_message_safe
 from app.telegram.progress import ProgressTracker, keep_typing
 from app.telegram.retry import RetryQueueService
