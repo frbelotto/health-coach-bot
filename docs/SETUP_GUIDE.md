@@ -151,6 +151,11 @@ python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).de
 | `UNDO_RETENTION_DAYS` | No | `7` | Retention window in days for post-save Undo entries (`1..90`). |
 | `COACH_HISTORY_LIMIT` | No | `14` | Per-user Coach short-term memory message limit (`2..40`). |
 | `OPENFOODFACTS_USER_AGENT` | No | `MiniHealthCoach/<version> (...)` | Descriptive `User-Agent` sent to Open Food Facts API v2 (uses `app.__version__`). |
+| `TELEMETRY_RETENTION_DAYS` | No | `90` | Retention window in days for metadata-only `telemetry_events` rows (`7..365`). |
+| `ADMIN_ALERTS_ENABLED` | No | `true` | Enable proactive Telegram alerts to admin on startup/restart and critical unhandled errors. |
+| `ADMIN_ALERT_COOLDOWN_SECONDS` | No | `300` | Per-signature cooldown window in seconds for critical admin alerts (`30..3600`). |
+| `FEEDBACK_COOLDOWN_SECONDS` | No | `300` | Per-user cooldown in seconds between confirmed `/feedback` reports (`0..3600`). |
+| `LOGFIRE_TOKEN` | No | — | Optional Pydantic Logfire token; leaves external tracing 100% inert when unset. Exports metadata/traces only (`include_content=False`, `include_binary_content=False`, OAuth `code`/`state` scrubbed, `/healthz` excluded). |
 
 > **No `.env` LLM or Weekly Schedule Variables:** LLM keys are configured per user via `/llm` (BYOK), and weekly summaries are opt-in per user via `/profile`.
 
