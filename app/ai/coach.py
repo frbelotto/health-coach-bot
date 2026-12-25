@@ -89,6 +89,8 @@ def create_coach_agent(
             summary = await get_daily_summary(ctx.deps.gh_client, target_date=target, tz=tz)
         except GoogleHealthAuthError as exc:
             return f"AUTHENTICATION REQUIRED: {exc}"
+        except GoogleHealthAPIError as exc:
+            return f"GOOGLE HEALTH API UNAVAILABLE: {exc}"
         return summary.model_dump_json(exclude_none=True)
 
     @agent.tool
@@ -107,6 +109,8 @@ def create_coach_agent(
             )
         except GoogleHealthAuthError as exc:
             return f"AUTHENTICATION REQUIRED: {exc}"
+        except GoogleHealthAPIError as exc:
+            return f"GOOGLE HEALTH API UNAVAILABLE: {exc}"
         return summary.model_dump_json(exclude_none=True)
 
     @agent.tool

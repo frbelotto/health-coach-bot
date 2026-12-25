@@ -338,7 +338,13 @@ class GoogleHealthClient:
                     error_key="session_expired",
                 )
 
-            data = resp.json()
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise GoogleHealthAuthError(
+                    "OAuth refresh response did not contain valid JSON.",
+                    error_key="missing_access_token",
+                ) from exc
             new_access = data.get("access_token")
             if not new_access:
                 raise GoogleHealthAuthError(
@@ -394,8 +400,9 @@ class GoogleHealthClient:
         url = f"{GOOGLE_HEALTH_BASE_URL}{path}"
         token = await self._get_valid_access_token(telegram_user_id, force_refresh=False)
         refreshed_after_401 = False
+        transient_attempts = 0
 
-        for attempt in range(3):
+        while True:
             headers = {
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/json",
@@ -411,8 +418,9 @@ class GoogleHealthClient:
                     json=json_body,
                 )
             except httpx2.HTTPError as exc:
-                if retry_on_server_error and attempt < 2:
-                    await asyncio.sleep(0.8 * (attempt + 1))
+                if retry_on_server_error and transient_attempts < 2:
+                    transient_attempts += 1
+                    await asyncio.sleep(0.8 * transient_attempts)
                     continue
                 raise GoogleHealthAPIError(
                     0, f"Transport error calling Google Health API: {exc.__class__.__name__}"
@@ -443,9 +451,10 @@ class GoogleHealthClient:
             if (
                 retry_on_server_error
                 and resp.status_code in (429, 500, 502, 503, 504)
-                and attempt < 2
+                and transient_attempts < 2
             ):
-                await asyncio.sleep(0.8 * (attempt + 1))
+                transient_attempts += 1
+                await asyncio.sleep(0.8 * transient_attempts)
                 continue
 
             if resp.status_code >= 400:
@@ -453,9 +462,12 @@ class GoogleHealthClient:
 
             if not resp.content:
                 return {}
-            return dict(resp.json())
-
-        raise GoogleHealthAPIError(500, "Maximum retry attempts exceeded.")
+            try:
+                return dict(resp.json())
+            except ValueError as exc:
+                raise GoogleHealthAPIError(
+                    resp.status_code, "Invalid JSON response from Google Health API."
+                ) from exc
 
     # ------------------------------------------------------------------
     # Write and Delete

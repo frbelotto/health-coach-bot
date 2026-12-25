@@ -440,3 +440,86 @@ def test_build_model_shares_single_provider_pool_across_fallbacks() -> None:
     providers = [m._provider for m in model.models]  # type: ignore[attr-defined]
     assert len(providers) >= 2
     assert all(p is providers[0] for p in providers)
+
+
+@pytest.mark.asyncio
+async def test_coach_tools_handle_google_health_api_error_gracefully(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Coach health tools return unavailable text on GoogleHealthAPIError instead of raising."""
+    from pydantic_ai.messages import (
+        ModelMessage,
+        ModelResponse,
+        TextPart,
+        ToolCallPart,
+        ToolReturnPart,
+    )
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+    from app.google_health.client import GoogleHealthAPIError
+
+    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(12345)
+    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
+    gh_client = GoogleHealthClient(settings, db)
+    deps = CoachDeps(
+        settings=settings,
+        llm_config=TEST_LLM_CONFIG,
+        db=db,
+        gh_client=gh_client.for_user(12345),
+        telegram_user_id=12345,
+        language="en-US",
+        tz=ZoneInfo("UTC"),
+    )
+
+    monkeypatch.setattr(
+        coach_module,
+        "get_daily_summary",
+        AsyncMock(side_effect=GoogleHealthAPIError(503, "boom")),
+    )
+    monkeypatch.setattr(
+        coach_module,
+        "get_health_range_summary",
+        AsyncMock(side_effect=GoogleHealthAPIError(503, "boom")),
+    )
+
+    def tool_calling_model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="fetch_daily_health_data",
+                        args={"date_iso": "2026-12-03"},
+                        tool_call_id="call-daily",
+                    ),
+                    ToolCallPart(
+                        tool_name="fetch_range_health_data",
+                        args={"days": 7},
+                        tool_call_id="call-range",
+                    ),
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Google Health is temporarily unavailable.")])
+
+    agent = create_coach_agent(TEST_LLM_CONFIG, language="en-US")
+    try:
+        with agent.override(model=FunctionModel(tool_calling_model)):
+            result = await agent.run("How is my health?", deps=deps)
+        tool_returns = [
+            part
+            for msg in result.all_messages()
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert {tr.tool_name for tr in tool_returns} == {
+            "fetch_daily_health_data",
+            "fetch_range_health_data",
+        }
+        for tr in tool_returns:
+            assert isinstance(tr.content, str)
+            assert "GOOGLE HEALTH API UNAVAILABLE:" in tr.content
+            assert "503" in tr.content
+            assert "boom" in tr.content
+    finally:
+        await gh_client.close()

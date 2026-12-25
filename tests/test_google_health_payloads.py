@@ -895,3 +895,198 @@ def test_build_session_interval_dst_safe_and_compact_7d_food_dedup() -> None:
     ]
     compacted = compact_7d_nutrition_history(points, target_date=date(2026, 12, 4), tz=ny)
     assert compacted.count(long_name[:35]) == 1
+
+
+@pytest.mark.asyncio
+async def test_request_401_on_final_retry_attempt_still_retries_with_refreshed_token(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """HTTP 401 landing after two transient 503 retries still refreshes once and retries."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("app.google_health.client.asyncio.sleep", AsyncMock())
+    _settings, _db, gh_client = await make_connected_gh_db(
+        tmp_path,
+        access_token="stale-token",
+        refresh_token="refresh-tok",
+        expires_in_seconds=3600,
+        scope="all",
+    )
+
+    api_statuses = iter([503, 503, 401, 200])
+    seen_auth_headers: list[str] = []
+    refresh_calls = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal refresh_calls
+        if request.url.path == "/token":
+            refresh_calls += 1
+            return httpx2.Response(
+                200, json={"access_token": "refreshed-token", "expires_in": 3600, "scope": "all"}
+            )
+        seen_auth_headers.append(request.headers.get("Authorization", ""))
+        status = next(api_statuses)
+        if status == 200:
+            return httpx2.Response(200, json={"rollupDataPoints": [{"steps": {"countSum": 42}}]})
+        return httpx2.Response(status, json={"error": f"status-{status}"})
+
+    tz = ZoneInfo("UTC")
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        gh_client._http = http_client  # noqa: SLF001
+        pts = await gh_client.for_user(777).daily_rollup(
+            "steps",
+            start_local=datetime(2026, 12, 1, 0, 0, tzinfo=tz),
+            end_local=datetime(2026, 12, 2, 0, 0, tzinfo=tz),
+        )
+
+    assert refresh_calls == 1
+    assert seen_auth_headers == [
+        "Bearer stale-token",
+        "Bearer stale-token",
+        "Bearer stale-token",
+        "Bearer refreshed-token",
+    ]
+    assert pts == [{"steps": {"countSum": 42}}]
+
+
+@pytest.mark.asyncio
+async def test_client_wraps_invalid_json_in_domain_error(tmp_path: Path) -> None:
+    """Invalid JSON bodies on 200 responses raise domain errors, never JSONDecodeError."""
+    from app.google_health.client import GoogleHealthAPIError, GoogleHealthAuthError
+
+    def html_handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=b"<html>bad gateway</html>")
+
+    tz = ZoneInfo("UTC")
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(html_handler)) as http_client:
+        _settings, db, gh_client = await make_connected_gh_db(
+            tmp_path,
+            http_client=http_client,
+            access_token="expired-token",
+            refresh_token="refresh-tok",
+            expires_in_seconds=-60,
+            scope="all",
+        )
+        stale_record = await db.get_oauth_tokens(777)
+        assert stale_record is not None
+        with pytest.raises(GoogleHealthAuthError) as auth_exc:
+            await gh_client._refresh_access_token(stale_record)  # noqa: SLF001
+        assert auth_exc.value.error_key == "missing_access_token"
+
+        await db.save_oauth_tokens(
+            777,
+            access_token="valid-token",
+            refresh_token="refresh-tok",
+            expires_in_seconds=3600,
+            scope="all",
+        )
+        with pytest.raises(GoogleHealthAPIError) as api_exc:
+            await gh_client.for_user(777).daily_rollup(
+                "steps",
+                start_local=datetime(2026, 12, 1, 0, 0, tzinfo=tz),
+                end_local=datetime(2026, 12, 2, 0, 0, tzinfo=tz),
+            )
+        assert api_exc.value.status_code == 200
+        assert "Invalid JSON" in api_exc.value.message
+
+
+@pytest.mark.asyncio
+async def test_range_summary_partial_403_does_not_mask_total_outage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A 403 on weight must not mask 500 errors across every other attempted query."""
+    from unittest.mock import AsyncMock
+
+    from app.google_health.client import GoogleHealthAPIError
+
+    monkeypatch.setattr("app.google_health.client.asyncio.sleep", AsyncMock())
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/weight/dataPoints:reconcile"):
+            return httpx2.Response(403, json={"error": "insufficient_scope"})
+        return httpx2.Response(500, json={"error": "internal_outage"})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        _settings, _db, gh_client = await make_connected_gh_db(
+            tmp_path,
+            http_client=http_client,
+            access_token="valid-token",
+            refresh_token="refresh-tok",
+            expires_in_seconds=3600,
+            scope="all",
+        )
+        with pytest.raises(GoogleHealthAPIError) as exc_info:
+            await get_health_range_summary(
+                gh_client.for_user(777),
+                start_date=date(2026, 12, 1),
+                end_date=date(2026, 12, 3),
+                tz=ZoneInfo("UTC"),
+            )
+    assert exc_info.value.status_code == 500
+
+
+@pytest.mark.asyncio
+async def test_gather_cancels_siblings_immediately_on_auth_or_cancelled_error() -> None:
+    """Fast auth errors and outer cancellations cancel slow sibling tasks immediately."""
+    import asyncio
+    import time
+
+    from app.google_health.client import GoogleHealthAuthError
+    from app.google_health.queries import _gather_cancelling_on_auth_error
+
+    slow_cancelled = asyncio.Event()
+
+    async def slow_task() -> list[dict[str, object]]:
+        try:
+            await asyncio.sleep(1.5)
+        except asyncio.CancelledError:
+            slow_cancelled.set()
+            raise
+        return []
+
+    async def fast_auth_error() -> list[dict[str, object]]:
+        await asyncio.sleep(0.01)
+        raise GoogleHealthAuthError("expired", error_key="session_expired")
+
+    start = time.monotonic()
+    with pytest.raises(GoogleHealthAuthError):
+        await _gather_cancelling_on_auth_error(
+            {
+                "slow": slow_task(),
+                "auth_fail": fast_auth_error(),
+            }
+        )
+    elapsed = time.monotonic() - start
+    assert slow_cancelled.is_set()
+    assert elapsed < 1.0
+
+    outer_slow_started = asyncio.Event()
+    outer_slow_cancelled = asyncio.Event()
+    outer_sibling_cancelled = asyncio.Event()
+
+    async def outer_slow_task(
+        cancelled_evt: asyncio.Event, *, signal_started: bool = False
+    ) -> list[dict[str, object]]:
+        if signal_started:
+            outer_slow_started.set()
+        try:
+            await asyncio.sleep(1.5)
+        except asyncio.CancelledError:
+            cancelled_evt.set()
+            raise
+        return []
+
+    wrapper = asyncio.create_task(
+        _gather_cancelling_on_auth_error(
+            {
+                "slow_1": outer_slow_task(outer_slow_cancelled, signal_started=True),
+                "slow_2": outer_slow_task(outer_sibling_cancelled),
+            }
+        )
+    )
+    await outer_slow_started.wait()
+    wrapper.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await wrapper
+    assert outer_slow_cancelled.is_set()
+    assert outer_sibling_cancelled.is_set()

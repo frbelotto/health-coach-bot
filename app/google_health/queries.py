@@ -261,6 +261,7 @@ async def _safe_query(
     coro: Awaitable[list[dict[str, Any]]],
     *,
     error_tracker: dict[str, GoogleHealthAPIError] | None = None,
+    skipped_403: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Execute a single Google Health query, skipping 403 scopes and tracking other API errors."""
     try:
@@ -268,6 +269,8 @@ async def _safe_query(
     except GoogleHealthAPIError as exc:
         if exc.status_code == 403:
             logger.info("Google Health scope not granted for %s; skipping gracefully.", data_type)
+            if skipped_403 is not None:
+                skipped_403.add(f"{label}:{data_type}")
         else:
             logger.warning("Failed to query %s (%s): %s", label, data_type, exc)
             if error_tracker is not None:
@@ -282,12 +285,14 @@ async def _safe_daily_rollup(
     end_local: datetime,
     *,
     error_tracker: dict[str, GoogleHealthAPIError] | None = None,
+    skipped_403: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     return await _safe_query(
         "rollup",
         data_type,
         client.daily_rollup(data_type, start_local=start_local, end_local=end_local),
         error_tracker=error_tracker,
+        skipped_403=skipped_403,
     )
 
 
@@ -298,30 +303,41 @@ async def _safe_reconcile(
     *,
     page_size: int = 25,
     error_tracker: dict[str, GoogleHealthAPIError] | None = None,
+    skipped_403: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     return await _safe_query(
         "reconcile",
         data_type,
         client.reconcile(data_type, filter_expr=filter_expr, page_size=page_size),
         error_tracker=error_tracker,
+        skipped_403=skipped_403,
     )
 
 
 async def _gather_cancelling_on_auth_error(
     tasks: dict[str, Awaitable[list[dict[str, Any]]]],
 ) -> dict[str, list[dict[str, Any]]]:
-    """Run health queries concurrently and cancel siblings immediately on auth errors."""
-    running = {name: asyncio.create_task(coro) for name, coro in tasks.items()}  # type: ignore[arg-type]
+    """Run health queries concurrently and cancel siblings immediately on error or cancellation."""
+    if not tasks:
+        return {}
+    running: dict[str, asyncio.Task[list[dict[str, Any]]]] = {
+        name: asyncio.create_task(coro)  # type: ignore[arg-type]
+        for name, coro in tasks.items()
+    }
+    task_to_name = {task: name for name, task in running.items()}
+    pending: set[asyncio.Task[list[dict[str, Any]]]] = set(running.values())
     results: dict[str, list[dict[str, Any]]] = {}
     try:
-        for name, task in running.items():
-            results[name] = await task
-    except GoogleHealthAuthError:
-        for sibling in running.values():
-            if not sibling.done():
-                sibling.cancel()
-        await asyncio.gather(*running.values(), return_exceptions=True)
-        raise
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_EXCEPTION)
+            for task in done:
+                results[task_to_name[task]] = task.result()
+    finally:
+        unfinished = [task for task in running.values() if not task.done()]
+        for sibling in unfinished:
+            sibling.cancel()
+        if unfinished or len(results) < len(running):
+            await asyncio.gather(*running.values(), return_exceptions=True)
     return results
 
 
@@ -468,39 +484,77 @@ async def get_health_range_summary(
     lookback_str = min(start_date, end_date - timedelta(days=29)).isoformat()
 
     error_tracker: dict[str, GoogleHealthAPIError] = {}
+    skipped_403: set[str] = set()
     tasks: dict[str, Awaitable[list[dict[str, Any]]]] = {
         "nutrition": _safe_daily_rollup(
-            client, "nutrition-log", start_local, end_local, error_tracker=error_tracker
+            client,
+            "nutrition-log",
+            start_local,
+            end_local,
+            error_tracker=error_tracker,
+            skipped_403=skipped_403,
         ),
         "hydration": _safe_daily_rollup(
-            client, "hydration-log", start_local, end_local, error_tracker=error_tracker
+            client,
+            "hydration-log",
+            start_local,
+            end_local,
+            error_tracker=error_tracker,
+            skipped_403=skipped_403,
         ),
         "steps": _safe_daily_rollup(
-            client, "steps", start_local, end_local, error_tracker=error_tracker
+            client,
+            "steps",
+            start_local,
+            end_local,
+            error_tracker=error_tracker,
+            skipped_403=skipped_403,
         ),
         "active_energy": _safe_daily_rollup(
-            client, "active-energy-burned", start_local, end_local, error_tracker=error_tracker
+            client,
+            "active-energy-burned",
+            start_local,
+            end_local,
+            error_tracker=error_tracker,
+            skipped_403=skipped_403,
         ),
         "total_calories": _safe_daily_rollup(
-            client, "total-calories", start_local, end_local, error_tracker=error_tracker
+            client,
+            "total-calories",
+            start_local,
+            end_local,
+            error_tracker=error_tracker,
+            skipped_403=skipped_403,
         ),
         "azm": _safe_daily_rollup(
-            client, "active-zone-minutes", start_local, end_local, error_tracker=error_tracker
+            client,
+            "active-zone-minutes",
+            start_local,
+            end_local,
+            error_tracker=error_tracker,
+            skipped_403=skipped_403,
         ),
         "sedentary": _safe_daily_rollup(
-            client, "sedentary-period", start_local, end_local, error_tracker=error_tracker
+            client,
+            "sedentary-period",
+            start_local,
+            end_local,
+            error_tracker=error_tracker,
+            skipped_403=skipped_403,
         ),
         "sleep": _safe_reconcile(
             client,
             "sleep",
             _range_filter("sleep.interval.civil_end_time", start_str, end_str),
             error_tracker=error_tracker,
+            skipped_403=skipped_403,
         ),
         "exercise": _safe_reconcile(
             client,
             "exercise",
             _range_filter("exercise.interval.civil_start_time", start_str, end_str),
             error_tracker=error_tracker,
+            skipped_403=skipped_403,
         ),
         "rhr": _safe_reconcile(
             client,
@@ -508,6 +562,7 @@ async def get_health_range_summary(
             _range_filter("daily_resting_heart_rate.date", start_str, end_str),
             page_size=100,
             error_tracker=error_tracker,
+            skipped_403=skipped_403,
         ),
         "hrv": _safe_reconcile(
             client,
@@ -515,6 +570,7 @@ async def get_health_range_summary(
             _range_filter("daily_heart_rate_variability.date", start_str, end_str),
             page_size=100,
             error_tracker=error_tracker,
+            skipped_403=skipped_403,
         ),
         "vo2": _safe_reconcile(
             client,
@@ -522,6 +578,7 @@ async def get_health_range_summary(
             _range_filter("daily_vo2_max.date", lookback_str, end_str),
             page_size=100,
             error_tracker=error_tracker,
+            skipped_403=skipped_403,
         ),
     }
     if include_meal_details:
@@ -531,6 +588,7 @@ async def get_health_range_summary(
             _range_filter("nutrition_log.interval.civil_start_time", start_str, end_str),
             page_size=100,
             error_tracker=error_tracker,
+            skipped_403=skipped_403,
         )
     if include_body_lookback:
         tasks["weight"] = _safe_reconcile(
@@ -539,6 +597,7 @@ async def get_health_range_summary(
             _range_filter("weight.sample_time.civil_time", lookback_str, end_str),
             page_size=100,
             error_tracker=error_tracker,
+            skipped_403=skipped_403,
         )
         tasks["body_fat"] = _safe_reconcile(
             client,
@@ -546,13 +605,20 @@ async def get_health_range_summary(
             _range_filter("body_fat.sample_time.civil_time", lookback_str, end_str),
             page_size=100,
             error_tracker=error_tracker,
+            skipped_403=skipped_403,
         )
         tasks["height"] = _safe_reconcile(
-            client, "height", filter_expr=None, page_size=1000, error_tracker=error_tracker
+            client,
+            "height",
+            filter_expr=None,
+            page_size=1000,
+            error_tracker=error_tracker,
+            skipped_403=skipped_403,
         )
 
     res = await _gather_cancelling_on_auth_error(tasks)
-    if len(error_tracker) == len(tasks):
+    attempted = len(tasks) - len(skipped_403)
+    if attempted > 0 and len(error_tracker) == attempted:
         raise next(iter(error_tracker.values()))
     days_map = {
         start_date + timedelta(days=i): DailyHealthSummary(day=start_date + timedelta(days=i))
