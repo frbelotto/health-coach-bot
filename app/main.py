@@ -180,101 +180,98 @@ async def run() -> None:
         follow_redirects=True,
         max_redirects=3,
     )
-    tg_app = build_telegram_application(
-        settings,
-        db,
-        gh_client,
-        i18n,
-        off_http_client=off_http_client,
-    )
-
-    async def _on_oauth_complete(
-        telegram_user_id: int,
-        status: str,
-        redirect_uri: str | None,
-        missing_scopes: list[str] | None = None,
-    ) -> None:
-        user = await db.get_user(telegram_user_id)
-        if user is None:
-            return
-        user_i18n = i18n_for_user(i18n, user)
-        if status == "connected":
-            text = user_i18n.msg("auth.connected_notify")
-            if missing_scopes:
-                note = user_i18n.msg("auth.partial_scopes_note")
-                if note:
-                    text = f"{text}\n\n{note}"
-            await send_message_safe(
-                tg_app.bot,
-                chat_id=telegram_user_id,
-                text=text,
-                parse_mode="HTML",
-            )
-        elif status == "account_not_linked":
-            fallback = "https://health.google.com"
-            safe_url = html.escape(redirect_uri or fallback, quote=True)
-            await send_message_safe(
-                tg_app.bot,
-                chat_id=telegram_user_id,
-                text=user_i18n.msg(
-                    "auth.account_not_linked_notify",
-                    redirect_url=safe_url,
-                ),
-                parse_mode="HTML",
-                disable_web_page_preview=True,
-            )
-
-    updater = tg_app.updater
-    if updater is None:
-        await gh_client.close()
-        await off_http_client.aclose()
-        raise RuntimeError("Telegram updater is not initialized.")
-
-    async def _healthcheck() -> bool:
-        if not tg_app.running or not updater.running:
-            return False
-        return await db.check_health()
-
-    oauth_app = create_oauth_app(
-        settings,
-        db,
-        i18n=i18n,
-        gh_client=gh_client,
-        on_oauth_complete=_on_oauth_complete,
-        healthcheck=_healthcheck,
-    )
-
-    uvicorn_config = uvicorn.Config(
-        oauth_app,
-        host=settings.oauth_host,
-        port=settings.oauth_port,
-        log_level="info",
-        access_log=False,
-        timeout_graceful_shutdown=10,
-    )
-    oauth_server = _NoSignalUvicornServer(uvicorn_config)
-
-    logger.info(
-        "Starting Mini Health Coach (OAuth on %s:%s + Telegram Long Polling)...",
-        settings.oauth_host,
-        settings.oauth_port,
-    )
-
     loop = asyncio.get_running_loop()
     installed_signals: list[signal.Signals] = []
-
-    def _request_shutdown() -> None:
-        oauth_server.should_exit = True
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, _request_shutdown)
-            installed_signals.append(sig)
-        except NotImplementedError:
-            continue
-
-    retry_queue: RetryQueueService | None = tg_app.bot_data.get("retry_queue")
     try:
+        tg_app = build_telegram_application(
+            settings,
+            db,
+            gh_client,
+            i18n,
+            off_http_client=off_http_client,
+        )
+
+        async def _on_oauth_complete(
+            telegram_user_id: int,
+            status: str,
+            redirect_uri: str | None,
+            missing_scopes: list[str] | None = None,
+        ) -> None:
+            user = await db.get_user(telegram_user_id)
+            if user is None:
+                return
+            user_i18n = i18n_for_user(i18n, user)
+            if status == "connected":
+                text = user_i18n.msg("auth.connected_notify")
+                if missing_scopes:
+                    note = user_i18n.msg("auth.partial_scopes_note")
+                    if note:
+                        text = f"{text}\n\n{note}"
+                await send_message_safe(
+                    tg_app.bot,
+                    chat_id=telegram_user_id,
+                    text=text,
+                    parse_mode="HTML",
+                )
+            elif status == "account_not_linked":
+                fallback = "https://health.google.com"
+                safe_url = html.escape(redirect_uri or fallback, quote=True)
+                await send_message_safe(
+                    tg_app.bot,
+                    chat_id=telegram_user_id,
+                    text=user_i18n.msg(
+                        "auth.account_not_linked_notify",
+                        redirect_url=safe_url,
+                    ),
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
+                )
+
+        updater = tg_app.updater
+        if updater is None:
+            raise RuntimeError("Telegram updater is not initialized.")
+
+        async def _healthcheck() -> bool:
+            if not tg_app.running or not updater.running:
+                return False
+            return await db.check_health()
+
+        oauth_app = create_oauth_app(
+            settings,
+            db,
+            i18n=i18n,
+            gh_client=gh_client,
+            on_oauth_complete=_on_oauth_complete,
+            healthcheck=_healthcheck,
+        )
+
+        uvicorn_config = uvicorn.Config(
+            oauth_app,
+            host=settings.oauth_host,
+            port=settings.oauth_port,
+            log_level="info",
+            access_log=False,
+            timeout_graceful_shutdown=10,
+        )
+        oauth_server = _NoSignalUvicornServer(uvicorn_config)
+
+        logger.info(
+            "Starting Mini Health Coach (OAuth on %s:%s + Telegram Long Polling)...",
+            settings.oauth_host,
+            settings.oauth_port,
+        )
+
+        def _request_shutdown() -> None:
+            oauth_server.should_exit = True
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, _request_shutdown)
+                installed_signals.append(sig)
+            except NotImplementedError:
+                continue
+
+        retry_queue: RetryQueueService | None = tg_app.bot_data.get("retry_queue")
         async with tg_app:
             try:
                 await tg_app.start()

@@ -1086,3 +1086,71 @@ async def test_barcode_photo_forwards_shared_off_http_client_and_main_closes_it(
     assert captured_build_kwargs["off_http_client"] is off_client
     assert off_client.is_closed
     gh_close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_main_run_closes_clients_on_early_startup_failure_and_gh_close_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """main.run() closes both HTTP clients on startup failures even when gh_client.close() raises."""
+    import app.main as main_module
+
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
+    real_async_client = httpx2.AsyncClient
+
+    monkeypatch.setattr(main_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(main_module, "I18nService", lambda *_a, **_kw: object())
+    monkeypatch.setattr(
+        main_module,
+        "Database",
+        lambda *_a, **_kw: SimpleNamespace(init=AsyncMock(), ensure_admin_user=AsyncMock()),
+    )
+
+    # 1. build_telegram_application raises before updater check
+    created_clients: list[httpx2.AsyncClient] = []
+    gh_close_1 = AsyncMock()
+
+    def _capture_client(*args: Any, **kwargs: Any) -> httpx2.AsyncClient:
+        client = real_async_client(*args, **kwargs)
+        created_clients.append(client)
+        return client
+
+    monkeypatch.setattr(main_module.httpx2, "AsyncClient", _capture_client)
+    monkeypatch.setattr(
+        main_module,
+        "GoogleHealthClient",
+        lambda *_a, **_kw: SimpleNamespace(close=gh_close_1),
+    )
+    monkeypatch.setattr(
+        main_module,
+        "build_telegram_application",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("build failed")),
+    )
+
+    with pytest.raises(RuntimeError, match="build failed"):
+        await main_module.run()
+
+    assert len(created_clients) == 1
+    assert created_clients[0].is_closed
+    gh_close_1.assert_awaited_once()
+
+    # 2. updater is None and gh_client.close() raises -> off_http_client must still be closed
+    gh_close_2 = AsyncMock(side_effect=RuntimeError("gh close boom"))
+    monkeypatch.setattr(
+        main_module,
+        "GoogleHealthClient",
+        lambda *_a, **_kw: SimpleNamespace(close=gh_close_2),
+    )
+    monkeypatch.setattr(
+        main_module,
+        "build_telegram_application",
+        lambda *_a, **_kw: SimpleNamespace(updater=None),
+    )
+
+    with pytest.raises(RuntimeError, match="Telegram updater is not initialized."):
+        await main_module.run()
+
+    assert len(created_clients) == 2
+    assert created_clients[1].is_closed
+    gh_close_2.assert_awaited_once()
