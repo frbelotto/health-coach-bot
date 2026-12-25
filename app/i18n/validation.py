@@ -26,7 +26,7 @@ COMMAND_ORDER = (
     "disconnect",
     "delete_data",
 )
-ADMIN_COMMAND_ORDER = ("invite", "users", "revoke", "announce")
+ADMIN_COMMAND_ORDER = ("invite", "users", "revoke", "announce", "stats")
 
 
 def validate_catalog(

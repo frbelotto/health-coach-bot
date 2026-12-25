@@ -27,6 +27,7 @@ _PURGE_TABLES: tuple[str, ...] = (
     "meal_drafts",
     "logged_entries",
     "coach_messages",
+    "telemetry_events",
 )
 
 
@@ -124,6 +125,12 @@ async def _seed_prod_like_database(db_path: Path) -> tuple[int, int, list[str]]:
             meal_type="lunch",
         )
         await db.save_coach_messages_json(uid, f'[{{"role": "user", "content": "{label} chat"}}]')
+        await db.record_telemetry_event(
+            telegram_user_id=uid,
+            event_type="cmd_today",
+            status="ok",
+            latency_ms=42,
+        )
 
     with contextlib.closing(sqlite3.connect(db_path)) as conn:
         member_ciphertexts = [

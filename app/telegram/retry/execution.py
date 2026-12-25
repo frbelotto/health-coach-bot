@@ -9,6 +9,7 @@ from typing import Any
 
 from app.ai.errors import AIErrorAction, AIErrorKind, classify_ai_error
 from app.i18n.service import I18nLike
+from app.observability import TelemetryEventType, TelemetryStatus, current_observability_hub
 from app.telegram.progress import keep_typing
 from app.telegram.retry.cards import (
     format_rescheduled_alert,
@@ -221,6 +222,14 @@ async def handle_retry_exception(
     )
     on_terminal = drop(task, RetryTaskStatus.FAILED)
     await fire_on_terminal(task.task_id, on_terminal, "failed")
+    hub = current_observability_hub.get()
+    if hub is not None:
+        await hub.emit_telemetry(
+            telegram_user_id=task.telegram_user_id,
+            event_type=TelemetryEventType.RETRY_FAILED,
+            status=TelemetryStatus.ERROR,
+            error_kind=classification.kind.value,
+        )
     err_key = (
         "llm.invalid_key_runtime"
         if classification.kind == AIErrorKind.INVALID_API_KEY
@@ -319,6 +328,14 @@ async def run_locked_retry_attempt(
                     elapsed,
                     task.telegram_user_id,
                 )
+                hub = current_observability_hub.get()
+                if hub is not None:
+                    await hub.emit_telemetry(
+                        telegram_user_id=task.telegram_user_id,
+                        event_type=TelemetryEventType.RETRY_RECOVERED,
+                        status=TelemetryStatus.OK,
+                        latency_ms=round(elapsed * 1000),
+                    )
             await notify(
                 task,
                 bot=bot,

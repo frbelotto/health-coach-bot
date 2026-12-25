@@ -14,6 +14,7 @@ from app.ai.personas import CoachBehaviorConfig
 from app.ai.prompts import build_analyzer_system_prompt
 from app.ai.runner import run_agent_with_timeout
 from app.llm_types import UserLLMConfig
+from app.observability import TelemetryEventType
 
 logger = logging.getLogger(__name__)
 _ANALYZER_RETRIES = 2
@@ -74,6 +75,22 @@ def create_analyzer_agent(
     return agent
 
 
+def _summarize_meal_output(result: MealAnalysisResult) -> str:
+    """Format a compact, content-safe summary of a meal analysis for RAM diagnostics."""
+    total_kcal = round(sum(item.calories_kcal for item in result.items))
+    parts = [
+        f"title={result.summary_title}",
+        f"items={len(result.items)}",
+        f"kcal={total_kcal}",
+    ]
+    if result.hydration:
+        total_ml = round(sum(h.milliliters for h in result.hydration))
+        parts.append(f"hydration_ml={total_ml}")
+    if result.coach_tip.strip():
+        parts.append(f"tip={result.coach_tip.strip()}")
+    return " | ".join(parts)
+
+
 async def analyze_new_meal(
     llm_config: UserLLMConfig,
     *,
@@ -87,6 +104,7 @@ async def analyze_new_meal(
     user_profile_context: str | None = None,
     coach_config: CoachBehaviorConfig | None = None,
     agent: Agent[None, MealAnalysisResult] | None = None,
+    flow_name_override: TelemetryEventType | str | None = None,
 ) -> tuple[MealAnalysisResult, str]:
     """Analyze a new meal (photo/audio/text) and return (result, message_history_json)."""
     analyzer = agent or create_analyzer_agent(
@@ -105,11 +123,33 @@ async def analyze_new_meal(
     if audio_bytes:
         parts.append(BinaryContent(data=audio_bytes, media_type=audio_media_type))
 
+    if flow_name_override is not None:
+        flow_name: TelemetryEventType | str = flow_name_override
+    elif image_bytes:
+        flow_name = TelemetryEventType.MEAL_PHOTO
+    elif audio_bytes:
+        flow_name = TelemetryEventType.MEAL_AUDIO
+    else:
+        flow_name = TelemetryEventType.MEAL_TEXT
+
+    input_tags: list[str] = []
+    if image_bytes:
+        input_tags.append("[photo]")
+    if audio_bytes:
+        input_tags.append("[audio]")
+    if caption_or_text:
+        input_tags.append(caption_or_text)
+
     result = await run_agent_with_timeout(
         analyzer,
         parts,
         timeout=_ANALYZER_TIMEOUT_SECONDS,
         owns_agent=agent is None,
+        flow_name=flow_name,
+        provider=llm_config.provider.value,
+        model_name=llm_config.default_model,
+        user_input_excerpt=" ".join(input_tags) or None,
+        output_excerpt_fn=_summarize_meal_output,
     )
     history_json = result.all_messages_json().decode("utf-8")
     return result.output, history_json
@@ -158,12 +198,23 @@ async def refine_meal(
     if audio_bytes:
         parts.append(BinaryContent(data=audio_bytes, media_type=audio_media_type))
 
+    refine_tags: list[str] = []
+    if audio_bytes:
+        refine_tags.append("[audio]")
+    if refinement_text:
+        refine_tags.append(refinement_text)
+
     result = await run_agent_with_timeout(
         analyzer,
         parts,
         timeout=_ANALYZER_TIMEOUT_SECONDS,
         owns_agent=agent is None,
         message_history=history,
+        flow_name=TelemetryEventType.MEAL_REFINE,
+        provider=llm_config.provider.value,
+        model_name=llm_config.default_model,
+        user_input_excerpt=" ".join(refine_tags) or None,
+        output_excerpt_fn=_summarize_meal_output,
     )
     updated_history_json = result.all_messages_json().decode("utf-8")
     return result.output, updated_history_json

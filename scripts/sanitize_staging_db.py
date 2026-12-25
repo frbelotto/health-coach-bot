@@ -19,6 +19,7 @@ PURGE_TABLES: tuple[str, ...] = (
     "meal_drafts",
     "logged_entries",
     "coach_messages",
+    "telemetry_events",
 )
 KNOWN_TABLES: frozenset[str] = frozenset({"users", *RETAIN_ADMIN_TABLES, *PURGE_TABLES})
 

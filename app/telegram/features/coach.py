@@ -1,6 +1,7 @@
 """Health Coach views and AI workflows: /today, /summary, weekly job runner, and Strategy 30d."""
 
 import logging
+import time
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -12,6 +13,7 @@ from app.db import Database, UserRecord
 from app.google_health.client import GoogleHealthClient
 from app.google_health.queries import get_daily_summary, get_health_range_summary
 from app.google_health.scoped import GoogleHealthAPIError, GoogleHealthAuthError
+from app.observability import TelemetryEventType, TelemetryStatus
 from app.telegram.deps import (
     I18nLike,
     authorized_user_context,
@@ -19,9 +21,11 @@ from app.telegram.deps import (
     effective_chat_id,
     execute_ai_flow,
     get_authorized_and_i18n,
+    get_observability_hub,
     get_user_llm_config_or_prompt,
     refresh_for_retry,
     scope_gh_client,
+    user_observability_context,
 )
 from app.telegram.formatters import format_daily_summary
 from app.telegram.messaging import reply_html_safe, reply_text_for_flow
@@ -70,24 +74,50 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if auth is None or not update.message:
         return
     user, i18n = auth
-    gh_client = scope_gh_client(
-        context.bot_data["gh_client"], user.telegram_user_id, i18n.language_code
-    )
-    today = datetime.now(i18n.tz).date()
-    bot = getattr(context, "bot", None)
-    chat_id = effective_chat_id(update)
-    try:
-        async with keep_typing(bot, chat_id, chat=update.message.chat):
-            summary = await get_daily_summary(gh_client, target_date=today, tz=i18n.tz)
-    except GoogleHealthAuthError as exc:
-        await update.message.reply_text(f"🔐 {i18n.msg(f'auth_errors.{exc.error_key}')}")
-        return
-    except GoogleHealthAPIError:
-        logger.exception("Google Health API error fetching /today data")
-        await update.message.reply_text(i18n.msg("today.error"))
-        return
+    hub = get_observability_hub(getattr(context, "bot_data", None))
+    started = time.monotonic()
+    async with user_observability_context(user.telegram_user_id, context):
+        gh_client = scope_gh_client(
+            context.bot_data["gh_client"], user.telegram_user_id, i18n.language_code
+        )
+        today = datetime.now(i18n.tz).date()
+        bot = getattr(context, "bot", None)
+        chat_id = effective_chat_id(update)
+        try:
+            async with keep_typing(bot, chat_id, chat=update.message.chat):
+                summary = await get_daily_summary(gh_client, target_date=today, tz=i18n.tz)
+        except GoogleHealthAuthError as exc:
+            if hub is not None:
+                await hub.emit_telemetry(
+                    telegram_user_id=user.telegram_user_id,
+                    event_type=TelemetryEventType.CMD_TODAY,
+                    status=TelemetryStatus.ERROR,
+                    latency_ms=round((time.monotonic() - started) * 1000),
+                    error_kind="GoogleHealthAuthError",
+                )
+            await update.message.reply_text(f"🔐 {i18n.msg(f'auth_errors.{exc.error_key}')}")
+            return
+        except GoogleHealthAPIError:
+            logger.exception("Google Health API error fetching /today data")
+            if hub is not None:
+                await hub.emit_telemetry(
+                    telegram_user_id=user.telegram_user_id,
+                    event_type=TelemetryEventType.CMD_TODAY,
+                    status=TelemetryStatus.ERROR,
+                    latency_ms=round((time.monotonic() - started) * 1000),
+                    error_kind="GoogleHealthAPIError",
+                )
+            await update.message.reply_text(i18n.msg("today.error"))
+            return
 
-    await reply_html_safe(update.message, format_daily_summary(summary, i18n=i18n))
+        if hub is not None:
+            await hub.emit_telemetry(
+                telegram_user_id=user.telegram_user_id,
+                event_type=TelemetryEventType.CMD_TODAY,
+                status=TelemetryStatus.OK,
+                latency_ms=round((time.monotonic() - started) * 1000),
+            )
+        await reply_html_safe(update.message, format_daily_summary(summary, i18n=i18n))
 
 
 async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

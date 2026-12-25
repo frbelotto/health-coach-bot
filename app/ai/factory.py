@@ -28,6 +28,7 @@ from app.llm_types import (
     KeyValidationStatus,
     UserLLMConfig,
 )
+from app.observability import mark_ai_fallback_triggered
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,7 @@ def _should_fallback_on_exception(exc: Exception) -> bool:
     if not should_fallback:
         return False
 
+    mark_ai_fallback_triggered()
     logger.warning(
         "Model fallback triggered (%s); trying next model...",
         classification.log_summary or exc.__class__.__name__,

@@ -18,6 +18,7 @@ from app.google_health.client import GoogleHealthClient
 from app.google_health.scoped import ScopedGoogleHealthClient
 from app.i18n.service import I18nLike, I18nService, UserI18nView, i18n_for_user
 from app.llm_types import UserLLMConfig
+from app.observability import ObservabilityHub, bind_user_context
 from app.telegram.auth import get_authorized_user
 from app.telegram.chunking import resolve_reply_target
 from app.telegram.concurrency import get_user_locks
@@ -104,24 +105,42 @@ async def refresh_for_retry(
     return active_user, active_i18n, active_llm
 
 
+def get_observability_hub(bot_data: dict[str, object] | None) -> ObservabilityHub | None:
+    """Return the shared ``ObservabilityHub`` from ``bot_data`` when configured."""
+    if not isinstance(bot_data, dict):
+        return None
+    hub = bot_data.get("observability")
+    return hub if isinstance(hub, ObservabilityHub) else None
+
+
+@asynccontextmanager
+async def user_observability_context(
+    user_id: int | None,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> AsyncIterator[None]:
+    """Bind ``user_id`` and the shared ``ObservabilityHub`` for non-locked handlers."""
+    hub = get_observability_hub(getattr(context, "bot_data", None))
+    with bind_user_context(user_id, hub=hub):
+        yield
+
+
 @asynccontextmanager
 async def authorized_user_context(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ) -> AsyncIterator[tuple[UserRecord, UserI18nView] | None]:
-    """Authorize sender, acquire per-user lock, and re-fetch user/i18n inside the lock.
-
-    Yields ``None`` if the sender is unauthorized or was revoked before lock acquisition.
-    """
+    """Authorize sender, bind observability context, acquire per-user lock, and re-fetch."""
     auth = await get_authorized_and_i18n(update, context)
     if auth is None:
         yield None
         return
     user, _i18n = auth
     user_id = user.telegram_user_id
-    async with get_user_locks(context.bot_data).acquire(user_id):
-        refreshed = await refresh_user_and_i18n(context, user_id)
-        yield refreshed
+    hub = get_observability_hub(getattr(context, "bot_data", None))
+    with bind_user_context(user_id, hub=hub):
+        async with get_user_locks(context.bot_data).acquire(user_id):
+            refreshed = await refresh_user_and_i18n(context, user_id)
+            yield refreshed
 
 
 def scope_gh_client(

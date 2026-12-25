@@ -9,13 +9,16 @@ from typing import Any
 
 from app.ai.errors import AIErrorAction, classify_ai_error
 from app.i18n.service import I18nLike
+from app.observability import (
+    ObservabilityHub,
+    TelemetryEventType,
+    TelemetryStatus,
+    bind_user_context,
+)
 from app.telegram.concurrency import UserLockManager
 from app.telegram.messaging import edit_message_safe, replace_or_send_notice
 from app.telegram.progress import ProgressTracker
-from app.telegram.retry.cards import (
-    format_initial_retry_alert,
-    notify_retry_status,
-)
+from app.telegram.retry.cards import format_initial_retry_alert, notify_retry_status
 from app.telegram.retry.execution import (
     fire_on_terminal,
     run_locked_retry_attempt,
@@ -53,6 +56,7 @@ class RetryQueueService:
         max_concurrency: int = AI_RETRY_MAX_CONCURRENCY,
         rng: random.Random | None = None,
         user_locks: UserLockManager | None = None,
+        observability_hub: ObservabilityHub | None = None,
     ) -> None:
         self.retry_delays = retry_delays
         self.jitter_ratio = jitter_ratio
@@ -62,6 +66,7 @@ class RetryQueueService:
         self._rng = rng or random.Random()
         self._tasks: dict[str, RetryTask] = {}
         self.user_locks: UserLockManager = user_locks or UserLockManager()
+        self.observability_hub = observability_hub
         self._semaphore = asyncio.Semaphore(max_concurrency)
 
     def _compute_delay(self, base_seconds: int) -> float:
@@ -385,6 +390,13 @@ class RetryQueueService:
                     classification.kind,
                 )
             await self._notify_status(task, bot=bot, i18n=i18n, text=alert_text, with_keyboard=True)
+            if self.observability_hub is not None:
+                await self.observability_hub.emit_telemetry(
+                    telegram_user_id=telegram_user_id,
+                    event_type=TelemetryEventType.RETRY_QUEUED,
+                    status=TelemetryStatus.RETRY_QUEUED,
+                    error_kind=classification.kind.value,
+                )
             return False
 
     async def execute_task(
@@ -423,15 +435,16 @@ class RetryQueueService:
                 return "unavailable"
 
             self._clear_scheduled_job(task)
-            return await run_locked_retry_attempt(
-                task,
-                tasks=self._tasks,
-                bot=bot,
-                job_queue=job_queue,
-                owner_i18n=task.owner_i18n or i18n,
-                manual_trigger=manual_trigger,
-                retry_delays=self.retry_delays,
-                schedule_or_manual=self._schedule_rescheduled,
-                notify=self._notify_status,
-                drop=self._drop_task,
-            )
+            with bind_user_context(task.telegram_user_id, hub=self.observability_hub):
+                return await run_locked_retry_attempt(
+                    task,
+                    tasks=self._tasks,
+                    bot=bot,
+                    job_queue=job_queue,
+                    owner_i18n=task.owner_i18n or i18n,
+                    manual_trigger=manual_trigger,
+                    retry_delays=self.retry_delays,
+                    schedule_or_manual=self._schedule_rescheduled,
+                    notify=self._notify_status,
+                    drop=self._drop_task,
+                )

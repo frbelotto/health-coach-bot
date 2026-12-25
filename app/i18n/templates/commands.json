@@ -11,5 +11,6 @@
   "invite": "Generate a single-use invite link and onboarding guide",
   "users": "List active users and capacity",
   "revoke": "Revoke a user's access and purge their data",
-  "announce": "Preview and broadcast an admin announcement"
+  "announce": "Preview and broadcast an admin announcement",
+  "stats": "Show admin telemetry and runtime health dashboard"
 }
