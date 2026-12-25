@@ -298,9 +298,9 @@ def test_logfire_enforces_no_content_and_scrubs_oauth_code_and_state(tmp_path: P
         assert enabled is True
         fake_logfire.configure.assert_called_once()
         fake_logfire.instrument_pydantic_ai.assert_called_once()
-        inst_settings = fake_logfire.instrument_pydantic_ai.call_args.args[0]
-        assert inst_settings.include_content is False
-        assert inst_settings.include_binary_content is False
+        inst_kwargs = fake_logfire.instrument_pydantic_ai.call_args.kwargs
+        assert inst_kwargs["include_content"] is False
+        assert inst_kwargs["include_binary_content"] is False
 
         fake_app = object()
         logfire_setup.instrument_fastapi_app(fake_app, enabled=True)  # type: ignore[arg-type]

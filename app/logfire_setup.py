@@ -81,8 +81,8 @@ def configure_logfire(
 
     Constraints:
         - Must remain 100% inert when ``settings.logfire_token`` is ``None``.
-        - Must always pass ``InstrumentationSettings(include_content=False,
-          include_binary_content=False)`` so prompts, photos, voice notes, and
+        - Must always pass ``include_content=False`` and
+          ``include_binary_content=False`` to ``instrument_pydantic_ai`` so prompts, photos, voice notes, and
           health data never leave the server.
     """
     if settings.logfire_token is None:
@@ -91,7 +91,6 @@ def configure_logfire(
         return False
 
     import logfire
-    from pydantic_ai.agent import InstrumentationSettings
 
     logfire.configure(
         token=settings.logfire_token.get_secret_value(),
@@ -101,10 +100,8 @@ def configure_logfire(
         scrubbing=build_logfire_scrubbing_options(),
     )
     logfire.instrument_pydantic_ai(
-        InstrumentationSettings(
-            include_content=False,
-            include_binary_content=False,
-        )
+        include_content=False,
+        include_binary_content=False,
     )
     logger.info("Opt-in Pydantic Logfire enabled (content/binary export disabled).")
     return True
