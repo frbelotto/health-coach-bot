@@ -25,7 +25,7 @@ from app.config import Settings, get_settings
 from app.db import Database
 from app.google_health.client import GoogleHealthClient
 from app.i18n.invite_guide import InviteGuideService
-from app.i18n.service import I18nService
+from app.i18n.service import I18nService, i18n_for_user
 from app.oauth_server import create_oauth_app
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.concurrency import (
@@ -181,10 +181,7 @@ async def run() -> None:
         user = await db.get_user(telegram_user_id)
         if user is None:
             return
-        user_i18n = i18n.for_user(
-            user.language_code or "en",
-            iana_timezone=user.iana_timezone or "UTC",
-        )
+        user_i18n = i18n_for_user(i18n, user)
         if status == "connected":
             text = user_i18n.msg("auth.connected_notify")
             if missing_scopes:

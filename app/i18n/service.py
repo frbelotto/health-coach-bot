@@ -5,10 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from typing import Any, Protocol
+from zoneinfo import ZoneInfo
 
 from telegram import BotCommand
 
@@ -17,31 +16,26 @@ from app.i18n._common import (
     TEMPLATES_DIR,
     LocalizedCacheBase,
     atomic_write_json,
-    diagnose_translation_issue,
     hash_catalog,
     is_english_code,
     load_json_dict,
-    looks_untranslated,
     normalize_language_code,
-    normalize_translation,
 )
 from app.i18n.translator import translate_all_catalogs
+from app.i18n.validation import (
+    ADMIN_COMMAND_ORDER,
+    COMMAND_ORDER,
+    LocaleCatalog,
+    UserI18nView,
+    _collect_repair_entries,
+    _has_invalid_entries,
+    _merge_repaired,
+    _validate_catalog,
+)
 from app.llm_types import UserLLMConfig
 
 logger = logging.getLogger(__name__)
 
-COMMAND_ORDER = (
-    "start",
-    "barcode",
-    "today",
-    "summary",
-    "profile",
-    "llm",
-    "auth",
-    "disconnect",
-    "delete_data",
-)
-ADMIN_COMMAND_ORDER = ("invite", "users", "revoke", "announce")
 _MAX_DEGRADED_LOCALE_RATIO = 0.10
 
 CatalogTranslatorFn = Callable[
@@ -49,145 +43,17 @@ CatalogTranslatorFn = Callable[
 ]
 
 
-def _validate_catalog(
-    translated: dict[str, str],
-    template: dict[str, str],
-    catalog_name: str,
-) -> dict[str, str]:
-    """Validate non-empty strings, `.format(...)` placeholders, and Telegram HTML with EN fallback."""
-    validated: dict[str, str] = {}
-    for key, base_text in template.items():
-        raw_candidate = translated.get(key)
-        candidate = (
-            normalize_translation(raw_candidate, base_text)
-            if isinstance(raw_candidate, str)
-            else raw_candidate
-        )
-        issue = diagnose_translation_issue(candidate, base_text)
-        if issue is None and isinstance(candidate, str):
-            validated[key] = candidate
-        else:
-            logger.warning(
-                "Invalid or missing translation for %s.%s (%s); falling back to English template.",
-                catalog_name,
-                key,
-                issue,
-            )
-            validated[key] = base_text
-    return validated
-
-
-def _has_invalid_entries(translated: dict[str, str], template: dict[str, str]) -> bool:
-    """Return True if any entry in a catalog fails hard validation."""
-    return any(
-        diagnose_translation_issue(translated.get(key), base_text) is not None
-        for key, base_text in template.items()
-    )
-
-
-def _collect_repair_entries(
-    translated: dict[str, str],
-    template: dict[str, str],
-    catalog_name: str,
-) -> tuple[dict[str, str], dict[str, str]]:
-    """Collect failed or seemingly untranslated entries and diagnostic hints for targeted retry."""
-    subset: dict[str, str] = {}
-    hints: dict[str, str] = {}
-    for key, base_text in template.items():
-        raw_candidate = translated.get(key)
-        candidate = (
-            normalize_translation(raw_candidate, base_text)
-            if isinstance(raw_candidate, str)
-            else raw_candidate
-        )
-        issue = diagnose_translation_issue(candidate, base_text)
-        if issue is not None:
-            subset[key] = base_text
-            hints[f"{catalog_name}.{key}"] = issue
-        elif isinstance(candidate, str) and looks_untranslated(candidate, base_text):
-            subset[key] = base_text
-            hints[f"{catalog_name}.{key}"] = "appears untranslated (identical to English)"
-    return subset, hints
-
-
-def _merge_repaired(
-    original: dict[str, str],
-    repaired: dict[str, str],
-    retry_subset: dict[str, str],
-) -> dict[str, str]:
-    """Merge valid repaired entries into the original catalog without clobbering good entries."""
-    merged = dict(original)
-    for key, base_text in retry_subset.items():
-        if key in repaired and isinstance(repaired[key], str):
-            candidate = normalize_translation(repaired[key], base_text)
-            if diagnose_translation_issue(candidate, base_text) is None:
-                merged[key] = candidate
-    return merged
-
-
-@dataclass(frozen=True, slots=True)
-class LocaleCatalog:
-    """Validated UI translation catalogs for a single language."""
-
-    buttons: dict[str, str]
-    commands: dict[str, str]
-    messages: dict[str, str]
-
-
-@dataclass(frozen=True, slots=True)
-class UserI18nView:
-    """Immutable per-user localization view bound to a language and ZoneInfo timezone."""
-
-    language_code: str
-    language_name: str
-    iana_timezone: str
-    catalog: LocaleCatalog
-    base_catalog: LocaleCatalog
-    onboarding_templates: dict[str, str]
+class UserLocaleProtocol(Protocol):
+    """Structural interface for user objects carrying locale and timezone fields."""
 
     @property
-    def tz(self) -> ZoneInfo:
-        try:
-            return ZoneInfo(self.iana_timezone)
-        except ZoneInfoNotFoundError:
-            return ZoneInfo("UTC")
+    def language_code(self) -> str | None: ...
 
-    def onboarding(self, key: str, **kwargs: Any) -> str:
-        """Render an English-only onboarding template string."""
-        template = self.onboarding_templates.get(key, key)
-        if not kwargs:
-            return template
-        try:
-            return template.format(**kwargs)
-        except KeyError, ValueError, IndexError:
-            return template
+    @property
+    def language_name(self) -> str | None: ...
 
-    def button(self, key: str) -> str:
-        """Return a localized inline button label."""
-        return self.catalog.buttons.get(key) or self.base_catalog.buttons.get(key, key)
-
-    def command(self, key: str) -> str:
-        """Return a localized Telegram slash command description."""
-        return self.catalog.commands.get(key) or self.base_catalog.commands.get(key, key)
-
-    def msg(self, key: str, **kwargs: Any) -> str:
-        """Render a localized structural message with defensive English fallback."""
-        template = self.catalog.messages.get(key) or self.base_catalog.messages.get(key, key)
-        if not kwargs:
-            return template
-        try:
-            return template.format(**kwargs)
-        except KeyError, ValueError, IndexError:
-            fallback = self.base_catalog.messages.get(key, key)
-            try:
-                return fallback.format(**kwargs)
-            except KeyError, ValueError, IndexError:
-                return fallback
-
-    def bot_commands(self, *, is_admin: bool = False) -> list[BotCommand]:
-        """Build Telegram BotCommand entries using localized descriptions."""
-        order = COMMAND_ORDER + ADMIN_COMMAND_ORDER if is_admin else COMMAND_ORDER
-        return [BotCommand(command=cmd, description=self.command(cmd)[:256]) for cmd in order]
+    @property
+    def iana_timezone(self) -> str | None: ...
 
 
 class I18nService(LocalizedCacheBase[LocaleCatalog]):
@@ -471,14 +337,34 @@ class I18nService(LocalizedCacheBase[LocaleCatalog]):
         return self._english_view.bot_commands(is_admin=is_admin)
 
 
+I18nLike = I18nService | UserI18nView
+
+
+def i18n_for_user(
+    service: I18nService,
+    user: UserLocaleProtocol | None,
+) -> UserI18nView:
+    """Resolve a UserI18nView from a user record, defaulting safely to en-US/UTC when None."""
+    if user is None:
+        return service.for_user(None)
+    return service.for_user(
+        user.language_code,
+        language_name=user.language_name,
+        iana_timezone=user.iana_timezone,
+    )
+
+
 __all__ = [
     "ADMIN_COMMAND_ORDER",
     "COMMAND_ORDER",
     "TEMPLATES_DIR",
     "CatalogTranslatorFn",
+    "I18nLike",
     "I18nService",
     "LocaleCatalog",
     "UserI18nView",
+    "UserLocaleProtocol",
+    "i18n_for_user",
     "is_english_code",
     "normalize_language_code",
 ]

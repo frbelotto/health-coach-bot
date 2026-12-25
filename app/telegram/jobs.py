@@ -14,7 +14,7 @@ from app.ai.errors import AIErrorAction, classify_ai_error
 from app.config import Settings
 from app.db import Database, UserRecord
 from app.google_health.client import GoogleHealthClient
-from app.i18n.service import I18nService
+from app.i18n.service import I18nService, i18n_for_user
 from app.oauth_server import build_authorization_url
 from app.telegram.announcements import (
     ANNOUNCEMENT_DISPATCH_INTERVAL_SECONDS,
@@ -54,10 +54,7 @@ async def periodic_cleanup_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     await on_term("expired")
                 if i18n is not None and expired.status_message_id is not None:
                     exp_user = await db.get_user(expired.telegram_user_id)
-                    exp_i18n = i18n.for_user(
-                        exp_user.language_code if exp_user else None,
-                        iana_timezone=exp_user.iana_timezone if exp_user else None,
-                    )
+                    exp_i18n = i18n_for_user(i18n, exp_user)
                     await edit_message_safe(
                         context.bot,
                         chat_id=expired.chat_id,
@@ -109,11 +106,7 @@ async def check_oauth_expiry_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             continue
         if now - tokens.refresh_issued_at < timedelta(days=6):
             continue
-        user_i18n = i18n.for_user(
-            user.language_code,
-            language_name=user.language_name,
-            iana_timezone=user.iana_timezone,
-        )
+        user_i18n = i18n_for_user(i18n, user)
         try:
             google_url = await build_authorization_url(
                 settings, db, user.telegram_user_id, ttl_minutes=24 * 60
@@ -184,11 +177,7 @@ async def _dispatch_weekly_summary_for_user(
         if tokens is None:
             return
 
-        user_i18n = i18n.for_user(
-            user.language_code,
-            language_name=user.language_name,
-            iana_timezone=user.iana_timezone,
-        )
+        user_i18n = i18n_for_user(i18n, user)
 
         async def _mark_done() -> None:
             await db.mark_weekly_summary_sent(user.telegram_user_id, week_key)
@@ -228,11 +217,7 @@ async def _dispatch_weekly_summary_for_user(
                     await _mark_done()
                     return
                 active_user = refreshed_user
-                active_i18n = i18n.for_user(
-                    active_user.language_code,
-                    language_name=active_user.language_name,
-                    iana_timezone=active_user.iana_timezone,
-                )
+                active_i18n = i18n_for_user(i18n, active_user)
                 refreshed_llm = await db.get_user_llm_config(uid)
                 refreshed_tokens = await db.get_oauth_tokens(uid)
                 if refreshed_llm is None or refreshed_tokens is None:

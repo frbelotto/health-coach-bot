@@ -12,7 +12,7 @@ from telegram.ext import ContextTypes
 from app.config import Settings
 from app.db import Database
 from app.google_health.client import GoogleHealthClient
-from app.i18n.service import I18nService
+from app.i18n.service import I18nService, i18n_for_user
 from app.telegram.auth import get_authorized_user
 from app.telegram.concurrency import get_user_locks
 from app.telegram.deps import scope_gh_client
@@ -70,11 +70,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 return
             active_user = refreshed
 
-        i18n = i18n_service.for_user(
-            active_user.language_code,
-            language_name=active_user.language_name,
-            iana_timezone=active_user.iana_timezone,
-        )
+        i18n = i18n_for_user(i18n_service, active_user)
         gh_client = (
             scope_gh_client(raw_gh, user.id, i18n.language_code) if raw_gh is not None else None
         )

@@ -19,7 +19,7 @@ from app.ai.models import HydrationItem, MealAnalysisResult, MealItem
 from app.google_health.models import MealType
 
 if TYPE_CHECKING:
-    from app.telegram.deps import I18nLike
+    from app.i18n.service import I18nLike
 
 logger = logging.getLogger(__name__)
 

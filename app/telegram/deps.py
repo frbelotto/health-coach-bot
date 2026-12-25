@@ -15,7 +15,7 @@ from app.ai.errors import AIErrorKind, classify_ai_error
 from app.ai.personas import PRESET_PERSONAS, CoachBehaviorConfig, CoachPersona
 from app.db import Database, UserRecord
 from app.google_health.client import GoogleHealthClient, ScopedGoogleHealthClient
-from app.i18n.service import I18nService, UserI18nView
+from app.i18n.service import I18nLike, I18nService, UserI18nView, i18n_for_user
 from app.llm_types import UserLLMConfig
 from app.telegram.auth import get_authorized_user
 from app.telegram.messaging import send_message_safe
@@ -25,8 +25,6 @@ if TYPE_CHECKING:
     from app.telegram.retry_queue import RetryOperation, RetryQueueService
 
 logger = logging.getLogger(__name__)
-
-I18nLike = I18nService | UserI18nView
 
 
 def effective_chat_id(update: Update) -> int | None:
@@ -54,11 +52,7 @@ async def refresh_user_and_i18n(
     if user is None:
         return None
     i18n_service: I18nService = context.bot_data["i18n"]
-    return user, i18n_service.for_user(
-        user.language_code,
-        language_name=user.language_name,
-        iana_timezone=user.iana_timezone,
-    )
+    return user, i18n_for_user(i18n_service, user)
 
 
 async def get_authorized_and_i18n(
@@ -71,11 +65,7 @@ async def get_authorized_and_i18n(
     if user is None:
         return None
     i18n_service: I18nService = context.bot_data["i18n"]
-    view = i18n_service.for_user(
-        user.language_code,
-        language_name=user.language_name,
-        iana_timezone=user.iana_timezone,
-    )
+    view = i18n_for_user(i18n_service, user)
     return user, view
 
 

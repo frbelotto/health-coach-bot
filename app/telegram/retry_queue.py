@@ -15,7 +15,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import Forbidden, TelegramError
 
 from app.ai.errors import AIErrorAction, AIErrorKind, classify_ai_error, format_delay_label
-from app.i18n.service import I18nService, UserI18nView
+from app.i18n.service import I18nLike
 from app.telegram.concurrency import UserLockManager
 from app.telegram.messaging import (
     edit_message_safe,
@@ -23,8 +23,6 @@ from app.telegram.messaging import (
     send_message_safe,
 )
 from app.telegram.progress import ProgressTracker, keep_typing
-
-I18nLike = I18nService | UserI18nView
 
 logger = logging.getLogger(__name__)
 

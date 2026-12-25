@@ -15,7 +15,13 @@ from telegram.ext import ApplicationHandlerStop, ContextTypes
 from app.ai.personas import CoachPersona
 from app.config import Settings
 from app.db import Database, UserRecord
-from app.i18n.service import I18nService, UserI18nView, normalize_language_code
+from app.i18n.service import (
+    I18nLike,
+    I18nService,
+    UserI18nView,
+    i18n_for_user,
+    normalize_language_code,
+)
 from app.i18n.translator import parse_onboarding_input
 from app.telegram.auth import (
     extract_invite_token,
@@ -25,7 +31,7 @@ from app.telegram.auth import (
     sync_user_commands,
 )
 from app.telegram.concurrency import get_user_locks
-from app.telegram.deps import I18nLike, build_persona_keyboard_rows
+from app.telegram.deps import build_persona_keyboard_rows
 from app.telegram.features.account import build_start_welcome_html
 from app.telegram.features.llm_setup import (
     build_provider_selection_keyboard,
@@ -149,14 +155,10 @@ async def resolve_user_i18n(
     """Resolve a user's localized UI view, regenerating ephemeral locales lazily if needed."""
     i18n: I18nService = context.bot_data["i18n"]
     if not user.language_code:
-        return i18n.for_user("en-US", iana_timezone=user.iana_timezone)
+        return i18n_for_user(i18n, user)
 
     if i18n.has_cached_locale(user.language_code):
-        view = i18n.for_user(
-            user.language_code,
-            language_name=user.language_name,
-            iana_timezone=user.iana_timezone,
-        )
+        view = i18n_for_user(i18n, user)
         await _sync_user_commands_if_stale(context, user=user, view=view, i18n=i18n)
         return view
 

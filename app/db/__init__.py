@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from app.db.base import DatabaseBase
 from app.db.crypto import hash_invite_token, hash_oauth_state
+from app.db.invites import InvitesMixin
 from app.db.meals import MealsMixin
 from app.db.messaging import MessagingMixin
 from app.db.models import (
@@ -20,10 +21,19 @@ from app.db.models import (
     UserRecord,
 )
 from app.db.oauth import OAuthMixin
+from app.db.profiles import ProfilesMixin
 from app.db.users import UsersMixin
 
 
-class Database(UsersMixin, OAuthMixin, MealsMixin, MessagingMixin, DatabaseBase):
+class Database(
+    UsersMixin,
+    InvitesMixin,
+    ProfilesMixin,
+    OAuthMixin,
+    MealsMixin,
+    MessagingMixin,
+    DatabaseBase,
+):
     """Unified async SQLite persistence facade across all application domains."""
 
 

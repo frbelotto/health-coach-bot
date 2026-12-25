@@ -698,3 +698,34 @@ async def test_onb_persona_custom_clears_conflicting_states(tmp_path: Path) -> N
     assert 555 not in bot_data.get(LLM_SETUP_STATES_KEY, {})  # type: ignore[operator]
     assert 555 not in bot_data.get(ADMIN_ANNOUNCE_STATES_KEY, {})  # type: ignore[operator]
     assert 555 in bot_data.get(CUSTOM_PERSONA_STATES_KEY, {})  # type: ignore[operator]
+
+
+@pytest.mark.asyncio
+async def test_i18n_for_user_preserves_locale_fields_and_defaults_none(tmp_path: Path) -> None:
+    """i18n_for_user preserves language_name and iana_timezone and defaults None to en-US/UTC."""
+    from app.i18n.service import I18nLike, i18n_for_user
+
+    i18n = I18nService(tmp_path / "locales")
+    await i18n.ensure_locale(
+        "pt-BR",
+        language_name="Português (Brasil)",
+        iana_timezone="America/Sao_Paulo",
+        llm_config=TEST_LLM_CONFIG,
+        translator=AsyncMock(return_value=_make_catalogs(i18n, "[pt-BR]")),
+    )
+
+    user = SimpleNamespace(
+        language_code="pt-BR",
+        language_name="Português (Brasil)",
+        iana_timezone="America/Sao_Paulo",
+    )
+    view: I18nLike = i18n_for_user(i18n, user)
+    assert view.language_code == "pt-BR"
+    assert view.language_name == "Português (Brasil)"
+    assert view.iana_timezone == "America/Sao_Paulo"
+    assert "[pt-BR]" in view.msg("today.header", date="2026-12-07")
+
+    default_view = i18n_for_user(i18n, None)
+    assert default_view.language_code == "en-US"
+    assert default_view.language_name == "English"
+    assert default_view.iana_timezone == "UTC"

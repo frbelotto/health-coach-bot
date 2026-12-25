@@ -27,7 +27,7 @@ from app.google_health.oauth import (
     extract_oauth_error_code,
     revoke_google_token,
 )
-from app.i18n.service import I18nService
+from app.i18n.service import I18nService, i18n_for_user
 
 logger = logging.getLogger(__name__)
 
@@ -294,10 +294,7 @@ def create_oauth_app(
                 status_code=400,
             )
 
-        user_i18n = active_i18n.for_user(
-            user.language_code or "en",
-            iana_timezone=user.iana_timezone or "UTC",
-        )
+        user_i18n = i18n_for_user(active_i18n, user)
         user_title = user_i18n.msg("oauth_page.title")
 
         try:
