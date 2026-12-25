@@ -200,9 +200,12 @@ async def test_preserves_customized_google_and_non_google_configs(tmp_path: Path
 @pytest.mark.parametrize(
     "raw_fallbacks",
     [
+        "",
         "{not valid json",
         '{"a": 1}',
         "[123]",
+        '["gemini-3.8-flash", 123]',
+        "[" * 1200 + "]" * 1200,
     ],
 )
 async def test_malformed_or_non_list_fallback_json_is_skipped_and_counted_as_custom(
@@ -344,3 +347,58 @@ async def test_sanitize_staging_database_preserves_user_version_across_vacuum(
     assert json.dumps(loaded.fallback_models) == json.dumps(
         list(PROVIDER_PRESETS[AllowedProvider.GOOGLE].fallback_models)
     )
+
+
+@pytest.mark.asyncio
+async def test_empty_database_sets_user_version_with_zero_counts(tmp_path: Path) -> None:
+    db_path = tmp_path / "empty.db"
+    db = Database(db_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+
+    assert await _get_user_version(db_path) == 1
+    assert db.last_google_preset_migration == GooglePresetMigrationResult(
+        executed=True,
+        migrated=0,
+        custom_kept=0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_mid_migration_error_rolls_back_rows_and_user_version(tmp_path: Path) -> None:
+    db_path = tmp_path / "rollback.db"
+    seed_db = await _seed_pre_v1_db(db_path)
+    await seed_db.save_user_llm_config(100, _legacy_google_config("AIzaUser100LegacyKey"))
+    await _add_user(seed_db, 201)
+    await seed_db.save_user_llm_config(201, _legacy_google_config("AIzaUser201LegacyKey"))
+    async with aiosqlite.connect(db_path) as conn:
+        await conn.execute(
+            """
+            CREATE TRIGGER fail_on_user_201
+            BEFORE UPDATE ON user_llm_config
+            WHEN NEW.telegram_user_id = 201
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated migration error');
+            END;
+            """
+        )
+        await conn.commit()
+    await _set_user_version(db_path, 0)
+
+    failing_db = Database(db_path, encryption_key=TEST_FERNET_KEY)
+    with pytest.raises(aiosqlite.IntegrityError, match="simulated migration error"):
+        await failing_db.init()
+
+    assert failing_db.last_google_preset_migration is None
+    assert await _get_user_version(db_path) == 0
+
+    async with aiosqlite.connect(db_path) as conn:
+        await conn.execute("DROP TRIGGER fail_on_user_201")
+        rows = await (
+            await conn.execute(
+                "SELECT telegram_user_id, default_model FROM user_llm_config ORDER BY telegram_user_id"
+            )
+        ).fetchall()
+    assert [(int(r[0]), str(r[1])) for r in rows] == [
+        (100, "gemini-3.8-flash"),
+        (201, "gemini-3.8-flash"),
+    ]

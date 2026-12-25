@@ -62,7 +62,7 @@ class DatabaseBase(FernetCryptoMixin):
             return False
 
     async def init(self) -> None:
-        """Create schema, enforce WAL, verify encryption key, and tighten DB file permissions."""
+        """Create schema, enforce WAL, verify encryption key, run startup migrations, and tighten DB file permissions."""
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         restrict_path_permissions(self.db_path.parent, 0o700)
         async with self._connect() as conn:

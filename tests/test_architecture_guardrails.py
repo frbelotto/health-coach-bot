@@ -321,7 +321,9 @@ def _warn_if_one_off_migration_expired(
                 f"RETIRE-AFTER: {retire_in_version} — current version is {current_version}. "
                 "Remove the disposable one-off Google preset migration in "
                 "app/db/migrations.py, app/db/base.py, app/main.py, app/telegram/alerts.py, "
-                "and tests/test_llm_preset_migration.py (and temporary startup-alert assertions). "
+                "tests/test_llm_preset_migration.py, the temporary startup-alert assertions in "
+                "tests/test_telemetry_and_stats.py, and the temporary retirement-warning "
+                "import/helpers/tests in tests/test_architecture_guardrails.py. "
                 f"Keep PRAGMA user_version >= {schema_user_version} reserved so future migrations "
                 f"start at >= {schema_user_version + 1}."
             ),
@@ -366,6 +368,8 @@ def test_one_off_migration_retirement_warning_triggers_at_target_version() -> No
             "app/main.py",
             "app/telegram/alerts.py",
             "tests/test_llm_preset_migration.py",
+            "tests/test_telemetry_and_stats.py",
+            "tests/test_architecture_guardrails.py",
         ):
             assert path in msg
         assert "PRAGMA user_version >= 1" in msg

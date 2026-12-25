@@ -6,11 +6,13 @@ Post-deploy cleanup checklist once production has started on >= 0.5.2 and versio
    ``PRAGMA user_version >= 1`` recorded/reserved so future migrations start at >= 2).
 2. Remove the disposable ``last_google_preset_migration`` hook from ``app/db/base.py``,
    ``app/main.py``, and ``app/telegram/alerts.py``.
-3. Remove ``tests/test_llm_preset_migration.py`` and the temporary startup-alert
-   migration assertions in ``tests/test_telemetry_and_stats.py``.
+3. Remove ``tests/test_llm_preset_migration.py``, the temporary startup-alert
+   migration assertions in ``tests/test_telemetry_and_stats.py``, and the temporary
+   retirement-warning import/helpers/tests in ``tests/test_architecture_guardrails.py``.
 4. Update ``docs/ARCHITECTURE.md`` if ``app/db/migrations.py`` is deleted completely.
 """
 
+import contextlib
 import json
 import logging
 from dataclasses import dataclass
@@ -50,7 +52,7 @@ def _parse_fallback_models(raw_json: str | None) -> tuple[str, ...] | None:
         return None
     try:
         parsed = json.loads(raw_json)
-    except TypeError, ValueError:
+    except RecursionError, TypeError, ValueError:
         return None
     if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
         return None
@@ -133,7 +135,8 @@ async def migrate_google_default_preset_v1(
         await conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
         await conn.commit()
     except BaseException:
-        await conn.rollback()
+        with contextlib.suppress(aiosqlite.Error):
+            await conn.rollback()
         raise
 
     logger.info(
