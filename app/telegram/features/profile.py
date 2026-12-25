@@ -226,7 +226,7 @@ async def handle_profile_callback(
         return
 
     if target == "persona_custom":
-        time_states.pop(user_id, None)
+        clear_conflicting_text_states(context.bot_data, user_id, keep=CUSTOM_PERSONA_STATES_KEY)
         set_ephemeral_state(custom_states, user_id, "profile")
         await edit_query_message_safe(
             query,
@@ -327,6 +327,7 @@ async def handle_profile_callback(
                 raise ValueError
         except ValueError:
             return
+        clear_conflicting_text_states(context.bot_data, user_id, keep=WEEKLY_TIME_STATES_KEY)
         set_ephemeral_state(time_states, user_id, day_idx)
         await edit_query_message_safe(
             query,

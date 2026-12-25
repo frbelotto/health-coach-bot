@@ -231,6 +231,7 @@ async def handle_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
                 return True
 
             preset = PROVIDER_PRESETS[provider]
+            clear_conflicting_text_states(context.bot_data, user_id, keep=LLM_SETUP_STATES_KEY)
             set_llm_setup_state(
                 context.bot_data,
                 user_id,
@@ -302,6 +303,7 @@ async def handle_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
             return True
 
         if action == "tier" and len(parts) == 3 and (tier := _MODEL_TIERS.get(parts[2])):
+            clear_conflicting_text_states(context.bot_data, user_id, keep=LLM_SETUP_STATES_KEY)
             set_llm_setup_state(
                 context.bot_data,
                 user_id,

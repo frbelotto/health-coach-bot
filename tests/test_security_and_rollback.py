@@ -465,3 +465,122 @@ async def test_save_callback_appends_post_save_daily_totals_and_ignores_fetch_er
     )
     saved_msg2 = edit2.await_args.kwargs["text"]
     assert "Saved to Google Health!" in saved_msg2 and "Today so far:" not in saved_msg2
+
+
+@pytest.mark.asyncio
+async def test_empty_meal_draft_parses_but_save_is_rejected(tmp_path: Path) -> None:
+    """Empty meal draft parses cleanly with is_empty=True, while save rejects without GH calls."""
+    analysis = MealAnalysisResult(
+        summary_title="Empty",
+        consumed_at_iso="2026-12-25T12:00:00Z",
+        items=[],
+        hydration=[],
+    )
+    assert analysis.is_empty is True
+
+    settings, i18n = _load_en_i18n(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(777)
+    draft = await db.create_meal_draft(
+        telegram_user_id=777,
+        chat_id=777,
+        granularity_mode="grouped",
+        draft_json=analysis.model_dump_json(),
+        message_history_json="[]",
+        media_paths=[],
+        ttl_minutes=30,
+    )
+    gh_client = SimpleNamespace(
+        create_nutrition_log=AsyncMock(),
+        create_hydration_log=AsyncMock(),
+        batch_delete=AsyncMock(),
+    )
+    edit_mock = AsyncMock()
+    query_mock = SimpleNamespace(
+        data=f"save:{draft.id}",
+        answer=AsyncMock(),
+        edit_message_text=edit_mock,
+        message=SimpleNamespace(message_id=10, reply_text=AsyncMock()),
+    )
+    context = SimpleNamespace(
+        bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n},
+    )
+
+    await handle_callback_query(
+        SimpleNamespace(callback_query=query_mock, effective_user=SimpleNamespace(id=777)),
+        context,
+    )
+
+    gh_client.create_nutrition_log.assert_not_awaited()
+    gh_client.create_hydration_log.assert_not_awaited()
+    gh_client.batch_delete.assert_not_awaited()
+    assert await db.get_meal_draft(draft.id) is not None
+    assert edit_mock.await_args.kwargs["text"] == i18n.msg("callbacks.empty_draft")
+
+
+@pytest.mark.asyncio
+async def test_partial_save_403_includes_rollback_note(tmp_path: Path) -> None:
+    """Partial save failing on hydration with 403 preserves rollback note in missing-scope reply."""
+    settings, i18n = _load_en_i18n(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(777)
+
+    analysis = MealAnalysisResult(
+        summary_title="Chicken & Water",
+        meal_type=MealType.LUNCH,
+        consumed_at_iso="2026-12-25T12:30:00Z",
+        recommended_granularity="grouped",
+        items=[
+            MealItem(
+                name="Grilled Chicken",
+                portion_description="150g",
+                calories_kcal=250.0,
+                carbs_grams=0.0,
+                fat_grams=5.0,
+                protein_grams=45.0,
+            )
+        ],
+        hydration=[HydrationItem(beverage_name="Water", milliliters=300.0)],
+    )
+    draft = await db.create_meal_draft(
+        telegram_user_id=777,
+        chat_id=777,
+        granularity_mode="grouped",
+        draft_json=analysis.model_dump_json(),
+        message_history_json="[]",
+        media_paths=[],
+        ttl_minutes=30,
+    )
+    gh_client = SimpleNamespace(
+        create_nutrition_log=AsyncMock(
+            return_value="users/me/dataTypes/nutrition-log/dataPoints/dp-nutri-403"
+        ),
+        create_hydration_log=AsyncMock(side_effect=GoogleHealthAPIError(403, "forbidden")),
+        batch_delete=AsyncMock(),
+    )
+    reply_mock = AsyncMock()
+    query_mock = SimpleNamespace(
+        data=f"save:{draft.id}",
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(),
+        message=SimpleNamespace(reply_text=reply_mock),
+    )
+    context = SimpleNamespace(
+        bot_data={"settings": settings, "db": db, "gh_client": gh_client, "i18n": i18n},
+    )
+
+    await handle_callback_query(
+        SimpleNamespace(callback_query=query_mock, effective_user=SimpleNamespace(id=777)),
+        context,
+    )
+
+    gh_client.batch_delete.assert_awaited_once_with(
+        "nutrition-log",
+        ["users/me/dataTypes/nutrition-log/dataPoints/dp-nutri-403"],
+    )
+    reply_mock.assert_awaited_once()
+    sent_text = reply_mock.await_args.args[0]
+    assert i18n.msg("callbacks.rollback_success") in sent_text
+    assert "Missing Google Health write permission" in sent_text

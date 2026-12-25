@@ -37,6 +37,7 @@ from app.telegram.progress import ProgressTracker, keep_typing
 from app.telegram.state import (
     CUSTOM_PERSONA_STATES_KEY,
     SYNCED_COMMAND_HASHES_KEY,
+    clear_conflicting_text_states,
     clear_llm_setup_state,
     clear_onboarding_state,
     get_or_create_onboarding_state,
@@ -393,7 +394,11 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
         raise ApplicationHandlerStop
 
     user = await get_authorized_user(update, db)
-    if user is None or not query or not query.data:
+    if user is None:
+        if query is not None:
+            await answer_callback_safe(query)
+        raise ApplicationHandlerStop
+    if not query or not query.data:
         raise ApplicationHandlerStop
 
     uid = user.telegram_user_id
@@ -457,6 +462,7 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
 
         if query.data == "onb:persona_custom":
             user_view = await resolve_user_i18n(context, user, update=update)
+            clear_conflicting_text_states(context.bot_data, uid, keep=CUSTOM_PERSONA_STATES_KEY)
             custom_states: dict[int, object] = context.bot_data.setdefault(
                 CUSTOM_PERSONA_STATES_KEY, {}
             )

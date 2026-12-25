@@ -456,3 +456,14 @@ async def test_announce_length_cap_bad_request_invalid_tz_and_extended_retry_aft
     assert (sent, blocked, failed) == (0, 0, 2)
     remaining_uids = await db.list_pending_announcement_user_ids()
     assert remaining_uids == {303}
+
+
+def test_announcements_handle_value_error_from_invalid_zoneinfo() -> None:
+    """Timezones triggering ValueError in ZoneInfo return safe defaults instead of raising."""
+    from app.telegram.announcements import _has_valid_timezone
+
+    ref_utc = datetime(2026, 12, 14, 14, 0, tzinfo=UTC)
+    for bad_tz in ("../UTC", "America/../New_York", "/UTC"):
+        assert is_within_business_hours(bad_tz, now_utc=ref_utc) is False
+        assert next_business_window_utc(bad_tz, now_utc=ref_utc) == ref_utc
+        assert _has_valid_timezone(bad_tz) is False

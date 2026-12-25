@@ -99,6 +99,10 @@ class MealAnalysisResult(BaseModel):
     )
 
     @property
+    def is_empty(self) -> bool:
+        return not self.items and not self.hydration
+
+    @property
     def total_calories_kcal(self) -> float:
         return round(sum(i.calories_kcal for i in self.items), 1)
 

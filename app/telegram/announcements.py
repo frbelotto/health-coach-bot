@@ -100,7 +100,7 @@ def is_within_business_hours(
         return False
     try:
         tz = ZoneInfo(iana_timezone)
-    except ZoneInfoNotFoundError:
+    except ZoneInfoNotFoundError, ValueError:
         return False
     ref_utc = now_utc or datetime.now(UTC)
     local_now = ref_utc.astimezone(tz)
@@ -123,7 +123,7 @@ def next_business_window_utc(
         return ref_utc
     try:
         tz = ZoneInfo(iana_timezone)
-    except ZoneInfoNotFoundError:
+    except ZoneInfoNotFoundError, ValueError:
         return ref_utc
 
     local_now = ref_utc.astimezone(tz)
@@ -145,7 +145,7 @@ def _has_valid_timezone(iana_timezone: str | None) -> bool:
     try:
         ZoneInfo(iana_timezone)
         return True
-    except ZoneInfoNotFoundError:
+    except ZoneInfoNotFoundError, ValueError:
         return False
 
 

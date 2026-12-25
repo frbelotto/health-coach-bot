@@ -962,6 +962,9 @@ async def handle_meal_callback(
             if draft is None:
                 return
             analysis = MealAnalysisResult.model_validate_json(draft.draft_json)
+            if analysis.is_empty:
+                await edit_query_message_safe(query, i18n.msg("callbacks.empty_draft"))
+                return
             consumed_at = analysis.parsed_consumed_at(datetime.now(i18n.tz))
             nutrition_names: list[str] = []
             hydration_names: list[str] = []
@@ -1037,7 +1040,7 @@ async def handle_meal_callback(
                         context,
                         query,
                         user_id,
-                        i18n.msg("callbacks.save_missing_scope"),
+                        i18n.msg("callbacks.save_missing_scope", rollback_note=rollback_note),
                         parse_mode="HTML",
                     )
                 else:

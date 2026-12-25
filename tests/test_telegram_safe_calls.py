@@ -265,3 +265,44 @@ async def test_run_raises_runtime_error_when_updater_is_none(
 
     fake_app.__aenter__.assert_not_called()
     fake_app.start.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reply_html_safe_propagates_disable_preview_to_all_chunks() -> None:
+    """Oversized reply_html_safe propagates disable_web_page_preview while keeping markup final-only."""
+    from app.telegram.messaging import reply_html_safe
+
+    markup = object()
+    message = SimpleNamespace(reply_text=AsyncMock(), reply_html=AsyncMock())
+    long_html = "<b>Paragraph</b> https://example.com\n\n" * 200
+
+    await reply_html_safe(
+        message,
+        long_html,
+        disable_web_page_preview=True,
+        reply_markup=markup,
+    )
+
+    assert message.reply_text.await_count >= 2
+    calls = message.reply_text.await_args_list
+    for call in calls[:-1]:
+        assert call.kwargs.get("disable_web_page_preview") is True
+        assert "reply_markup" not in call.kwargs
+    assert calls[-1].kwargs.get("disable_web_page_preview") is True
+    assert calls[-1].kwargs.get("reply_markup") is markup
+
+
+@pytest.mark.asyncio
+async def test_reply_html_safe_reraises_non_html_bad_request() -> None:
+    """Non-HTML BadRequest errors must propagate instead of retrying as plain text."""
+    from app.telegram.messaging import reply_html_safe
+
+    message = SimpleNamespace(
+        reply_html=AsyncMock(side_effect=BadRequest("Not enough rights to send text messages")),
+        reply_text=AsyncMock(),
+    )
+
+    with pytest.raises(BadRequest, match="Not enough rights to send text messages"):
+        await reply_html_safe(message, "<b>Hello</b>")
+
+    message.reply_text.assert_not_awaited()

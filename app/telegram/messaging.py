@@ -102,16 +102,16 @@ def _is_reply_target_error(exc: BadRequest) -> bool:
 
 def _is_html_parse_error(exc: BadRequest) -> bool:
     err = str(exc).lower()
-    if _is_not_modified_error(exc) or _is_reply_target_error(exc):
-        return False
-    if (
-        "message is too long" in err
-        or "chat not found" in err
-        or "message to edit not found" in err
-        or "message can't be edited" in err
-    ):
-        return False
-    return True
+    return any(
+        marker in err
+        for marker in (
+            "can't parse entities",
+            "cant parse entities",
+            "unsupported start tag",
+            "can't find end tag",
+            "unexpected end of name token",
+        )
+    )
 
 
 async def _send_single_message_safe(
@@ -431,13 +431,15 @@ async def reply_html_safe(message: Any, html_text: str, **kwargs: Any) -> Any:
         last_sent = None
         chunks = split_telegram_text(plain, TELEGRAM_MAX_MESSAGE_LENGTH)
         for idx, chunk in enumerate(chunks):
-            chunk_kwargs = dict(kwargs) if idx == len(chunks) - 1 else {}
+            chunk_kwargs = dict(kwargs)
+            if idx < len(chunks) - 1:
+                chunk_kwargs.pop("reply_markup", None)
             last_sent = await message.reply_text(chunk, **chunk_kwargs)
         return last_sent
     try:
         return await message.reply_html(html_text, **kwargs)
     except BadRequest as exc:
-        if _is_reply_target_error(exc):
+        if not _is_html_parse_error(exc):
             raise
         logger.warning("Telegram rejected HTML reply (%s); falling back to plain text.", exc)
         return await message.reply_text(html_to_plain_text(html_text), **kwargs)

@@ -620,3 +620,81 @@ async def test_i18n_script_normalization_html_security_and_degraded_guard(tmp_pa
         )
     assert not (tmp_path / "locales" / "pt-BR" / "manifest.json").exists()
     assert not i18n.has_cached_locale("pt-BR")
+
+
+@pytest.mark.asyncio
+async def test_unauthorized_callback_in_group_minus_one_answers_query(tmp_path: Path) -> None:
+    """Unauthorized callback query in group -1 must be acknowledged before stopping."""
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(555)
+    i18n = I18nService(settings.i18n_locales_dir)
+    query = SimpleNamespace(
+        data="prof:coach",
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(),
+    )
+    ctx = SimpleNamespace(bot_data={"settings": settings, "db": db, "i18n": i18n})
+
+    with pytest.raises(ApplicationHandlerStop):
+        await handle_onboarding_callback(
+            SimpleNamespace(
+                effective_user=SimpleNamespace(id=999),
+                effective_chat=SimpleNamespace(id=999, type="private"),
+                callback_query=query,
+            ),
+            ctx,
+        )
+
+    query.answer.assert_awaited_once()
+    query.edit_message_text.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_onb_persona_custom_clears_conflicting_states(tmp_path: Path) -> None:
+    """Selecting onb:persona_custom clears conflicting llm_setup and admin_announce states."""
+    from app.ai.providers import AllowedProvider
+    from app.telegram.state import (
+        ADMIN_ANNOUNCE_STATES_KEY,
+        CUSTOM_PERSONA_STATES_KEY,
+        LLM_SETUP_STATES_KEY,
+        LlmSetupState,
+        set_ephemeral_state,
+        set_llm_setup_state,
+    )
+
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(555)
+    await db.update_user_locale(
+        555, language_code="en-US", language_name="English", iana_timezone="UTC"
+    )
+    i18n = I18nService(settings.i18n_locales_dir)
+    bot_data: dict[str, object] = {"settings": settings, "db": db, "i18n": i18n}
+    set_llm_setup_state(
+        bot_data,
+        555,
+        LlmSetupState(stage="awaiting_key", provider=AllowedProvider.GOOGLE),
+    )
+    set_ephemeral_state(bot_data.setdefault(ADMIN_ANNOUNCE_STATES_KEY, {}), 555, True)  # type: ignore[arg-type]
+
+    ctx = SimpleNamespace(bot=SimpleNamespace(), bot_data=bot_data)
+    with pytest.raises(ApplicationHandlerStop):
+        await handle_onboarding_callback(
+            SimpleNamespace(
+                effective_user=SimpleNamespace(id=555),
+                effective_chat=SimpleNamespace(id=555, type="private"),
+                callback_query=SimpleNamespace(
+                    data="onb:persona_custom",
+                    answer=AsyncMock(),
+                    edit_message_text=AsyncMock(),
+                ),
+            ),
+            ctx,
+        )
+
+    assert 555 not in bot_data.get(LLM_SETUP_STATES_KEY, {})  # type: ignore[operator]
+    assert 555 not in bot_data.get(ADMIN_ANNOUNCE_STATES_KEY, {})  # type: ignore[operator]
+    assert 555 in bot_data.get(CUSTOM_PERSONA_STATES_KEY, {})  # type: ignore[operator]

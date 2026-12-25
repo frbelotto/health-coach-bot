@@ -699,3 +699,67 @@ async def test_onboarding_custom_persona_state_uses_ttl_and_expires(tmp_path: Pa
     bot_data[CUSTOM_PERSONA_STATES_KEY][100] = (datetime.now(UTC) - timedelta(minutes=1), entry[1])
     purge_expired_ephemeral_states(bot_data)
     assert 100 not in bot_data[CUSTOM_PERSONA_STATES_KEY]
+
+
+@pytest.mark.asyncio
+async def test_profile_and_llm_callbacks_clear_conflicting_text_states(tmp_path: Path) -> None:
+    """Profile and LLM callbacks clear conflicting text states while preserving their own."""
+    from app.telegram.features.llm_setup import handle_llm_callback
+    from app.telegram.state import (
+        ADMIN_ANNOUNCE_STATES_KEY,
+        LLM_SETUP_STATES_KEY,
+        WEEKLY_TIME_STATES_KEY,
+        set_ephemeral_state,
+    )
+
+    settings = make_test_settings(tmp_path)
+    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+    await db.ensure_admin_user(100)
+    await db.save_user_llm_config(100, TEST_LLM_CONFIG)
+    await db.update_user_locale(
+        100, language_code="en-US", language_name="English", iana_timezone="UTC"
+    )
+    i18n = I18nService(settings.i18n_locales_dir)
+    all_keys = (
+        CUSTOM_PERSONA_STATES_KEY,
+        WEEKLY_TIME_STATES_KEY,
+        ADMIN_ANNOUNCE_STATES_KEY,
+        LLM_SETUP_STATES_KEY,
+    )
+
+    def seed_all(bot_data: dict[str, object]) -> None:
+        for key in all_keys:
+            state_map = bot_data.setdefault(key, {})
+            assert isinstance(state_map, dict)
+            set_ephemeral_state(state_map, 100, "stale")
+
+    for callback_data, keep_key, is_llm in (
+        ("prof:persona_custom", CUSTOM_PERSONA_STATES_KEY, False),
+        ("prof:wday:1", WEEKLY_TIME_STATES_KEY, False),
+        ("llm:pick:google", LLM_SETUP_STATES_KEY, True),
+        ("llm:tier:default", LLM_SETUP_STATES_KEY, True),
+    ):
+        bot_data: dict[str, object] = {"settings": settings, "db": db, "i18n": i18n}
+        seed_all(bot_data)
+        ctx = SimpleNamespace(bot=SimpleNamespace(), bot_data=bot_data)
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=100),
+            callback_query=SimpleNamespace(
+                data=callback_data,
+                answer=AsyncMock(),
+                edit_message_text=AsyncMock(),
+            ),
+        )
+        if is_llm:
+            await handle_llm_callback(update, ctx)
+        else:
+            await handle_callback_query(update, ctx)
+
+        for key in all_keys:
+            state_map = bot_data.get(key, {})
+            assert isinstance(state_map, dict)
+            if key == keep_key:
+                assert 100 in state_map, f"{callback_data} must keep {key}"
+            else:
+                assert 100 not in state_map, f"{callback_data} must clear {key}"
