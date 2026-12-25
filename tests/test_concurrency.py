@@ -20,8 +20,7 @@ from app.telegram.callbacks import handle_callback_query
 from app.telegram.concurrency import TELEGRAM_CONCURRENT_UPDATES, USER_LOCKS_KEY, UserLockManager
 from app.telegram.features.admin import cmd_revoke
 from app.telegram.features.coach import cmd_today
-from app.telegram.features.meals import handle_photo
-from app.telegram.handlers import handle_text
+from app.telegram.handlers import handle_photo, handle_text
 from app.telegram.retry import RetryQueueService
 from tests.conftest import (
     TEST_FERNET_KEY,
@@ -127,8 +126,8 @@ async def test_cross_user_non_blocking_during_slow_llm(
     async def fake_coach(_deps: Any, *, text: str = "", **_kwargs: Any) -> str:
         return f"reply:{text}"
 
-    monkeypatch.setattr("app.telegram.features.meals.classify_intent", fake_classify)
-    monkeypatch.setattr("app.telegram.features.meals.run_coach_chat", fake_coach)
+    monkeypatch.setattr("app.telegram.handlers.classify_intent", fake_classify)
+    monkeypatch.setattr("app.telegram.handlers.run_coach_chat", fake_coach)
     monkeypatch.setattr(
         "app.telegram.features.coach.get_daily_summary",
         AsyncMock(return_value=DailyHealthSummary(day=date(2026, 12, 15))),

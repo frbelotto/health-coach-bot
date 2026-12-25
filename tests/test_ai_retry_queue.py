@@ -41,8 +41,7 @@ from app.i18n._common import (
 from app.i18n.service import TEMPLATES_DIR, I18nService
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.features.coach import cmd_summary
-from app.telegram.features.meals import handle_photo
-from app.telegram.handlers import handle_text
+from app.telegram.handlers import handle_photo, handle_text
 from app.telegram.jobs import periodic_cleanup_job, weekly_summary_dispatcher_job
 from app.telegram.retry import RetryQueueService, RetryTaskStatus
 from tests.conftest import (
@@ -206,7 +205,7 @@ async def test_text_auto_retry_backoff_no_spam_and_resolved_reply(
 ) -> None:
     """503 schedules progressive backoff without intermediate spam and replies to original message on recovery."""
     monkeypatch.setattr(
-        "app.telegram.features.meals.classify_intent",
+        "app.telegram.handlers.classify_intent",
         AsyncMock(
             side_effect=[
                 ModelUnavailableError("gemini-3.5-flash-lite", "503"),
@@ -216,7 +215,7 @@ async def test_text_auto_retry_backoff_no_spam_and_resolved_reply(
         ),
     )
     monkeypatch.setattr(
-        "app.telegram.features.meals.run_coach_chat", AsyncMock(return_value="Drink more water!")
+        "app.telegram.handlers.run_coach_chat", AsyncMock(return_value="Drink more water!")
     )
 
     await handle_text(_text_update("How much water?", message_id=77), env_bundle.ctx)
@@ -265,7 +264,7 @@ async def test_two_step_resolved_intent_and_original_timestamp_preserved(
             raise ModelUnavailableError("m", "503")
         return _sample_meal("Oatmeal"), "[]"
 
-    monkeypatch.setattr("app.telegram.features.meals.classify_intent", router_spy)
+    monkeypatch.setattr("app.telegram.handlers.classify_intent", router_spy)
     monkeypatch.setattr("app.telegram.features.meals.analyze_new_meal", fake_analyze)
 
     await handle_text(_text_update("I ate oatmeal", message_id=88), env_bundle.ctx)
@@ -339,9 +338,10 @@ async def test_photo_expire_previous_false_and_barcode_scaling_retry(
         )
     )
     monkeypatch.setattr(
-        "app.telegram.features.meals.decode_barcode_async", AsyncMock(return_value="7891000100103")
+        "app.telegram.features.barcode.decode_barcode_async",
+        AsyncMock(return_value="7891000100103"),
     )
-    monkeypatch.setattr("app.telegram.features.meals.fetch_openfoodfacts_product", off_spy)
+    monkeypatch.setattr("app.telegram.features.barcode.fetch_openfoodfacts_product", off_spy)
 
     barcode_update = SimpleNamespace(
         effective_user=SimpleNamespace(id=555),
@@ -404,7 +404,7 @@ async def test_quota_manual_retry_callback_and_exhaustion(
             *[ModelUnavailableError("m", "503")] * 6,
         ]
     )
-    monkeypatch.setattr("app.telegram.features.meals.classify_intent", classify_mock)
+    monkeypatch.setattr("app.telegram.handlers.classify_intent", classify_mock)
 
     await handle_text(_text_update("Analyze my sleep", message_id=201), env_bundle.ctx)
     assert len(env_bundle.job_queue.jobs) == 0

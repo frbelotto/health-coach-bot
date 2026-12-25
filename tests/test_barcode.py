@@ -37,7 +37,8 @@ from app.google_health.models import MealType
 from app.i18n._common import is_valid_telegram_html as _is_valid_telegram_html
 from app.i18n.service import I18nService, _validate_catalog
 from app.telegram.chunking import html_to_plain_text
-from app.telegram.features.meals import cmd_barcode, handle_image_document, handle_photo
+from app.telegram.features.barcode import cmd_barcode, handle_image_document
+from app.telegram.handlers import handle_photo
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 
@@ -435,7 +436,7 @@ async def test_barcode_handlers_unauthorized_and_zero_llm_caption_flow(
     analyze_spy = AsyncMock()
     monkeypatch.setattr("app.telegram.features.meals.analyze_new_meal", analyze_spy)
     monkeypatch.setattr(
-        "app.telegram.features.meals.fetch_openfoodfacts_product",
+        "app.telegram.features.barcode.fetch_openfoodfacts_product",
         AsyncMock(
             return_value=BarcodeLookupResult(
                 status=BarcodeLookupStatus.FOUND,
@@ -498,7 +499,7 @@ async def test_barcode_two_step_with_consumption_text_and_image_document(
 
     png_bytes = _make_ean13_png_bytes("7891000100103")
     monkeypatch.setattr(
-        "app.telegram.features.meals.fetch_openfoodfacts_product",
+        "app.telegram.features.barcode.fetch_openfoodfacts_product",
         AsyncMock(
             return_value=BarcodeLookupResult(
                 status=BarcodeLookupStatus.FOUND,
@@ -603,7 +604,7 @@ async def test_barcode_error_branches_and_expired_pending_fallback(
         (BarcodeLookupStatus.API_ERROR, False),
     ):
         monkeypatch.setattr(
-            "app.telegram.features.meals.fetch_openfoodfacts_product",
+            "app.telegram.features.barcode.fetch_openfoodfacts_product",
             AsyncMock(
                 return_value=BarcodeLookupResult(
                     status=status,
@@ -740,7 +741,7 @@ async def test_barcode_reply_html_safe_falls_back_to_plain_text_on_bad_request(
     i18n = I18nService(settings.i18n_locales_dir)
 
     monkeypatch.setattr(
-        "app.telegram.features.meals.fetch_openfoodfacts_product",
+        "app.telegram.features.barcode.fetch_openfoodfacts_product",
         AsyncMock(
             return_value=BarcodeLookupResult(
                 status=BarcodeLookupStatus.NOT_FOUND,
@@ -855,7 +856,9 @@ async def test_localized_barcode_pt_br_replies_and_found_preview(
             product_url="https://world.openfoodfacts.org/product/7891000100103",
         )
     )
-    monkeypatch.setattr("app.telegram.features.meals.fetch_openfoodfacts_product", not_found_fetch)
+    monkeypatch.setattr(
+        "app.telegram.features.barcode.fetch_openfoodfacts_product", not_found_fetch
+    )
     reply_html = AsyncMock(return_value=SimpleNamespace(message_id=10))
     update = SimpleNamespace(
         effective_user=SimpleNamespace(id=555),
@@ -881,7 +884,7 @@ async def test_localized_barcode_pt_br_replies_and_found_preview(
 
     # 2. INCOMPLETE_NUTRITION in pt-BR
     monkeypatch.setattr(
-        "app.telegram.features.meals.fetch_openfoodfacts_product",
+        "app.telegram.features.barcode.fetch_openfoodfacts_product",
         AsyncMock(
             return_value=BarcodeLookupResult(
                 status=BarcodeLookupStatus.INCOMPLETE_NUTRITION,
@@ -904,7 +907,7 @@ async def test_localized_barcode_pt_br_replies_and_found_preview(
 
     # 3. FOUND in pt-BR -> localized confidence_note in deterministic draft
     monkeypatch.setattr(
-        "app.telegram.features.meals.fetch_openfoodfacts_product",
+        "app.telegram.features.barcode.fetch_openfoodfacts_product",
         AsyncMock(
             return_value=BarcodeLookupResult(
                 status=BarcodeLookupStatus.FOUND,
@@ -928,7 +931,7 @@ async def test_localized_barcode_pt_br_replies_and_found_preview(
 @pytest.mark.asyncio
 async def test_cancel_clears_barcode_pending(tmp_path: Path) -> None:
     """/cancel clears an active barcode_pending state."""
-    from app.telegram.features.meals import cmd_barcode
+    from app.telegram.features.barcode import cmd_barcode
     from app.telegram.handlers import cmd_cancel
 
     settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
@@ -966,7 +969,7 @@ async def test_barcode_photo_forwards_shared_off_http_client_and_main_closes_it(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """meals.py forwards bot_data['off_http_client'] and main.run() closes it on shutdown."""
+    """barcode.py forwards bot_data['off_http_client'] and main.run() closes it on shutdown."""
     import app.main as main_module
 
     settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
@@ -983,7 +986,7 @@ async def test_barcode_photo_forwards_shared_off_http_client_and_main_closes_it(
             product_url="https://world.openfoodfacts.org/product/7891000100103",
         )
     )
-    monkeypatch.setattr("app.telegram.features.meals.fetch_openfoodfacts_product", fetch_spy)
+    monkeypatch.setattr("app.telegram.features.barcode.fetch_openfoodfacts_product", fetch_spy)
 
     tg_file = SimpleNamespace(
         download_as_bytearray=AsyncMock(

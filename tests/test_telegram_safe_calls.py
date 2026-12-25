@@ -89,11 +89,11 @@ async def test_handle_text_continues_when_typing_action_raises_network_error(
     i18n = I18nService(settings.i18n_locales_dir)
 
     monkeypatch.setattr(
-        "app.telegram.features.meals.classify_intent",
+        "app.telegram.handlers.classify_intent",
         AsyncMock(return_value=IntentRoute(intent=IntentKind.COACH_CHAT)),
     )
     monkeypatch.setattr(
-        "app.telegram.features.meals.run_coach_chat",
+        "app.telegram.handlers.run_coach_chat",
         AsyncMock(return_value="ok"),
     )
 

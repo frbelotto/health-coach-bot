@@ -9,6 +9,7 @@ import httpx2
 import pytest
 from pydantic_ai import BinaryContent
 from pydantic_ai.messages import ModelRequest, UserPromptPart
+from telegram import InlineKeyboardMarkup
 
 from app.ai.history import (
     HEALTH_SNAPSHOT_PREFIX,
@@ -38,6 +39,7 @@ from app.i18n.service import I18nService
 from app.oauth_server import create_oauth_app
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.formatters import format_daily_summary
+from app.telegram.state import get_in_flight_drafts
 from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
 
@@ -387,7 +389,7 @@ async def test_save_callback_appends_post_save_daily_totals_and_ignores_fetch_er
         ttl_minutes=30,
     )
     monkeypatch.setattr(
-        "app.telegram.features.meals.get_today_meal_context",
+        "app.telegram.features.meal_callbacks.get_today_meal_context",
         AsyncMock(
             return_value=DailyHealthSummary(
                 day=date(2026, 12, 7),
@@ -427,7 +429,7 @@ async def test_save_callback_appends_post_save_daily_totals_and_ignores_fetch_er
         ttl_minutes=30,
     )
     monkeypatch.setattr(
-        "app.telegram.features.meals.get_today_meal_context",
+        "app.telegram.features.meal_callbacks.get_today_meal_context",
         AsyncMock(side_effect=RuntimeError("transient failure")),
     )
     edit2 = AsyncMock()
@@ -496,6 +498,14 @@ async def test_empty_meal_draft_parses_but_save_is_rejected(tmp_path: Path) -> N
     gh_client.batch_delete.assert_not_awaited()
     assert await db.get_meal_draft(draft.id) is not None
     assert edit_mock.await_args.kwargs["text"] == i18n.msg("callbacks.empty_draft")
+    reply_markup = edit_mock.await_args.kwargs["reply_markup"]
+    assert isinstance(reply_markup, InlineKeyboardMarkup)
+    assert len(reply_markup.inline_keyboard) == 1
+    assert len(reply_markup.inline_keyboard[0]) == 1
+    cancel_btn = reply_markup.inline_keyboard[0][0]
+    assert cancel_btn.text == i18n.button("cancel")
+    assert cancel_btn.callback_data == f"cancel:{draft.id}"
+    assert draft.id not in get_in_flight_drafts(context.bot_data)
 
 
 @pytest.mark.asyncio

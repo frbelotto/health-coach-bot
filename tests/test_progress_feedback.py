@@ -17,8 +17,8 @@ from app.db import Database
 from app.google_health.models import DailyHealthSummary, WeeklyHealthSummary
 from app.i18n.service import I18nService
 from app.telegram.callbacks import handle_callback_query
+from app.telegram.features.barcode import process_barcode_photo
 from app.telegram.features.coach import cmd_today
-from app.telegram.features.meals import _process_barcode_photo
 from app.telegram.features.onboarding import resolve_user_i18n
 from app.telegram.messaging import delete_message_safe
 from app.telegram.progress import ProgressTracker, keep_typing
@@ -204,10 +204,11 @@ async def test_today_and_pure_barcode_use_typing_without_progress_bubble(
 
     bot.chat_actions.clear()
     monkeypatch.setattr(
-        "app.telegram.features.meals.decode_barcode_async", AsyncMock(return_value="7891000100103")
+        "app.telegram.features.barcode.decode_barcode_async",
+        AsyncMock(return_value="7891000100103"),
     )
     monkeypatch.setattr(
-        "app.telegram.features.meals.fetch_openfoodfacts_product",
+        "app.telegram.features.barcode.fetch_openfoodfacts_product",
         AsyncMock(
             return_value=BarcodeLookupResult(
                 status=BarcodeLookupStatus.FOUND,
@@ -231,7 +232,7 @@ async def test_today_and_pure_barcode_use_typing_without_progress_bubble(
         reply_html=AsyncMock(return_value=SimpleNamespace(message_id=333)),
         reply_text=AsyncMock(),
     )
-    await _process_barcode_photo(
+    await process_barcode_photo(
         update=SimpleNamespace(
             effective_user=SimpleNamespace(id=555),
             effective_chat=SimpleNamespace(id=555),

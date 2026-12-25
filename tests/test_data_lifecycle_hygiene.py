@@ -16,8 +16,7 @@ from app.db import Database, hash_oauth_state
 from app.google_health.scoped import GoogleHealthAPIError
 from app.i18n.service import TEMPLATES_DIR, I18nService
 from app.telegram.callbacks import handle_callback_query
-from app.telegram.features.meals import handle_photo
-from app.telegram.handlers import handle_text
+from app.telegram.handlers import handle_photo, handle_text
 from app.telegram.jobs import periodic_cleanup_job
 from app.telegram.retry import RetryQueueService, RetryTask, RetryTaskStatus
 from tests.conftest import (
@@ -150,7 +149,7 @@ async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserv
         batch_delete=AsyncMock(),
     )
     monkeypatch.setattr(
-        "app.telegram.features.meals.get_today_meal_context",
+        "app.telegram.features.meal_callbacks.get_today_meal_context",
         AsyncMock(return_value=None),
     )
     ctx = SimpleNamespace(
