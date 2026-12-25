@@ -252,14 +252,17 @@ You can run an isolated **staging container** (`health-coach-bot-staging` on `12
 
 ### 9.2 Set Up a Separate Checkout with `git worktree`
 
-Keep your production checkout (e.g., `~/health-coach-bot`) pinned to `main`, and test feature branches in a sibling worktree:
+Keep your production checkout (e.g., `~/health-coach-bot`) pinned to `main` (stable production), and track the dedicated `staging` branch (`origin/staging`) in a sibling worktree:
 
 ```bash
 cd ~/health-coach-bot
-git worktree add ../health-coach-bot-staging <branch-name>
+git fetch origin
+git worktree add -B staging ../health-coach-bot-staging origin/staging
 ```
 
-> **Note on older branches:** If you check out a branch created before `docker-compose.staging.yml` existed, copy or reference `docker-compose.staging.yml` and `scripts/` from `main` (or rebase the branch onto `main`).
+> **First-time setup:** If `origin/staging` does not exist on GitHub yet, create it from `main` (or push a working branch via `git push origin HEAD:staging`) before running `git worktree add`.
+>
+> **Note on older branches:** If you deploy a branch created before `docker-compose.staging.yml` existed, copy or reference `docker-compose.staging.yml` and `scripts/` from `main` (or rebase the branch onto `main`).
 
 ### 9.3 Create a Staging Bot (`@BotFather`) & Configure `.env.staging`
 
@@ -382,12 +385,20 @@ From an external device (phone on cellular with Tailscale OFF):
 - `https://<your-machine>.<your-tailnet>.ts.net/staging/oauth/callback` → **400** (*"Missing OAuth parameters"*)
 - `https://<your-machine>.<your-tailnet>.ts.net/oauth/callback` → **400** (*"Missing OAuth parameters"*, production still working)
 
-**Switch branches in the staging worktree:**
+**Deploy a working branch to staging:**
+
+From any local working branch (`feat/...`, `refactor/...`, `fix/...`), push to the exact remote branch name `staging` (all lowercase, no prefix — `origin/staging`). When a VPS auto-deploy script watches `origin/staging`, that push triggers the staging deploy automatically:
+
+```bash
+git push --force-with-lease origin HEAD:staging
+```
+
+If you are not using an auto-deploy script, pull and rebuild manually in the staging worktree:
 
 ```bash
 cd ../health-coach-bot-staging
 git fetch origin
-git checkout <another-branch>
+git reset --hard origin/staging
 docker compose -f docker-compose.yml -f docker-compose.staging.yml up -d --build
 ```
 
@@ -403,30 +414,36 @@ git worktree remove ../health-coach-bot-staging
 
 ### 9.7 Branch Lifecycle & Worktree Maintenance
 
-- **No permanent `staging` branch:** Keep the **worktree directory** (`../health-coach-bot-staging`) long-lived, not a dedicated `staging` Git branch. Once the staging setup is merged into `main`, every future branch created from `main` automatically inherits `docker-compose.staging.yml`, `scripts/sync_staging_db.sh`, and this guide—temporary feature/setup branches can be deleted normally after merging.
-- **What persists across `git checkout`:** Switching branches inside `../health-coach-bot-staging` never removes or overwrites your staging configuration or infrastructure:
+- **Two long-lived branches (`main` + `staging`):**
+  - **`main`:** Always stable; deployed in the production checkout (`~/health-coach-bot`).
+  - **`staging` (`origin/staging`):** Exact lowercase remote branch name (no prefix) used as the permanent development/pre-production branch, tracked by `../health-coach-bot-staging` and watched by the VPS auto-deploy script.
+  - **Working branches:** Use any branch name locally (`feat/...`, `refactor/...`, `fix/...`). Pushing a working branch to `origin/staging` (`git push --force-with-lease origin HEAD:staging`) deploys it to staging without touching `main`.
+- **What persists across deploys / resets:** Updating `origin/staging` inside `../health-coach-bot-staging` never removes or overwrites your staging configuration or infrastructure:
   - `.env.staging` (ignored by Git via `.env.*`)
   - The `health-coach-staging_health-coach-data` Docker volume
   - The Tailscale Funnel `/staging/oauth/callback` route
   - The Google Cloud OAuth **Authorized redirect URI**
-- **Git worktree constraint (`main` in one place only):** Git does not allow checking out the same branch (`main`) in two worktrees simultaneously. Keep `~/health-coach-bot` on `main` and check out feature branches (`feat/...`, `fix/...`) in `../health-coach-bot-staging`. To run `main` itself in staging, use detached `HEAD`:
+- **Git worktree constraint (`main` in one place only):** Git does not allow checking out the same branch (`main`) in two worktrees simultaneously. Keep `~/health-coach-bot` on `main` and `../health-coach-bot-staging` on `staging`. If you ever need to inspect `main` inside the staging worktree without moving `staging`, use detached `HEAD`:
   ```bash
   cd ../health-coach-bot-staging
   git fetch origin
   git checkout --detach origin/main
   ```
-- **Post-merge routine & cleanup:** After merging a tested branch into `main`:
+- **Post-merge routine & cleanup:** After merging a tested working branch into `main`:
   ```bash
   # 1. Update production
   cd ~/health-coach-bot
   git pull
   docker compose up -d --build
 
-  # 2. Park staging, prune deleted remote refs, and clean up the merged local branch
+  # 2. Realign origin/staging with main (run from your dev machine)
+  git fetch origin
+  git push --force-with-lease origin origin/main:staging
+
+  # 3. On the VPS: stop staging when idle, prune deleted remote refs, and remove the merged local branch
   cd ../health-coach-bot-staging
   docker compose -f docker-compose.yml -f docker-compose.staging.yml stop
   git fetch origin --prune
-  git checkout --detach origin/main   # or switch straight to the next feature branch
   git branch -d <merged-branch>
   ```
 
