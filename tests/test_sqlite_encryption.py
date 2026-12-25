@@ -45,7 +45,6 @@ async def test_raw_sqlite_and_disk_bytes_contain_zero_plaintext_pii_or_health_da
         tmp_path,
         telegram_bot_token="123456:TEST_TOKEN",
         database_path=tmp_path / "data" / "health_coach.db",
-        media_cache_dir=tmp_path / "data" / "media_cache",
     )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
@@ -67,7 +66,6 @@ async def test_raw_sqlite_and_disk_bytes_contain_zero_plaintext_pii_or_health_da
     coach_json = json.dumps([{"role": "user", "text": "Coach secret blood sugar question"}])
     draft_json = json.dumps({"meal": "Grilled salmon quinoa secret"})
     history_json = json.dumps([{"part": "Refine olive oil portion secret"}])
-    media_path = "data/media_cache/200/secret_meal_photo.jpg"
     summary_text = "Logged grilled salmon 540 kcal secret"
     resource_name = "users/me/dataTypes/nutrition/dataPoints/secret-dp-123"
     oauth_acc = "ya29.secret-oauth-access-token"
@@ -107,7 +105,6 @@ async def test_raw_sqlite_and_disk_bytes_contain_zero_plaintext_pii_or_health_da
         granularity_mode="grouped",
         draft_json=draft_json,
         message_history_json=history_json,
-        media_paths=[media_path],
     )
     await db.create_logged_entry(
         draft_id=draft.id,
@@ -159,7 +156,7 @@ async def test_raw_sqlite_and_disk_bytes_contain_zero_plaintext_pii_or_health_da
         ).fetchone()
         draft_row = await (
             await conn.execute(
-                "SELECT draft_json, message_history_json, media_paths_json FROM meal_drafts WHERE id = ?",
+                "SELECT draft_json, message_history_json FROM meal_drafts WHERE id = ?",
                 (draft.id,),
             )
         ).fetchone()
@@ -202,7 +199,7 @@ async def test_raw_sqlite_and_disk_bytes_contain_zero_plaintext_pii_or_health_da
     assert str(coach_row["messages_json"]).startswith("fernet:")
 
     assert draft_row is not None
-    for col in ("draft_json", "message_history_json", "media_paths_json"):
+    for col in ("draft_json", "message_history_json"):
         assert str(draft_row[col]).startswith("fernet:")
 
     assert log_row is not None
@@ -235,7 +232,6 @@ async def test_raw_sqlite_and_disk_bytes_contain_zero_plaintext_pii_or_health_da
         "Coach secret blood sugar question",
         "Grilled salmon quinoa secret",
         "Refine olive oil portion secret",
-        media_path,
         summary_text,
         resource_name,
         oauth_acc,
@@ -247,8 +243,8 @@ async def test_raw_sqlite_and_disk_bytes_contain_zero_plaintext_pii_or_health_da
 
 
 @pytest.mark.asyncio
-async def test_oauth_state_sha256_single_use_ttl_and_legacy_purge(tmp_path: Path) -> None:
-    """Verify oauth_states stores only SHA-256 digests, enforces TTL/single-use, and purges legacy rows."""
+async def test_oauth_state_sha256_single_use_and_ttl(tmp_path: Path) -> None:
+    """Verify oauth_states stores only SHA-256 digests and enforces TTL and single-use."""
     db_path = tmp_path / "oauth_states.db"
     db = Database(db_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
@@ -273,340 +269,9 @@ async def test_oauth_state_sha256_single_use_ttl_and_legacy_purge(tmp_path: Path
         await conn.commit()
     assert await db.consume_oauth_state("state-expired") is None
 
-    # Legacy non-SHA256 row is purged on init(), while valid SHA-256 row survives
-    await db.save_oauth_state("state-valid-sha", 100, ttl_minutes=15)
-    async with db._connect() as conn:  # noqa: SLF001
-        await conn.execute(
-            "INSERT INTO oauth_states (state, telegram_user_id, expires_at) VALUES (?, ?, ?)",
-            (
-                "legacy-plaintext-state",
-                100,
-                (datetime.now(UTC) + timedelta(minutes=10)).isoformat(),
-            ),
-        )
-        await conn.commit()
-
-    await db.init()
-    async with db._connect() as conn:  # noqa: SLF001
-        states = {
-            str(r["state"])
-            for r in await (await conn.execute("SELECT state FROM oauth_states")).fetchall()
-        }
-    assert states == {hash_oauth_state("state-valid-sha")}
-    assert await db.consume_oauth_state("state-valid-sha") == 100
-
 
 @pytest.mark.asyncio
-async def test_legacy_plaintext_migration_encrypts_in_place_vacuums_and_logs_only_counts(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Seed a legacy plaintext DB, run db.init(), and assert full migration + zero disk residue."""
-    db_path = tmp_path / "legacy.db"
-    fernet = Fernet(TEST_FERNET_KEY.encode("utf-8"))
-    now = datetime.now(UTC)
-    now_iso = now.isoformat()
-    future_iso = (now + timedelta(days=7)).isoformat()
-
-    # >5 KB strings force SQLite overflow pages to verify VACUUM + wal_checkpoint cleanup
-    big_coach = "LEGACY_COACH_SECRET_" + ("c" * 6000)
-    big_draft = json.dumps({"note": "LEGACY_DRAFT_SECRET_" + ("d" * 6000)})
-    legacy_markers = [
-        "legacy_admin_user",
-        "Legacy Admin Name",
-        "legacy_member_user",
-        "Legacy Member Name",
-        "Legacy Friend Invite",
-        "Legacy Goal Lose Weight",
-        "Legacy Prefs Vegan",
-        "Legacy Restrictions Nuts",
-        "Legacy Notes Morning Run",
-        "LEGACY_COACH_SECRET_",
-        "LEGACY_DRAFT_SECRET_",
-        "Legacy Refine Message",
-        "data/media_cache/200/legacy_photo.jpg",
-        "Legacy Logged Summary",
-        "users/me/dataTypes/nutrition/dataPoints/legacy-1",
-        "legacy-plaintext-oauth-state",
-    ]
-
-    async with aiosqlite.connect(db_path) as conn:
-        await conn.execute("PRAGMA journal_mode=WAL;")
-        await conn.execute("PRAGMA foreign_keys=ON;")
-        await conn.executescript(
-            """
-            CREATE TABLE users (
-                telegram_user_id INTEGER PRIMARY KEY,
-                role TEXT NOT NULL,
-                username TEXT,
-                display_name TEXT,
-                language_code TEXT,
-                language_name TEXT,
-                iana_timezone TEXT,
-                weekly_summary_enabled INTEGER NOT NULL DEFAULT 0,
-                weekly_summary_day_of_week INTEGER,
-                weekly_summary_hour INTEGER,
-                weekly_summary_minute INTEGER,
-                last_weekly_summary_key TEXT,
-                privacy_accepted_at TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE invite_tokens (
-                token_hash TEXT PRIMARY KEY,
-                created_by INTEGER NOT NULL,
-                label TEXT NOT NULL DEFAULT '',
-                expires_at TEXT NOT NULL,
-                used_by INTEGER,
-                used_at TEXT,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE user_llm_config (
-                telegram_user_id INTEGER PRIMARY KEY,
-                provider TEXT NOT NULL,
-                api_key_encrypted TEXT NOT NULL,
-                default_model TEXT NOT NULL,
-                fast_model TEXT NOT NULL,
-                coach_model TEXT NOT NULL,
-                fallback_models_json TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE oauth_tokens (
-                telegram_user_id INTEGER PRIMARY KEY,
-                access_token TEXT NOT NULL,
-                refresh_token TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                refresh_issued_at TEXT NOT NULL,
-                scope TEXT NOT NULL,
-                expiry_alert_sent INTEGER NOT NULL DEFAULT 0,
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE oauth_states (
-                state TEXT PRIMARY KEY,
-                telegram_user_id INTEGER NOT NULL,
-                expires_at TEXT NOT NULL
-            );
-            CREATE TABLE meal_drafts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                telegram_user_id INTEGER NOT NULL,
-                chat_id INTEGER NOT NULL,
-                preview_message_id INTEGER,
-                status TEXT NOT NULL DEFAULT 'active',
-                granularity_mode TEXT NOT NULL DEFAULT 'separated',
-                draft_json TEXT NOT NULL,
-                message_history_json TEXT,
-                media_paths_json TEXT NOT NULL DEFAULT '[]',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL
-            );
-            CREATE TABLE logged_entries (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                draft_id INTEGER,
-                telegram_user_id INTEGER NOT NULL,
-                data_type TEXT NOT NULL,
-                resource_names_json TEXT NOT NULL,
-                summary_text TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE user_profile (
-                telegram_user_id INTEGER PRIMARY KEY,
-                goal TEXT NOT NULL DEFAULT '',
-                dietary_preferences TEXT NOT NULL DEFAULT '',
-                restrictions TEXT NOT NULL DEFAULT '',
-                notes TEXT NOT NULL DEFAULT '',
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE coach_messages (
-                telegram_user_id INTEGER PRIMARY KEY,
-                messages_json TEXT NOT NULL DEFAULT '[]',
-                updated_at TEXT NOT NULL
-            );
-            """
-        )
-        await conn.execute(
-            "INSERT INTO users (telegram_user_id, role, username, display_name, created_at, updated_at) VALUES (?, 'admin', ?, ?, ?, ?)",
-            (100, "legacy_admin_user", "Legacy Admin Name", now_iso, now_iso),
-        )
-        await conn.execute(
-            "INSERT INTO users (telegram_user_id, role, username, display_name, created_at, updated_at) VALUES (?, 'member', ?, ?, ?, ?)",
-            (200, "legacy_member_user", "Legacy Member Name", now_iso, now_iso),
-        )
-        await conn.execute(
-            "INSERT INTO users (telegram_user_id, role, username, display_name, created_at, updated_at) VALUES (?, 'member', NULL, NULL, ?, ?)",
-            (300, now_iso, now_iso),
-        )
-        await conn.execute(
-            "INSERT INTO invite_tokens (token_hash, created_by, label, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
-            ("a" * 64, 100, "Legacy Friend Invite", future_iso, now_iso),
-        )
-        await conn.execute(
-            "INSERT INTO invite_tokens (token_hash, created_by, label, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
-            ("b" * 64, 100, "", future_iso, now_iso),
-        )
-        await conn.execute(
-            "INSERT INTO user_profile (telegram_user_id, goal, dietary_preferences, restrictions, notes, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                200,
-                "Legacy Goal Lose Weight",
-                "Legacy Prefs Vegan",
-                "Legacy Restrictions Nuts",
-                "Legacy Notes Morning Run",
-                now_iso,
-            ),
-        )
-        await conn.execute(
-            "INSERT INTO coach_messages (telegram_user_id, messages_json, updated_at) VALUES (?, ?, ?)",
-            (200, big_coach, now_iso),
-        )
-        await conn.execute(
-            """
-            INSERT INTO meal_drafts (
-                id, telegram_user_id, chat_id, status, granularity_mode,
-                draft_json, message_history_json, media_paths_json,
-                created_at, updated_at, expires_at
-            ) VALUES (?, ?, ?, 'active', 'grouped', ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                1,
-                200,
-                200,
-                big_draft,
-                "Legacy Refine Message",
-                json.dumps(["data/media_cache/200/legacy_photo.jpg"]),
-                now_iso,
-                now_iso,
-                future_iso,
-            ),
-        )
-        await conn.execute(
-            """
-            INSERT INTO meal_drafts (
-                id, telegram_user_id, chat_id, status, granularity_mode,
-                draft_json, message_history_json, media_paths_json,
-                created_at, updated_at, expires_at
-            ) VALUES (?, ?, ?, 'active', 'grouped', ?, NULL, ?, ?, ?, ?)
-            """,
-            (2, 300, 300, '{"ok": true}', "[]", now_iso, now_iso, future_iso),
-        )
-        await conn.execute(
-            """
-            INSERT INTO logged_entries (
-                id, draft_id, telegram_user_id, data_type, resource_names_json, summary_text, created_at
-            ) VALUES (?, ?, ?, 'nutrition-log', ?, ?, ?)
-            """,
-            (
-                1,
-                1,
-                200,
-                json.dumps(["users/me/dataTypes/nutrition/dataPoints/legacy-1"]),
-                "Legacy Logged Summary",
-                now_iso,
-            ),
-        )
-        enc_acc = "fernet:" + fernet.encrypt(b"existing-access-token").decode("utf-8")
-        enc_ref = "fernet:" + fernet.encrypt(b"existing-refresh-token").decode("utf-8")
-        await conn.execute(
-            """
-            INSERT INTO oauth_tokens (
-                telegram_user_id, access_token, refresh_token, expires_at,
-                refresh_issued_at, scope, expiry_alert_sent, updated_at
-            ) VALUES (?, ?, ?, ?, ?, 'nutrition.readonly', 0, ?)
-            """,
-            (200, enc_acc, enc_ref, future_iso, now_iso, now_iso),
-        )
-        enc_api = "fernet:" + fernet.encrypt(b"existing-byok-key").decode("utf-8")
-        await conn.execute(
-            """
-            INSERT INTO user_llm_config (
-                telegram_user_id, provider, api_key_encrypted,
-                default_model, fast_model, coach_model, fallback_models_json, updated_at
-            ) VALUES (?, 'google', ?, 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.5-flash', '[]', ?)
-            """,
-            (200, enc_api, now_iso),
-        )
-        await conn.execute(
-            "INSERT INTO oauth_states (state, telegram_user_id, expires_at) VALUES (?, ?, ?)",
-            ("legacy-plaintext-oauth-state", 200, future_iso),
-        )
-        await conn.commit()
-        # Flush plaintext into main DB file before migration
-        await conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-
-    db = Database(db_path, encryption_key=TEST_FERNET_KEY)
-    caplog.set_level(logging.INFO, logger="app.db")
-    await db.init()
-
-    # Zero legacy plaintext bytes remain anywhere on disk (.db or -wal)
-    assert _scan_db_files_for_markers(db_path, legacy_markers) == {}
-
-    # Aggregate-only migration log, zero PII
-    assert "Completed startup SQLite encryption migration" in caplog.text
-    for marker in legacy_markers:
-        assert marker not in caplog.text
-
-    # Public API reads back identical original data
-    u200 = await db.get_user(200)
-    assert u200 is not None
-    assert u200.username == "legacy_member_user"
-    assert u200.display_name == "Legacy Member Name"
-
-    u300 = await db.get_user(300)
-    assert u300 is not None
-    assert u300.username is None
-    assert u300.display_name is None
-
-    prof = await db.get_user_profile(200)
-    assert prof is not None
-    assert prof.goal == "Legacy Goal Lose Weight"
-    assert prof.dietary_preferences == "Legacy Prefs Vegan"
-    assert prof.restrictions == "Legacy Restrictions Nuts"
-    assert prof.notes == "Legacy Notes Morning Run"
-
-    assert await db.get_coach_messages_json(200) == big_coach
-
-    d1 = await db.get_meal_draft(1)
-    assert d1 is not None
-    assert d1.draft_json == big_draft
-    assert d1.message_history_json == "Legacy Refine Message"
-    assert d1.media_paths == ["data/media_cache/200/legacy_photo.jpg"]
-
-    d2 = await db.get_meal_draft(2)
-    assert d2 is not None
-    assert d2.message_history_json is None
-    assert d2.media_paths == []
-
-    entry = await db.get_logged_entry(1)
-    assert entry is not None
-    assert entry.summary_text == "Legacy Logged Summary"
-    assert entry.resource_names == ["users/me/dataTypes/nutrition/dataPoints/legacy-1"]
-
-    connected = await db.list_connected_oauth_users()
-    assert len(connected) == 1
-    assert connected[0][0].username == "legacy_member_user"
-    assert connected[0][1].access_token == "existing-access-token"
-
-    # Legacy non-hashed oauth_states row was removed
-    async with db._connect() as conn:  # noqa: SLF001
-        state_rows = await (await conn.execute("SELECT state FROM oauth_states")).fetchall()
-        assert state_rows == []
-        inv_empty = await (
-            await conn.execute("SELECT label FROM invite_tokens WHERE token_hash = ?", ("b" * 64,))
-        ).fetchone()
-        assert inv_empty is not None
-        assert inv_empty["label"] == ""
-
-    # delete_user_completely returns decrypted media paths
-    deleted, paths = await db.delete_user_completely(200)
-    assert deleted is True
-    assert paths == ["data/media_cache/200/legacy_photo.jpg"]
-
-
-@pytest.mark.asyncio
-async def test_migration_idempotency_is_fast_noop_on_second_init(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+async def test_init_idempotency_preserves_existing_ciphertexts(tmp_path: Path) -> None:
     """Running db.init() twice must not double-encrypt or rewrite existing ciphertexts."""
     db_path = tmp_path / "idempotent.db"
     db = Database(db_path, encryption_key=TEST_FERNET_KEY)
@@ -630,11 +295,7 @@ async def test_migration_idempotency_is_fast_noop_on_second_init(
             )
         ).fetchone()
 
-    caplog.clear()
-    caplog.set_level(logging.INFO, logger="app.db")
     await db.init()
-
-    assert "Completed startup SQLite encryption migration" not in caplog.text
 
     async with db._connect() as conn:  # noqa: SLF001
         u_after = await (
@@ -665,10 +326,10 @@ async def test_migration_idempotency_is_fast_noop_on_second_init(
 
 
 @pytest.mark.asyncio
-async def test_init_fails_fast_on_wrong_key_without_corrupting_plaintext_rows(
+async def test_init_fails_fast_on_wrong_key_without_corrupting_data(
     tmp_path: Path,
 ) -> None:
-    """Wrong TOKEN_ENCRYPTION_KEY must abort db.init() before encrypting remaining plaintext rows."""
+    """Wrong TOKEN_ENCRYPTION_KEY must abort db.init() without altering existing rows."""
     key_a = TEST_FERNET_KEY
     key_b = Fernet.generate_key().decode("utf-8")
     db_path = tmp_path / "wrong_key.db"
@@ -683,25 +344,18 @@ async def test_init_fails_fast_on_wrong_key_without_corrupting_plaintext_rows(
         expires_in_seconds=3600,
         scope="nutrition.readonly",
     )
-    # Simulate a legacy plaintext profile row coexisting with encrypted oauth_tokens
-    async with db_a._connect() as conn:  # noqa: SLF001
-        await conn.execute(
-            "INSERT INTO user_profile (telegram_user_id, goal, dietary_preferences, restrictions, notes, updated_at) VALUES (?, ?, '', '', '', ?)",
-            (100, "Legacy Plaintext Goal", datetime.now(UTC).isoformat()),
-        )
-        await conn.commit()
+    await db_a.upsert_user_profile(100, goal="Existing Goal")
 
     db_b = Database(db_path, encryption_key=key_b)
     with pytest.raises(RuntimeError, match="Failed to decrypt"):
         await db_b.init()
 
-    # Plaintext row must remain untouched (not encrypted with key_b)
-    async with db_a._connect() as conn:  # noqa: SLF001
-        row = await (
-            await conn.execute("SELECT goal FROM user_profile WHERE telegram_user_id = 100")
-        ).fetchone()
-    assert row is not None
-    assert row["goal"] == "Legacy Plaintext Goal"
+    tokens = await db_a.get_oauth_tokens(100)
+    assert tokens is not None
+    assert tokens.access_token == "acc-key-a"
+    profile = await db_a.get_user_profile(100)
+    assert profile is not None
+    assert profile.goal == "Existing Goal"
 
 
 @pytest.mark.asyncio
@@ -751,7 +405,6 @@ async def test_end_to_end_features_and_log_hygiene_with_encrypted_db(
         tmp_path,
         telegram_bot_token="123456:TEST_TOKEN",
         database_path=tmp_path / "data" / "health_coach.db",
-        media_cache_dir=tmp_path / "data" / "media_cache",
     )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
@@ -823,7 +476,6 @@ async def test_end_to_end_features_and_log_hygiene_with_encrypted_db(
         granularity_mode="grouped",
         draft_json='{"items": []}',
         message_history_json="[]",
-        media_paths=[],
     )
     entry = await db.create_logged_entry(
         draft_id=draft.id,
@@ -881,3 +533,193 @@ async def test_end_to_end_features_and_log_hygiene_with_encrypted_db(
         ),
     )
     assert await db.get_user(200) is None
+
+
+@pytest.mark.asyncio
+async def test_v031_database_with_legacy_media_paths_column_works(tmp_path: Path) -> None:
+    """Pre-existing v0.3.1 SQLite DB with meal_drafts.media_paths_json keeps working cleanly."""
+    db_path = tmp_path / "v031_legacy.db"
+    fernet = Fernet(TEST_FERNET_KEY.encode("utf-8"))
+    now = datetime.now(UTC)
+    now_iso = now.isoformat()
+    future_iso = (now + timedelta(minutes=30)).isoformat()
+    enc_username = "fernet:" + fernet.encrypt(b"v031_user").decode("utf-8")
+    enc_display = "fernet:" + fernet.encrypt(b"V031 User").decode("utf-8")
+    enc_draft = "fernet:" + fernet.encrypt(b'{"meal": "existing"}').decode("utf-8")
+    enc_history = "fernet:" + fernet.encrypt(b"[]").decode("utf-8")
+    enc_media = "fernet:" + fernet.encrypt(b'["data/media_cache/100/old.jpg"]').decode("utf-8")
+
+    async with aiosqlite.connect(db_path) as conn:
+        await conn.execute("PRAGMA journal_mode=WAL;")
+        await conn.execute("PRAGMA foreign_keys=ON;")
+        await conn.executescript(
+            """
+            CREATE TABLE users (
+                telegram_user_id INTEGER PRIMARY KEY,
+                role TEXT NOT NULL CHECK (role IN ('admin', 'member')),
+                username TEXT,
+                display_name TEXT,
+                language_code TEXT,
+                language_name TEXT,
+                iana_timezone TEXT,
+                weekly_summary_enabled INTEGER NOT NULL DEFAULT 0,
+                weekly_summary_day_of_week INTEGER CHECK (weekly_summary_day_of_week BETWEEN 0 AND 6),
+                weekly_summary_hour INTEGER CHECK (weekly_summary_hour BETWEEN 0 AND 23),
+                weekly_summary_minute INTEGER CHECK (weekly_summary_minute BETWEEN 0 AND 59),
+                last_weekly_summary_key TEXT,
+                privacy_accepted_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_announced_at TEXT,
+                coach_persona TEXT NOT NULL DEFAULT 'gentle_nutritionist',
+                coach_custom_prompt TEXT,
+                coach_history_feedback_enabled INTEGER NOT NULL DEFAULT 0,
+                coach_life_impact_enabled INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE invite_tokens (
+                token_hash TEXT PRIMARY KEY,
+                created_by INTEGER NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                expires_at TEXT NOT NULL,
+                used_by INTEGER,
+                used_at TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (created_by) REFERENCES users(telegram_user_id) ON DELETE CASCADE
+            );
+            CREATE TABLE user_llm_config (
+                telegram_user_id INTEGER PRIMARY KEY,
+                provider TEXT NOT NULL,
+                api_key_encrypted TEXT NOT NULL,
+                default_model TEXT NOT NULL,
+                fast_model TEXT NOT NULL,
+                coach_model TEXT NOT NULL,
+                fallback_models_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
+            );
+            CREATE TABLE oauth_tokens (
+                telegram_user_id INTEGER PRIMARY KEY,
+                access_token TEXT NOT NULL,
+                refresh_token TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                refresh_issued_at TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                expiry_alert_sent INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
+            );
+            CREATE TABLE oauth_states (
+                state TEXT PRIMARY KEY,
+                telegram_user_id INTEGER NOT NULL,
+                expires_at TEXT NOT NULL,
+                FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
+            );
+            CREATE TABLE meal_drafts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_user_id INTEGER NOT NULL,
+                chat_id INTEGER NOT NULL,
+                preview_message_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'active',
+                granularity_mode TEXT NOT NULL DEFAULT 'separated',
+                draft_json TEXT NOT NULL,
+                message_history_json TEXT,
+                media_paths_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
+            );
+            CREATE TABLE logged_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                draft_id INTEGER,
+                telegram_user_id INTEGER NOT NULL,
+                data_type TEXT NOT NULL,
+                resource_names_json TEXT NOT NULL,
+                summary_text TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                coach_tip TEXT NOT NULL DEFAULT '',
+                meal_type TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY (draft_id) REFERENCES meal_drafts(id) ON DELETE SET NULL,
+                FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
+            );
+            CREATE TABLE user_profile (
+                telegram_user_id INTEGER PRIMARY KEY,
+                goal TEXT NOT NULL DEFAULT '',
+                dietary_preferences TEXT NOT NULL DEFAULT '',
+                restrictions TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                routine_and_training TEXT NOT NULL DEFAULT '',
+                active_plan TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
+            );
+            CREATE TABLE coach_messages (
+                telegram_user_id INTEGER PRIMARY KEY,
+                messages_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
+            );
+            CREATE TABLE pending_announcements (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_user_id INTEGER NOT NULL,
+                message_text TEXT NOT NULL,
+                deliver_after TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
+            );
+            """
+        )
+        await conn.execute(
+            "INSERT INTO users (telegram_user_id, role, username, display_name, created_at, updated_at) VALUES (?, 'admin', ?, ?, ?, ?)",
+            (100, enc_username, enc_display, now_iso, now_iso),
+        )
+        await conn.execute(
+            """
+            INSERT INTO meal_drafts (
+                id, telegram_user_id, chat_id, status, granularity_mode,
+                draft_json, message_history_json, media_paths_json,
+                created_at, updated_at, expires_at
+            ) VALUES (?, ?, ?, 'active', 'grouped', ?, ?, ?, ?, ?, ?)
+            """,
+            (1, 100, 100, enc_draft, enc_history, enc_media, now_iso, now_iso, future_iso),
+        )
+        await conn.commit()
+
+    db = Database(db_path, encryption_key=TEST_FERNET_KEY)
+    await db.init()
+
+    existing = await db.get_meal_draft(1)
+    assert existing is not None
+    assert existing.draft_json == '{"meal": "existing"}'
+
+    created = await db.create_meal_draft(
+        telegram_user_id=100,
+        chat_id=100,
+        granularity_mode="separated",
+        draft_json='{"meal": "new"}',
+        message_history_json="[]",
+    )
+    assert created.draft_json == '{"meal": "new"}'
+
+    fetched = await db.get_meal_draft(created.id)
+    assert fetched is not None
+    assert fetched.granularity_mode == "separated"
+
+    await db.update_meal_draft(created.id, granularity_mode="grouped", status="expired")
+    updated = await db.get_meal_draft(created.id)
+    assert updated is not None
+    assert updated.granularity_mode == "grouped"
+    assert updated.status == "expired"
+
+    stats = await db.run_periodic_cleanup()
+    assert stats.deleted_drafts >= 1
+    assert await db.get_meal_draft(created.id) is None
+
+
+@pytest.mark.asyncio
+async def test_decrypt_fails_closed_on_unencrypted_value_without_leaking(tmp_path: Path) -> None:
+    """_decrypt must raise RuntimeError on non-empty unencrypted values without leaking them."""
+    db = Database(tmp_path / "fail_closed.db", encryption_key=TEST_FERNET_KEY)
+    with pytest.raises(RuntimeError) as exc_info:
+        db._decrypt("secret-plaintext-token")  # noqa: SLF001
+    assert "secret-plaintext-token" not in str(exc_info.value)

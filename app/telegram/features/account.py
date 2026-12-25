@@ -17,10 +17,7 @@ from app.telegram.auth import extract_invite_token, handle_invite_redemption
 from app.telegram.concurrency import get_user_locks
 from app.telegram.deps import I18nLike, get_authorized_and_i18n, refresh_user_and_i18n
 from app.telegram.messaging import edit_query_message_safe
-from app.telegram.state import (
-    cleanup_user_media_paths,
-    purge_user_runtime_and_external_state,
-)
+from app.telegram.state import purge_user_runtime_and_external_state
 
 logger = logging.getLogger(__name__)
 
@@ -144,11 +141,10 @@ async def offboard_user(
     user_id: int,
     context: ContextTypes.DEFAULT_TYPE,
     db: Database,
-    settings: Settings,
     preserve_admin_role: bool = False,
     revoke_fn: Any = None,
-) -> tuple[bool, int, list[str]]:
-    """Revoke external access, purge runtime state, delete SQLite data, and clean legacy media.
+) -> tuple[bool, int]:
+    """Revoke external access, purge runtime state, and delete SQLite data.
 
     Intent:
         Single offboarding path shared by ``deldata:confirm`` and ``/revoke``
@@ -162,19 +158,17 @@ async def offboard_user(
     cancelled_tasks = await purge_user_runtime_and_external_state(
         user_id=user_id,
         db=db,
-        settings=settings,
         bot=getattr(context, "bot", None),
         bot_data=getattr(context, "bot_data", None),
         revoke_token_fn=active_revoke,
         clear_commands=not preserve_admin_role,
     )
     if preserve_admin_role:
-        media_paths = await db.reset_user_personal_data(user_id)
+        await db.reset_user_personal_data(user_id)
         deleted = True
     else:
-        deleted, media_paths = await db.delete_user_completely(user_id)
-    cleanup_user_media_paths(media_paths, settings, user_id)
-    return deleted, cancelled_tasks, media_paths
+        deleted = await db.delete_user_completely(user_id)
+    return deleted, cancelled_tasks
 
 
 async def handle_privacy_callback(
@@ -220,7 +214,6 @@ async def handle_deldata_callback(
         user_id=active_user.telegram_user_id,
         context=context,
         db=db,
-        settings=settings,
         preserve_admin_role=is_admin_role,
     )
     done_key = "delete_data.done_admin" if is_admin_role else "delete_data.done_member"

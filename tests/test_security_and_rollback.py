@@ -38,7 +38,6 @@ from app.i18n.service import I18nService
 from app.oauth_server import create_oauth_app
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.formatters import format_daily_summary
-from app.telegram.media import cleanup_media_files as _cleanup_media_files
 from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
 
@@ -66,17 +65,8 @@ async def test_oauth_callback_escapes_xss_and_sets_security_headers(tmp_path: Pa
 
 
 @pytest.mark.asyncio
-async def test_expire_clears_message_history_and_cleanup_enforces_cache_boundary(
-    tmp_path: Path,
-) -> None:
-    """Verify expired drafts wipe message_history_json and cleanup refuses paths outside cache."""
-    cache_dir = tmp_path / "media_cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    inside_file = cache_dir / "meal_inside.jpg"
-    inside_file.write_bytes(b"inside")
-    outside_file = tmp_path / "secret_outside.txt"
-    outside_file.write_bytes(b"outside")
-
+async def test_expire_deletes_expired_draft_and_history(tmp_path: Path) -> None:
+    """Verify periodic cleanup deletes expired drafts including message_history_json."""
     db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(123)
@@ -86,7 +76,6 @@ async def test_expire_clears_message_history_and_cleanup_enforces_cache_boundary
         granularity_mode="grouped",
         draft_json='{"summary_title": "Lunch"}',
         message_history_json='[{"role": "user", "base64": "AAAA"}]',
-        media_paths=[str(inside_file)],
         ttl_minutes=30,
     )
 
@@ -96,12 +85,8 @@ async def test_expire_clears_message_history_and_cleanup_enforces_cache_boundary
         await conn.commit()
 
     stats = await db.run_periodic_cleanup()
-    assert stats.stale_media_paths == [str(inside_file)]
+    assert stats.deleted_drafts == 1
     assert await db.get_meal_draft(draft.id) is None
-
-    _cleanup_media_files([str(inside_file), str(outside_file)], cache_dir)
-    assert not inside_file.exists()
-    assert outside_file.exists()
 
 
 def test_sanitize_history_for_storage_strips_binary_content() -> None:
@@ -167,7 +152,6 @@ async def test_partial_save_failure_rolls_back_created_entries_and_sanitizes_rep
         granularity_mode="grouped",
         draft_json=analysis.model_dump_json(),
         message_history_json="[]",
-        media_paths=[],
         ttl_minutes=30,
     )
 
@@ -185,7 +169,6 @@ async def test_partial_save_failure_rolls_back_created_entries_and_sanitizes_rep
         tmp_path,
         admin_telegram_user_id=777,
         database_path=tmp_path / "test.db",
-        media_cache_dir=tmp_path / "cache",
     )
     i18n = I18nService(settings.i18n_locales_dir)
 
@@ -277,7 +260,6 @@ def _load_en_i18n(tmp_path: Path) -> tuple[Settings, I18nService]:
         tmp_path,
         admin_telegram_user_id=777,
         database_path=tmp_path / "test.db",
-        media_cache_dir=tmp_path / "cache",
     )
     i18n = I18nService(settings.i18n_locales_dir)
     return settings, i18n
@@ -402,7 +384,6 @@ async def test_save_callback_appends_post_save_daily_totals_and_ignores_fetch_er
         granularity_mode="grouped",
         draft_json=analysis.model_dump_json(),
         message_history_json="[]",
-        media_paths=[],
         ttl_minutes=30,
     )
     monkeypatch.setattr(
@@ -443,7 +424,6 @@ async def test_save_callback_appends_post_save_daily_totals_and_ignores_fetch_er
         granularity_mode="grouped",
         draft_json=analysis.model_dump_json(),
         message_history_json="[]",
-        media_paths=[],
         ttl_minutes=30,
     )
     monkeypatch.setattr(
@@ -488,7 +468,6 @@ async def test_empty_meal_draft_parses_but_save_is_rejected(tmp_path: Path) -> N
         granularity_mode="grouped",
         draft_json=analysis.model_dump_json(),
         message_history_json="[]",
-        media_paths=[],
         ttl_minutes=30,
     )
     gh_client = SimpleNamespace(
@@ -550,7 +529,6 @@ async def test_partial_save_403_includes_rollback_note(tmp_path: Path) -> None:
         granularity_mode="grouped",
         draft_json=analysis.model_dump_json(),
         message_history_json="[]",
-        media_paths=[],
         ttl_minutes=30,
     )
     gh_client = SimpleNamespace(

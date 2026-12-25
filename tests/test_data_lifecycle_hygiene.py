@@ -16,10 +16,9 @@ from app.db import Database, hash_oauth_state
 from app.google_health.client import GoogleHealthAPIError
 from app.i18n.service import TEMPLATES_DIR, I18nService
 from app.telegram.callbacks import handle_callback_query
-from app.telegram.features.admin import cmd_revoke
 from app.telegram.features.meals import handle_photo
 from app.telegram.handlers import handle_text
-from app.telegram.jobs import cleanup_stale_media_job
+from app.telegram.jobs import periodic_cleanup_job
 from app.telegram.retry_queue import RetryQueueService, RetryTask, RetryTaskStatus
 from tests.conftest import (
     TEST_FERNET_KEY,
@@ -31,11 +30,11 @@ from tests.conftest import make_test_jpeg_bytes as _make_jpeg_bytes
 
 
 @pytest.mark.asyncio
-async def test_handle_photo_writes_zero_media_cache_files_and_preserves_refine_image_context(
+async def test_handle_photo_preserves_refine_image_context_in_memory(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """handle_photo() writes 0 files to media_cache_dir while refine_meal() keeps BinaryContent."""
+    """handle_photo() keeps image context in memory so refine_meal() keeps BinaryContent."""
     settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
@@ -102,11 +101,9 @@ async def test_handle_photo_writes_zero_media_cache_files_and_preserves_refine_i
     )
 
     await handle_photo(photo_update, ctx)
-    assert not settings.media_cache_dir.exists()
 
     active_draft = await db.get_active_meal_draft(100)
     assert active_draft is not None
-    assert active_draft.media_paths == []
 
     refine_update = SimpleNamespace(
         effective_user=SimpleNamespace(id=100),
@@ -129,88 +126,6 @@ async def test_handle_photo_writes_zero_media_cache_files_and_preserves_refine_i
     first_part = first_req.parts[0]
     assert isinstance(first_part, UserPromptPart)
     assert any(isinstance(item, BinaryContent) for item in first_part.content)
-    assert not settings.media_cache_dir.exists()
-
-
-@pytest.mark.asyncio
-async def test_legacy_media_cleanup_preserved_on_job_delete_data_and_revoke(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Residual legacy files in media_cache/ are still cleaned up by job, /delete_data, and /revoke."""
-    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
-    db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(100)
-
-    t1, _ = await db.create_invite_token(created_by=100)
-    await db.redeem_invite_token(t1, telegram_user_id=201)
-    t2, _ = await db.create_invite_token(created_by=100)
-    await db.redeem_invite_token(t2, telegram_user_id=202)
-    i18n = I18nService(settings.i18n_locales_dir)
-
-    # 1. Periodic job cleans legacy file referenced in an expired draft
-    u100_dir = settings.media_cache_dir / "100"
-    u100_dir.mkdir(parents=True, exist_ok=True)
-    legacy_job_file = u100_dir / "legacy_job.jpg"
-    legacy_job_file.write_bytes(b"legacy1")
-    d_exp = await db.create_meal_draft(
-        telegram_user_id=100,
-        chat_id=100,
-        granularity_mode="grouped",
-        draft_json="{}",
-        message_history_json="[]",
-        media_paths=[str(legacy_job_file)],
-    )
-    await db.update_meal_draft(d_exp.id, ttl_minutes=-1)
-    await cleanup_stale_media_job(
-        SimpleNamespace(
-            bot=SimpleNamespace(),
-            bot_data={"settings": settings, "db": db, "i18n": i18n},
-        )
-    )
-    assert not legacy_job_file.exists()
-    assert await db.get_meal_draft(d_exp.id) is None
-
-    # 2. /delete_data wipes user's media_cache/<uid>/
-    u201_dir = settings.media_cache_dir / "201"
-    u201_dir.mkdir(parents=True, exist_ok=True)
-    (u201_dir / "legacy_deldata.jpg").write_bytes(b"legacy2")
-    monkeypatch.setattr(
-        "app.telegram.features.account.revoke_google_token", AsyncMock(return_value=True)
-    )
-    await handle_callback_query(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=201),
-            callback_query=SimpleNamespace(
-                data="deldata:confirm",
-                answer=AsyncMock(),
-                edit_message_text=AsyncMock(),
-            ),
-        ),
-        SimpleNamespace(
-            bot=SimpleNamespace(delete_my_commands=AsyncMock()),
-            bot_data={"settings": settings, "db": db, "i18n": i18n},
-        ),
-    )
-    assert not u201_dir.exists()
-
-    # 3. /revoke wipes target member's media_cache/<uid>/
-    u202_dir = settings.media_cache_dir / "202"
-    u202_dir.mkdir(parents=True, exist_ok=True)
-    (u202_dir / "legacy_revoke.jpg").write_bytes(b"legacy3")
-    await cmd_revoke(
-        SimpleNamespace(
-            effective_user=SimpleNamespace(id=100),
-            message=SimpleNamespace(reply_html=AsyncMock(), reply_text=AsyncMock()),
-        ),
-        SimpleNamespace(
-            bot=SimpleNamespace(delete_my_commands=AsyncMock()),
-            bot_data={"settings": settings, "db": db, "i18n": i18n},
-            args=["202"],
-        ),
-    )
-    assert not u202_dir.exists()
 
 
 @pytest.mark.asyncio
@@ -249,7 +164,6 @@ async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserv
         granularity_mode="grouped",
         draft_json=_sample_meal("To Cancel").model_dump_json(),
         message_history_json="[]",
-        media_paths=[],
     )
     await handle_callback_query(
         SimpleNamespace(
@@ -272,7 +186,6 @@ async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserv
         granularity_mode="grouped",
         draft_json=_sample_meal("To Save", with_hydration=True).model_dump_json(),
         message_history_json="[]",
-        media_paths=[],
     )
     save_edit = AsyncMock()
     await handle_callback_query(
@@ -321,7 +234,7 @@ async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserv
 async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_states(
     tmp_path: Path,
 ) -> None:
-    """cleanup_stale_media_job purges expired/legacy rows while respecting protected drafts and valid data."""
+    """periodic_cleanup_job purges expired/legacy rows while respecting protected drafts and valid data."""
     settings = make_test_settings(
         tmp_path, database_path=tmp_path / "test.db", undo_retention_days=7
     )
@@ -339,7 +252,6 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
         granularity_mode="grouped",
         draft_json="{}",
         message_history_json="[]",
-        media_paths=[],
     )
     d_prot = await db.create_meal_draft(
         telegram_user_id=100,
@@ -347,7 +259,6 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
         granularity_mode="grouped",
         draft_json="{}",
         message_history_json="[]",
-        media_paths=[],
         expire_previous=False,
     )
     d_active = await db.create_meal_draft(
@@ -356,7 +267,6 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
         granularity_mode="grouped",
         draft_json="{}",
         message_history_json="[]",
-        media_paths=[],
         expire_previous=False,
     )
     d_leg_saved = await db.create_meal_draft(
@@ -365,7 +275,6 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
         granularity_mode="grouped",
         draft_json="{}",
         message_history_json="",
-        media_paths=[],
         expire_previous=False,
     )
     d_leg_cancelled = await db.create_meal_draft(
@@ -374,7 +283,6 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
         granularity_mode="grouped",
         draft_json="{}",
         message_history_json="",
-        media_paths=[],
         expire_previous=False,
     )
     d_leg_expired = await db.create_meal_draft(
@@ -383,7 +291,6 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
         granularity_mode="grouped",
         draft_json="{}",
         message_history_json="",
-        media_paths=[],
         expire_previous=False,
     )
     await db.update_meal_draft(d_exp.id, ttl_minutes=-1)
@@ -466,7 +373,7 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
         updated_at=now,
     )
 
-    await cleanup_stale_media_job(
+    await periodic_cleanup_job(
         SimpleNamespace(
             bot=SimpleNamespace(),
             bot_data={
@@ -686,7 +593,6 @@ async def test_protected_draft_ids_protects_expired_status_drafts(tmp_path: Path
         granularity_mode="grouped",
         draft_json="{}",
         message_history_json="[]",
-        media_paths=[],
     )
     # Creating a second draft marks the first draft status='expired'.
     second = await db.create_meal_draft(
@@ -695,7 +601,6 @@ async def test_protected_draft_ids_protects_expired_status_drafts(tmp_path: Path
         granularity_mode="grouped",
         draft_json="{}",
         message_history_json="[]",
-        media_paths=[],
     )
     assert (await db.get_meal_draft(first.id)).status == "expired"  # type: ignore[union-attr]
 

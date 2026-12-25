@@ -32,7 +32,6 @@ class MealsMixin(DatabaseBase):
         granularity_mode: str,
         draft_json: str,
         message_history_json: str | None,
-        media_paths: list[str],
         ttl_minutes: int = 30,
         expire_previous: bool = True,
     ) -> MealDraftRecord:
@@ -52,9 +51,9 @@ class MealsMixin(DatabaseBase):
                 """
                 INSERT INTO meal_drafts (
                     telegram_user_id, chat_id, status, granularity_mode,
-                    draft_json, message_history_json, media_paths_json,
+                    draft_json, message_history_json,
                     created_at, updated_at, expires_at
-                ) VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     telegram_user_id,
@@ -62,7 +61,6 @@ class MealsMixin(DatabaseBase):
                     granularity_mode,
                     self._encrypt(draft_json),
                     self._encrypt_optional(message_history_json),
-                    self._encrypt(json.dumps(media_paths)),
                     _iso(now),
                     _iso(now),
                     _iso(expires_at),
@@ -105,7 +103,6 @@ class MealsMixin(DatabaseBase):
         granularity_mode: str | None = None,
         draft_json: str | None = None,
         message_history_json: str | None = None,
-        media_paths: list[str] | None = None,
         ttl_minutes: int | None = None,
     ) -> None:
         fields: list[str] = ["updated_at = ?"]
@@ -127,9 +124,6 @@ class MealsMixin(DatabaseBase):
         if message_history_json is not None:
             fields.append("message_history_json = ?")
             values.append(self._encrypt(message_history_json))
-        if media_paths is not None:
-            fields.append("media_paths_json = ?")
-            values.append(self._encrypt(json.dumps(media_paths)))
         if ttl_minutes is not None:
             fields.append("expires_at = ?")
             values.append(_iso(now + timedelta(minutes=ttl_minutes)))
@@ -153,8 +147,8 @@ class MealsMixin(DatabaseBase):
         *,
         now_iso: str,
         protected_draft_ids: set[int] | None = None,
-    ) -> tuple[list[str], int]:
-        """Collect residual media paths and delete expired or finalized meal_drafts rows."""
+    ) -> int:
+        """Delete expired or finalized meal_drafts rows and return the deleted count."""
         protected = sorted(protected_draft_ids) if protected_draft_ids else []
         protection_clause = ""
         params: list[Any] = [now_iso]
@@ -168,16 +162,10 @@ class MealsMixin(DatabaseBase):
             DELETE FROM meal_drafts
             WHERE ((status = 'active' AND expires_at <= ?)
                OR status IN ('saved', 'cancelled', 'expired')){protection_clause}
-            RETURNING media_paths_json
             """,
             params,
         )
-        rows = await cur.fetchall()
-        paths: list[str] = []
-        for row in rows:
-            paths.extend(self._decrypt_json_list(row["media_paths_json"]))
-
-        return paths, len(rows)
+        return cur.rowcount
 
     async def _purge_logged_entries_in_conn(
         self,
@@ -235,7 +223,7 @@ class MealsMixin(DatabaseBase):
         now_iso = _iso(now_dt)
         async with self._connect() as conn:
             await conn.execute("BEGIN IMMEDIATE")
-            stale_paths, deleted_drafts = await self._purge_meal_drafts_in_conn(
+            deleted_drafts = await self._purge_meal_drafts_in_conn(
                 conn,
                 now_iso=now_iso,
                 protected_draft_ids=protected_draft_ids,
@@ -262,7 +250,6 @@ class MealsMixin(DatabaseBase):
             deleted_pending_announcements = cur.rowcount
             await conn.commit()
         return CleanupStats(
-            stale_media_paths=stale_paths,
             deleted_drafts=deleted_drafts,
             deleted_logged_entries=deleted_logged,
             deleted_invite_tokens=deleted_invites,

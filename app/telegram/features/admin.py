@@ -309,22 +309,20 @@ async def cmd_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     user_locks = get_user_locks(getattr(context, "bot_data", None))
     async with user_locks.acquire(target_id):
-        deleted, cancelled_tasks, media_paths = await offboard_user(
+        deleted, cancelled_tasks = await offboard_user(
             user_id=target_id,
             context=context,
             db=db,
-            settings=settings,
             preserve_admin_role=False,
         )
     user_locks.discard(target_id)
 
     logger.info(
-        "Admin %s revoked user %s (deleted=%s, cancelled_retries=%s, removed_media=%s)",
+        "Admin %s revoked user %s (deleted=%s, cancelled_retries=%s)",
         user.telegram_user_id,
         target_id,
         deleted,
         cancelled_tasks,
-        len(media_paths),
     )
     await update.message.reply_html(
         f"🗑️ Access revoked and all data purged for user <code>{target_id}</code>."

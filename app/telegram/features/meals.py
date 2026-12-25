@@ -54,7 +54,6 @@ from app.telegram.deps import (
     scope_gh_client,
 )
 from app.telegram.formatters import format_meal_preview, format_post_save_daily_totals
-from app.telegram.media import cleanup_media_files
 from app.telegram.messaging import (
     edit_message_safe,
     edit_query_message_safe,
@@ -269,7 +268,6 @@ async def _send_new_draft_preview(
     i18n: I18nLike,
     analysis: MealAnalysisResult,
     history_json: str,
-    media_paths: list[str],
     show_life_impact: bool = False,
     is_retry: bool = False,
 ) -> None:
@@ -281,7 +279,6 @@ async def _send_new_draft_preview(
         granularity_mode=granularity,
         draft_json=analysis.model_dump_json(),
         message_history_json=history_json,
-        media_paths=media_paths,
         ttl_minutes=settings.draft_ttl_minutes,
         expire_previous=not is_retry,
     )
@@ -343,7 +340,6 @@ async def _analyze_and_send_meal_draft(
         i18n=active_i18n,
         analysis=analysis,
         history_json=history_json,
-        media_paths=[],
         show_life_impact=active_coach.life_impact_enabled,
         is_retry=is_retry,
     )
@@ -573,7 +569,6 @@ async def _process_barcode_photo(
         i18n=i18n,
         analysis=analysis,
         history_json="",
-        media_paths=[],
     )
 
 
@@ -939,8 +934,6 @@ async def handle_meal_callback(
         draft = await _load_active_owned_draft(db, query, target, user_id, i18n)
         if draft is None:
             return
-        if draft.media_paths:
-            cleanup_media_files(draft.media_paths, settings.media_cache_dir)
         await db.delete_meal_draft(draft.id)
         mark_finalized(context.bot_data, fkey)
         await edit_query_message_safe(query, i18n.msg("callbacks.cancelled"))
@@ -1077,8 +1070,6 @@ async def handle_meal_callback(
                 )
                 entry_ids.append(rec.id)
 
-            if draft.media_paths:
-                cleanup_media_files(draft.media_paths, settings.media_cache_dir)
             await db.delete_meal_draft(draft.id)
             mark_finalized(context.bot_data, fkey)
         finally:

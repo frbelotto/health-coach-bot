@@ -22,7 +22,7 @@ from app.db.models import (
     _parse_iso,
     _utc_now,
 )
-from app.db.schema import init_schema_and_migrate
+from app.db.schema import init_schema_and_verify_key
 from app.fs_utils import restrict_path_permissions
 
 logger = logging.getLogger(__name__)
@@ -62,27 +62,12 @@ class DatabaseBase(FernetCryptoMixin):
             return False
 
     async def init(self) -> None:
-        """Create schema, apply migrations, enforce WAL, and tighten DB file permissions."""
+        """Create schema, enforce WAL, verify encryption key, and tighten DB file permissions."""
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         restrict_path_permissions(self.db_path.parent, 0o700)
         async with self._connect() as conn:
-            await init_schema_and_migrate(conn, encrypt=self._encrypt, decrypt=self._decrypt)
+            await init_schema_and_verify_key(conn, decrypt=self._decrypt)
         self._restrict_db_files()
-
-    async def _collect_user_media_paths(
-        self,
-        conn: aiosqlite.Connection,
-        telegram_user_id: int,
-    ) -> list[str]:
-        """Collect all residual legacy media paths from a user's meal_drafts rows."""
-        cur_media = await conn.execute(
-            "SELECT media_paths_json FROM meal_drafts WHERE telegram_user_id = ?",
-            (telegram_user_id,),
-        )
-        paths: list[str] = []
-        for row in await cur_media.fetchall():
-            paths.extend(self._decrypt_json_list(row["media_paths_json"]))
-        return paths
 
     def _row_to_user(self, row: aiosqlite.Row) -> UserRecord:
         return UserRecord(
@@ -164,7 +149,6 @@ class DatabaseBase(FernetCryptoMixin):
                 if row["message_history_json"]
                 else None
             ),
-            media_paths=self._decrypt_json_list(row["media_paths_json"]),
             created_at=_parse_iso(str(row["created_at"])) or _utc_now(),
             updated_at=_parse_iso(str(row["updated_at"])) or _utc_now(),
             expires_at=_parse_iso(str(row["expires_at"])) or _utc_now(),

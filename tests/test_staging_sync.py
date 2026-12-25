@@ -122,7 +122,6 @@ async def test_sanitize_staging_database_keeps_only_admin_settings_and_scrubs_de
             granularity_mode="grouped",
             draft_json=f'{{"title": "{label} meal"}}',
             message_history_json=f'["{label} history"]',
-            media_paths=[],
         )
         await db.create_logged_entry(
             draft_id=draft.id,

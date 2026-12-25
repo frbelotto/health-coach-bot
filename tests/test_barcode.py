@@ -380,7 +380,7 @@ async def test_barcode_handlers_unauthorized_and_zero_llm_caption_flow(
     await cmd_barcode(unauth_update, ctx)
     unauth_reply.assert_not_awaited()
 
-    # Authorized photo with /barcode caption -> 0 LLM calls, 0 files written to media_cache_dir
+    # Authorized photo with /barcode caption -> 0 LLM calls
     png_bytes = _make_ean13_png_bytes("7891000100103")
     analyze_spy = AsyncMock()
     monkeypatch.setattr("app.telegram.features.meals.analyze_new_meal", analyze_spy)
@@ -415,10 +415,8 @@ async def test_barcode_handlers_unauthorized_and_zero_llm_caption_flow(
 
     analyze_spy.assert_not_awaited()
     reply_html.assert_awaited_once()
-    assert not settings.media_cache_dir.exists()
     draft = await db.get_active_meal_draft(555)
     assert draft is not None
-    assert draft.media_paths == []
     parsed = MealAnalysisResult.model_validate_json(draft.draft_json)
     assert parsed.items[0].calories_kcal == 102.0
 

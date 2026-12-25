@@ -271,24 +271,22 @@ class UsersMixin(DatabaseBase):
             raise LookupError("Invite token could not be loaded after redemption.")
         return "ok", self._row_to_invite(final_row)
 
-    async def delete_user_completely(self, telegram_user_id: int) -> tuple[bool, list[str]]:
+    async def delete_user_completely(self, telegram_user_id: int) -> bool:
         """Delete a user and cascade-purge all user-owned SQLite rows atomically."""
         async with self._connect() as conn:
             await conn.execute("BEGIN IMMEDIATE")
-            paths = await self._collect_user_media_paths(conn, telegram_user_id)
             del_cur = await conn.execute(
                 "DELETE FROM users WHERE telegram_user_id = ?",
                 (telegram_user_id,),
             )
             await conn.commit()
-            return del_cur.rowcount > 0, paths
+            return del_cur.rowcount > 0
 
-    async def reset_user_personal_data(self, telegram_user_id: int) -> list[str]:
+    async def reset_user_personal_data(self, telegram_user_id: int) -> None:
         """Purge personal data atomically for an account while preserving role."""
         now = _iso(_utc_now())
         async with self._connect() as conn:
             await conn.execute("BEGIN IMMEDIATE")
-            paths = await self._collect_user_media_paths(conn, telegram_user_id)
 
             for table in (
                 "logged_entries",
@@ -328,7 +326,6 @@ class UsersMixin(DatabaseBase):
                 (now, telegram_user_id),
             )
             await conn.commit()
-        return paths
 
     async def update_user_locale(
         self,

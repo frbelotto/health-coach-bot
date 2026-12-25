@@ -10,7 +10,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
-import aiosqlite
 import pytest
 from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
@@ -37,123 +36,6 @@ from app.telegram.features.profile import cmd_profile
 from app.telegram.handlers import cmd_cancel, handle_text
 from app.telegram.state import CUSTOM_PERSONA_STATES_KEY
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
-
-
-@pytest.mark.asyncio
-async def test_idempotent_migration_on_preexisting_encrypted_database(tmp_path: Path) -> None:
-    """Existing v0.2.0 encrypted SQLite DB upgrades cleanly with conservative OFF defaults."""
-    settings = make_test_settings(tmp_path)
-    db_path = settings.database_path
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # Create a minimal v0.2.0 schema without new columns
-    async with aiosqlite.connect(db_path) as conn:
-        await conn.executescript(
-            """
-            CREATE TABLE users (
-                telegram_user_id INTEGER PRIMARY KEY,
-                role TEXT NOT NULL,
-                username TEXT,
-                display_name TEXT,
-                language_code TEXT,
-                language_name TEXT,
-                iana_timezone TEXT,
-                weekly_summary_enabled INTEGER NOT NULL DEFAULT 0,
-                weekly_summary_day_of_week INTEGER,
-                weekly_summary_hour INTEGER,
-                weekly_summary_minute INTEGER,
-                last_weekly_summary_key TEXT,
-                privacy_accepted_at TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE invite_tokens (
-                token_hash TEXT PRIMARY KEY,
-                created_by INTEGER NOT NULL,
-                label TEXT NOT NULL DEFAULT '',
-                expires_at TEXT NOT NULL,
-                used_by INTEGER,
-                used_at TEXT,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE user_llm_config (
-                telegram_user_id INTEGER PRIMARY KEY,
-                provider TEXT NOT NULL,
-                api_key_encrypted TEXT NOT NULL,
-                default_model TEXT NOT NULL,
-                fast_model TEXT NOT NULL,
-                coach_model TEXT NOT NULL,
-                fallback_models_json TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE oauth_tokens (
-                telegram_user_id INTEGER PRIMARY KEY,
-                access_token TEXT NOT NULL,
-                refresh_token TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                refresh_issued_at TEXT NOT NULL,
-                scope TEXT NOT NULL,
-                expiry_alert_sent INTEGER NOT NULL DEFAULT 0,
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE oauth_states (
-                state TEXT PRIMARY KEY,
-                telegram_user_id INTEGER NOT NULL,
-                expires_at TEXT NOT NULL
-            );
-            CREATE TABLE meal_drafts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                telegram_user_id INTEGER NOT NULL,
-                chat_id INTEGER NOT NULL,
-                preview_message_id INTEGER,
-                status TEXT NOT NULL DEFAULT 'active',
-                granularity_mode TEXT NOT NULL DEFAULT 'separated',
-                draft_json TEXT NOT NULL,
-                message_history_json TEXT,
-                media_paths_json TEXT NOT NULL DEFAULT '[]',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL
-            );
-            CREATE TABLE logged_entries (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                draft_id INTEGER,
-                telegram_user_id INTEGER NOT NULL,
-                data_type TEXT NOT NULL,
-                resource_names_json TEXT NOT NULL,
-                summary_text TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE user_profile (
-                telegram_user_id INTEGER PRIMARY KEY,
-                goal TEXT NOT NULL DEFAULT '',
-                dietary_preferences TEXT NOT NULL DEFAULT '',
-                restrictions TEXT NOT NULL DEFAULT '',
-                notes TEXT NOT NULL DEFAULT '',
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE coach_messages (
-                telegram_user_id INTEGER PRIMARY KEY,
-                messages_json TEXT NOT NULL DEFAULT '[]',
-                updated_at TEXT NOT NULL
-            );
-            INSERT INTO users (telegram_user_id, role, language_code, iana_timezone, created_at, updated_at)
-            VALUES (100, 'admin', 'en-US', 'UTC', '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00');
-            """
-        )
-        await conn.commit()
-
-    db = Database(db_path, encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.init()  # Second init must remain idempotent
-
-    user = await db.get_user(100)
-    assert user is not None
-    assert user.last_announced_at is None
-    assert user.coach_persona == "gentle_nutritionist"
-    assert user.coach_custom_prompt is None
-    assert user.coach_history_feedback_enabled is False
-    assert user.coach_life_impact_enabled is False
 
 
 def test_persona_prompt_modulation_and_immutable_guardrails() -> None:

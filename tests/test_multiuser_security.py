@@ -146,7 +146,6 @@ async def test_stranger_is_silently_rejected_across_all_surfaces(tmp_path: Path)
         granularity_mode="grouped",
         draft_json="{}",
         message_history_json="[]",
-        media_paths=[],
     )
     cb_answer = AsyncMock()
     cb_edit = AsyncMock()
@@ -363,7 +362,6 @@ async def test_cascade_purge_and_cross_tenant_idor_protection(tmp_path: Path) ->
         granularity_mode="separated",
         draft_json="{}",
         message_history_json="[]",
-        media_paths=[],
     )
     draft_b = await db.create_meal_draft(
         telegram_user_id=202,
@@ -371,7 +369,6 @@ async def test_cascade_purge_and_cross_tenant_idor_protection(tmp_path: Path) ->
         granularity_mode="separated",
         draft_json="{}",
         message_history_json="[]",
-        media_paths=[],
     )
     entry_a = await db.create_logged_entry(
         draft_id=draft_a.id,
@@ -430,7 +427,7 @@ async def test_cascade_purge_and_cross_tenant_idor_protection(tmp_path: Path) ->
     assert entry_a_after is not None
 
     # Purge User A and verify User B's rows remain completely intact
-    deleted, _ = await db.delete_user_completely(201)
+    deleted = await db.delete_user_completely(201)
     assert deleted is True
     assert await db.get_user(201) is None
     assert await db.get_meal_draft(draft_a.id) is None
@@ -963,39 +960,16 @@ async def test_revoke_triggers_google_token_revocation(
 
 
 # ---------------------------------------------------------------------------
-# Slice 5 Security Tests: Media Path Traversal & Cross-User Retry Cancellation
+# Slice 5 Security Tests: Cross-User Retry Cancellation
 # ---------------------------------------------------------------------------
 
 
-def test_cleanup_user_media_dir_rejects_invalid_ids_and_preserves_siblings(tmp_path: Path) -> None:
-    """Verify cleanup_user_media_dir ignores invalid IDs and never touches siblings."""
-    from app.telegram.media import cleanup_user_media_dir
-
-    cache_root = tmp_path / "media_cache"
-    u100 = cache_root / "100"
-    u202 = cache_root / "202"
-    u100.mkdir(parents=True, exist_ok=True)
-    u202.mkdir(parents=True, exist_ok=True)
-    (u100 / "secret.jpg").write_bytes(b"u100")
-    (u202 / "secret.jpg").write_bytes(b"u202")
-
-    for bad_id in (0, -1, -999, True, "../etc"):
-        cleanup_user_media_dir(cache_root, bad_id)  # type: ignore[arg-type]
-
-    assert (u100 / "secret.jpg").exists()
-    assert (u202 / "secret.jpg").exists()
-
-    cleanup_user_media_dir(cache_root, 202)
-    assert (u100 / "secret.jpg").exists()
-    assert not u202.exists()
-
-
 @pytest.mark.asyncio
-async def test_revoke_and_delete_data_cancel_only_target_user_retries_and_media(
+async def test_revoke_and_delete_data_cancel_only_target_user_retries(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Verify /revoke cancels target's retries and wipes their media dir without touching admin."""
+    """Verify /revoke cancels target's retries without touching admin."""
     from app.ai.errors import ModelUnavailableError
     from app.telegram.features.admin import cmd_revoke
     from app.telegram.retry_queue import RetryQueueService
@@ -1006,13 +980,6 @@ async def test_revoke_and_delete_data_cancel_only_target_user_retries_and_media(
     await db.ensure_admin_user(100)
     raw_tok, _ = await db.create_invite_token(created_by=100, label="member")
     await db.redeem_invite_token(raw_tok, telegram_user_id=202, username="member")
-
-    u100_dir = settings.media_cache_dir / "100"
-    u202_dir = settings.media_cache_dir / "202"
-    u100_dir.mkdir(parents=True, exist_ok=True)
-    u202_dir.mkdir(parents=True, exist_ok=True)
-    (u100_dir / "keep.jpg").write_bytes(b"keep")
-    (u202_dir / "wipe.jpg").write_bytes(b"wipe")
 
     rq = RetryQueueService(retry_delays=(60,))
     i18n = I18nService(settings.i18n_locales_dir)
@@ -1051,8 +1018,6 @@ async def test_revoke_and_delete_data_cancel_only_target_user_retries_and_media(
 
     assert rq.active_count_for_user(202) == 0
     assert rq.active_count_for_user(100) == 1
-    assert not u202_dir.exists()
-    assert (u100_dir / "keep.jpg").exists()
 
 
 @pytest.mark.asyncio

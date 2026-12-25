@@ -21,7 +21,6 @@ from app.telegram.announcements import (
     dispatch_due_pending_announcements,
 )
 from app.telegram.features.coach import fetch_and_generate_weekly_summary
-from app.telegram.media import cleanup_media_files as _cleanup_media_files
 from app.telegram.messaging import (
     edit_message_safe,
     parse_retry_after_seconds,
@@ -35,8 +34,8 @@ logger = logging.getLogger(__name__)
 WEEKLY_JOB_NAME = "weekly_summary"
 
 
-async def cleanup_stale_media_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Purge expired/finalized drafts, stale undo/invite/OAuth records, legacy media, and expired retries."""
+async def periodic_cleanup_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Purge expired/finalized drafts, stale undo/invite/OAuth/announcement records, and expired retries."""
     settings: Settings = context.bot_data["settings"]
     db: Database = context.bot_data["db"]
     retry_queue: RetryQueueService | None = context.bot_data.get("retry_queue")
@@ -79,8 +78,6 @@ async def cleanup_stale_media_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         protected_draft_ids=protected_draft_ids,
         undo_retention_days=settings.undo_retention_days,
     )
-    if stats.stale_media_paths:
-        _cleanup_media_files(stats.stale_media_paths, settings.media_cache_dir)
     if (
         stats.deleted_drafts
         or stats.deleted_logged_entries
@@ -89,13 +86,12 @@ async def cleanup_stale_media_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         or stats.deleted_pending_announcements
     ):
         logger.info(
-            "Periodic cleanup purged drafts=%s logged_entries=%s invite_tokens=%s oauth_states=%s pending_announcements=%s legacy_media=%s",
+            "Periodic cleanup purged drafts=%s logged_entries=%s invite_tokens=%s oauth_states=%s pending_announcements=%s",
             stats.deleted_drafts,
             stats.deleted_logged_entries,
             stats.deleted_invite_tokens,
             stats.deleted_oauth_states,
             stats.deleted_pending_announcements,
-            len(stats.stale_media_paths),
         )
 
 
@@ -400,13 +396,13 @@ async def pending_announcement_dispatcher_job(
 
 
 def register_jobs(application, settings: Settings) -> None:
-    """Schedule media cleanup, multi-user weekly summary dispatcher, and optional OAuth expiry check."""
+    """Schedule periodic cleanup, multi-user weekly summary dispatcher, and optional OAuth expiry check."""
     job_queue = application.job_queue
     if not job_queue:
         logger.warning("JobQueue unavailable; install python-telegram-bot[job-queue].")
         return
 
-    job_queue.run_repeating(cleanup_stale_media_job, interval=300, first=60)
+    job_queue.run_repeating(periodic_cleanup_job, interval=300, first=60)
     job_queue.run_repeating(
         weekly_summary_dispatcher_job,
         interval=60,

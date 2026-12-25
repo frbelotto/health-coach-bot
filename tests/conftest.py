@@ -55,7 +55,6 @@ def make_test_settings(tmp_path: Path | None = None, **overrides: object) -> Set
         defaults.update(
             {
                 "database_path": tmp_path / "health_coach.db",
-                "media_cache_dir": tmp_path / "media_cache",
                 "i18n_locales_dir": tmp_path / "locales",
             }
         )

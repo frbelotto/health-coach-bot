@@ -200,7 +200,7 @@ async def test_bot_command_scope_chat_isolates_admin_commands(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_revoke_purges_user_retries_media_and_clears_commands(tmp_path: Path) -> None:
+async def test_revoke_purges_user_retries_and_clears_commands(tmp_path: Path) -> None:
     settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
@@ -208,16 +208,12 @@ async def test_revoke_purges_user_retries_media_and_clears_commands(tmp_path: Pa
     raw_token, _ = await db.create_invite_token(created_by=100, ttl_days=7)
     await db.redeem_invite_token(raw_token, telegram_user_id=202, username="victim", max_users=100)
 
-    settings.media_cache_dir.mkdir(parents=True, exist_ok=True)
-    media_file = settings.media_cache_dir / "victim_meal.jpg"
-    media_file.write_bytes(b"img")
     await db.create_meal_draft(
         telegram_user_id=202,
         chat_id=202,
         granularity_mode="grouped",
         draft_json="{}",
         message_history_json="[]",
-        media_paths=[str(media_file)],
     )
 
     retry_queue = RetryQueueService()
@@ -252,7 +248,6 @@ async def test_revoke_purges_user_retries_media_and_clears_commands(tmp_path: Pa
 
     assert await db.get_user(202) is None
     assert retry_queue.active_count_for_user(202) == 0
-    assert not media_file.exists()
     bot.delete_my_commands.assert_awaited_once_with(scope=BotCommandScopeChat(chat_id=202))
     reply_html.assert_awaited_once()
     assert "202" in reply_html.await_args.args[0]

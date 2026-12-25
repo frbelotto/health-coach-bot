@@ -29,16 +29,12 @@ async def test_fernet_encryption_roundtrip_and_draft_cleanup(tmp_path: Path) -> 
     assert tokens.access_token == "acc-secret"
     assert tokens.refresh_token == "ref-secret"
 
-    media_file = tmp_path / "meal.jpg"
-    media_file.write_bytes(b"fake-jpg")
-
     draft = await db.create_meal_draft(
         telegram_user_id=999,
         chat_id=999,
         granularity_mode="separated",
         draft_json='{"summary_title": "Almoço"}',
         message_history_json="[]",
-        media_paths=[str(media_file)],
         ttl_minutes=30,
     )
     assert draft.status == "active"
@@ -53,7 +49,7 @@ async def test_fernet_encryption_roundtrip_and_draft_cleanup(tmp_path: Path) -> 
         await conn.commit()
 
     stats = await db.run_periodic_cleanup()
-    assert stats.stale_media_paths == [str(media_file)]
+    assert stats.deleted_drafts == 1
     assert await db.get_active_meal_draft(999) is None
 
 

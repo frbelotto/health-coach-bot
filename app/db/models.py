@@ -85,7 +85,6 @@ class MealDraftRecord:
     granularity_mode: str
     draft_json: str
     message_history_json: str | None
-    media_paths: list[str]
     created_at: datetime
     updated_at: datetime
     expires_at: datetime
@@ -139,9 +138,8 @@ class UserProfileRecord:
 
 @dataclass(slots=True)
 class CleanupStats:
-    """Summary of rows and legacy media paths purged by periodic maintenance."""
+    """Summary of rows purged by periodic maintenance."""
 
-    stale_media_paths: list[str]
     deleted_drafts: int
     deleted_logged_entries: int
     deleted_invite_tokens: int

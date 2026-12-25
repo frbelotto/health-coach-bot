@@ -43,7 +43,7 @@ from app.telegram.callbacks import handle_callback_query
 from app.telegram.features.coach import cmd_summary
 from app.telegram.features.meals import handle_photo
 from app.telegram.handlers import handle_text
-from app.telegram.jobs import cleanup_stale_media_job, weekly_summary_dispatcher_job
+from app.telegram.jobs import periodic_cleanup_job, weekly_summary_dispatcher_job
 from app.telegram.retry_queue import RetryQueueService, RetryTaskStatus
 from tests.conftest import (
     TEST_FERNET_KEY,
@@ -308,7 +308,6 @@ async def test_photo_expire_previous_false_and_barcode_scaling_retry(
         ),
     )
     await handle_photo(photo_update, env_bundle.ctx)
-    assert not env_bundle.settings.media_cache_dir.exists()
 
     newer_draft = await env_bundle.db.create_meal_draft(
         telegram_user_id=555,
@@ -316,14 +315,12 @@ async def test_photo_expire_previous_false_and_barcode_scaling_retry(
         granularity_mode="separated",
         draft_json=_sample_meal("Snack").model_dump_json(),
         message_history_json="[]",
-        media_paths=[],
     )
     await env_bundle.job_queue.jobs[0].callback(env_bundle.ctx)
     refreshed = await env_bundle.db.get_meal_draft(newer_draft.id)
     assert refreshed is not None and refreshed.status == "active"
-    assert not env_bundle.settings.media_cache_dir.exists()
     recovered_draft = await env_bundle.db.get_active_meal_draft(555)
-    assert recovered_draft is not None and recovered_draft.media_paths == []
+    assert recovered_draft is not None
 
     off_spy = AsyncMock(
         return_value=BarcodeLookupResult(
@@ -375,7 +372,6 @@ async def test_refine_draft_protection_and_inactive_draft_cleanup(
         granularity_mode="separated",
         draft_json=_sample_meal("Initial").model_dump_json(),
         message_history_json="[]",
-        media_paths=[],
         ttl_minutes=30,
     )
     monkeypatch.setattr(
@@ -385,7 +381,7 @@ async def test_refine_draft_protection_and_inactive_draft_cleanup(
     await handle_text(_text_update("only ate half", message_id=101), env_bundle.ctx)
 
     await env_bundle.db.update_meal_draft(draft.id, ttl_minutes=-1)
-    await cleanup_stale_media_job(env_bundle.ctx)
+    await periodic_cleanup_job(env_bundle.ctx)
     still_active = await env_bundle.db.get_meal_draft(draft.id)
     assert still_active is not None and still_active.status == "active"
 

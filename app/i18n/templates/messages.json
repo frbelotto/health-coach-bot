@@ -56,7 +56,7 @@
   "callbacks.invalid_draft": "⚠️ Invalid draft identifier.",
   "callbacks.draft_expired": "⏳ This draft has already been finalized or expired.",
   "callbacks.empty_draft": "⚠️ Nothing to save — this draft has no food or hydration items. Send text/voice to add items or tap Cancel.",
-  "callbacks.cancelled": "❌ Entry cancelled and temporary media removed.",
+  "callbacks.cancelled": "❌ Entry cancelled.",
   "callbacks.save_failed": "⚠️ Failed to save to Google Health. Please try again later.{rollback_note}",
   "callbacks.save_auth_failed": "🔐 {auth_error}\nUse /auth to connect your account.{rollback_note}",
   "callbacks.rollback_success": " Any partially saved items were automatically rolled back.",

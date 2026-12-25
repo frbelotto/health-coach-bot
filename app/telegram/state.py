@@ -22,10 +22,8 @@ from telegram import BotCommandScopeChat
 from telegram.error import TelegramError
 
 from app.ai.providers import AllowedProvider
-from app.telegram.media import cleanup_media_files, cleanup_user_media_dir
 
 if TYPE_CHECKING:
-    from app.config import Settings
     from app.db import Database
     from app.telegram.retry_queue import RetryQueueService
 
@@ -343,13 +341,12 @@ async def purge_user_runtime_and_external_state(
     *,
     user_id: int,
     db: Database,
-    settings: Settings,
     bot: Any,
     bot_data: dict[str, Any] | None,
     revoke_token_fn: Callable[[str], Awaitable[bool]],
     clear_commands: bool = True,
 ) -> int:
-    """Revoke tokens, cancel retry tasks, clear runtime state, and delete legacy media.
+    """Revoke tokens, cancel retry tasks, and clear runtime state.
 
     Intent:
         Single source of truth for external and in-memory cleanup shared by
@@ -375,7 +372,6 @@ async def purge_user_runtime_and_external_state(
             discard_fn(user_id)
 
     clear_user_runtime_states(bot_data, user_id)
-    cleanup_user_media_dir(settings.media_cache_dir, user_id)
 
     if clear_commands and bot is not None and hasattr(bot, "delete_my_commands"):
         try:
@@ -388,10 +384,3 @@ async def purge_user_runtime_and_external_state(
             )
 
     return cancelled_tasks
-
-
-def cleanup_user_media_paths(media_paths: list[str], settings: Settings, user_id: int) -> None:
-    """Clean up legacy media file paths returned from SQLite delete/reset operations."""
-    if media_paths:
-        cleanup_media_files(media_paths, settings.media_cache_dir)
-    cleanup_user_media_dir(settings.media_cache_dir, user_id)

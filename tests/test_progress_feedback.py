@@ -431,7 +431,6 @@ async def test_retry_queue_forbidden_purges_and_ephemeral_ttl_helpers(tmp_path: 
     from pydantic_ai.exceptions import ModelUnavailableError
     from telegram.error import Forbidden
 
-    from app.telegram.media import cleanup_media_files
     from app.telegram.retry_queue import RetryQueueService
     from app.telegram.state import (
         WEEKLY_TIME_STATES_KEY,
@@ -472,13 +471,3 @@ async def test_retry_queue_forbidden_purges_and_ephemeral_ttl_helpers(tmp_path: 
     bot_data = {WEEKLY_TIME_STATES_KEY: states}
     purge_expired_ephemeral_states(bot_data)
     assert 2 not in states and 1 in states
-
-    # Symlink guard in cleanup_media_files
-    cache = tmp_path / "cache"
-    cache.mkdir()
-    real_file = cache / "real.jpg"
-    real_file.write_bytes(b"data")
-    sym = cache / "link.jpg"
-    sym.symlink_to(real_file)
-    cleanup_media_files([str(sym), str(cache)], cache)
-    assert real_file.exists() and sym.is_symlink()

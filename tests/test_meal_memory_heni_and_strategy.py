@@ -159,7 +159,6 @@ async def test_conditional_coach_tip_persistence_undo_and_chat_injection(tmp_pat
         granularity_mode="grouped",
         draft_json=meal.model_dump_json(),
         message_history_json=None,
-        media_paths=[],
     )
     await handle_callback_query(
         SimpleNamespace(
@@ -183,7 +182,6 @@ async def test_conditional_coach_tip_persistence_undo_and_chat_injection(tmp_pat
         granularity_mode="grouped",
         draft_json=meal.model_dump_json(),
         message_history_json=None,
-        media_paths=[],
     )
     save_edit = AsyncMock()
     await handle_callback_query(

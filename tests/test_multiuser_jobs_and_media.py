@@ -14,7 +14,6 @@ from app.db import Database
 from app.google_health.client import GoogleHealthClient
 from app.i18n.service import I18nService
 from app.telegram.jobs import check_oauth_expiry_job, register_jobs, weekly_summary_dispatcher_job
-from app.telegram.media import cleanup_user_media_dir
 from app.telegram.retry_queue import RetryQueueService
 from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
@@ -205,20 +204,8 @@ async def test_oauth_expiry_alert_flag_controls_registration_and_execution(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_user_media_dir_and_retry_invalid_key_message(tmp_path: Path) -> None:
-    """Verify per-user media directory creation/cleanup and RetryQueue INVALID_API_KEY message."""
-    cache_root = tmp_path / "media_cache"
-    u1_dir = cache_root / "100"
-    u2_dir = cache_root / "202"
-    u1_dir.mkdir(parents=True, exist_ok=True)
-    u2_dir.mkdir(parents=True, exist_ok=True)
-    (u1_dir / "meal1.jpg").write_bytes(b"1")
-    (u2_dir / "meal2.jpg").write_bytes(b"2")
-
-    cleanup_user_media_dir(cache_root, 100)
-    assert not u1_dir.exists()
-    assert (u2_dir / "meal2.jpg").exists()
-
+async def test_retry_invalid_key_message(tmp_path: Path) -> None:
+    """Verify RetryQueue notifies users with INVALID_API_KEY message."""
     rq = RetryQueueService(retry_delays=(10,))
     bot = SimpleNamespace(send_message=AsyncMock(), edit_message_text=AsyncMock())
     job_queue = SimpleNamespace(
@@ -339,11 +326,11 @@ async def test_weekly_summary_terminal_outcomes_and_active_retry_dedup(
 
 
 @pytest.mark.asyncio
-async def test_cleanup_stale_media_job_protects_inflight_and_isolates_errors(
+async def test_periodic_cleanup_job_protects_inflight_and_isolates_errors(
     tmp_path: Path,
 ) -> None:
-    """cleanup_stale_media_job protects in-flight drafts, isolates errors, and purges TTL state."""
-    from app.telegram.jobs import cleanup_stale_media_job
+    """periodic_cleanup_job protects in-flight drafts, isolates errors, and purges TTL state."""
+    from app.telegram.jobs import periodic_cleanup_job
     from app.telegram.retry_queue import RetryTask, RetryTaskStatus
     from app.telegram.state import (
         IN_FLIGHT_DRAFT_IDS_KEY,
@@ -367,7 +354,6 @@ async def test_cleanup_stale_media_job_protects_inflight_and_isolates_errors(
         draft_json="{}",
         granularity_mode="separated",
         message_history_json=None,
-        media_paths=[],
         ttl_minutes=-1,
     )
 
@@ -397,7 +383,7 @@ async def test_cleanup_stale_media_job_protects_inflight_and_isolates_errors(
         IN_FLIGHT_DRAFT_IDS_KEY: {draft.id},
         WEEKLY_TIME_STATES_KEY: {100: (datetime.now(UTC) - timedelta(minutes=15), 2)},
     }
-    await cleanup_stale_media_job(SimpleNamespace(bot=bot, bot_data=bot_data))
+    await periodic_cleanup_job(SimpleNamespace(bot=bot, bot_data=bot_data))
 
     on_terminal.assert_awaited_once_with("expired")
     assert await db.get_meal_draft(draft.id) is not None

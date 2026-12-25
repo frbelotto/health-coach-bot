@@ -498,7 +498,6 @@ async def test_sqlite_busy_timeout_and_concurrent_multiuser_writes(tmp_path: Pat
             granularity_mode="separated",
             draft_json=_sample_meal(f"meal-{uid}").model_dump_json(),
             message_history_json="[]",
-            media_paths=[],
         )
         profile = await db.get_user_profile(uid)
         assert profile is not None and profile.goal == f"goal-{uid}"

@@ -43,7 +43,6 @@ async def test_handle_callback_query_continues_when_query_answer_expired(tmp_pat
         granularity_mode="separated",
         draft_json='{"summary_title": "Lunch"}',
         message_history_json="[]",
-        media_paths=[],
         ttl_minutes=30,
     )
 
@@ -226,7 +225,6 @@ async def test_run_raises_runtime_error_when_updater_is_none(
         telegram_bot_token="123:token",
         admin_telegram_user_id=777,
         database_path=tmp_path / "test.db",
-        media_cache_dir=tmp_path / "media",
     )
     fake_app = SimpleNamespace(
         updater=None,
