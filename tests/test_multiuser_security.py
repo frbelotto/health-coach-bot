@@ -15,7 +15,6 @@ from telegram.ext import ApplicationHandlerStop
 import app.main as main_module
 from app.ai.factory import build_model
 from app.ai.providers import AllowedProvider, KeyValidationStatus, UserLLMConfig
-from app.config import Settings
 from app.db import Database, hash_invite_token
 from app.i18n.service import I18nService, normalize_language_code
 from app.telegram.callbacks import handle_callback_query
@@ -29,10 +28,6 @@ from app.telegram.formatters import format_profile
 from app.telegram.handlers import handle_text
 from app.telegram.state import get_or_create_onboarding_state as get_user_onboarding_state
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
-
-
-def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
-    return make_test_settings(tmp_path, **overrides)
 
 
 def _make_bot_mock() -> SimpleNamespace:
@@ -111,7 +106,7 @@ async def test_oauth_tokens_never_stored_in_plaintext(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_stranger_is_silently_rejected_across_all_surfaces(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -173,7 +168,7 @@ async def test_stranger_is_silently_rejected_across_all_surfaces(tmp_path: Path)
 
 @pytest.mark.asyncio
 async def test_member_cannot_escalate_to_admin_commands(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -203,7 +198,7 @@ async def test_member_cannot_escalate_to_admin_commands(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_admin_cannot_self_revoke(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -236,7 +231,7 @@ async def test_admin_cannot_self_revoke(tmp_path: Path) -> None:
 async def test_invite_token_stores_only_sha256_hash_and_uniform_error_oracle(
     tmp_path: Path,
 ) -> None:
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -290,7 +285,7 @@ async def test_invite_token_stores_only_sha256_hash_and_uniform_error_oracle(
 
 @pytest.mark.asyncio
 async def test_concurrent_invite_redemption_race_and_capacity_cap(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path, max_users=3)
+    settings = make_test_settings(tmp_path, max_users=3)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)  # user 1 of 3
@@ -351,7 +346,7 @@ async def test_existing_member_does_not_burn_unused_invite(tmp_path: Path) -> No
 
 @pytest.mark.asyncio
 async def test_cascade_purge_and_cross_tenant_idor_protection(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -464,7 +459,7 @@ async def test_cascade_purge_and_cross_tenant_idor_protection(tmp_path: Path) ->
 
 @pytest.mark.asyncio
 async def test_html_xss_escaping_in_invite_users_and_admin_notifications(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100, username="admin", display_name="Admin")
@@ -625,7 +620,7 @@ async def test_byok_key_encrypted_at_rest_deleted_from_chat_and_never_logged(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -773,7 +768,7 @@ async def test_language_code_path_traversal_is_blocked(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_cross_user_profile_and_onboarding_callbacks_are_isolated(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)

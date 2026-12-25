@@ -2,18 +2,15 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date
-from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from PIL import Image
 from pydantic_ai.exceptions import ModelUnavailableError
 
-from app.ai.models import IntentKind, IntentRoute, MealAnalysisResult, MealItem, MealType
-from app.config import Settings
+from app.ai.models import IntentKind, IntentRoute
 from app.db import SQLITE_BUSY_TIMEOUT_MS, Database
 from app.google_health.client import GoogleHealthClient
 from app.google_health.models import DailyHealthSummary
@@ -26,43 +23,13 @@ from app.telegram.features.coach import cmd_today
 from app.telegram.features.meals import handle_photo
 from app.telegram.handlers import handle_text
 from app.telegram.retry_queue import RetryQueueService
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
-
-
-def _make_settings(tmp_path: Path) -> Settings:
-    return make_test_settings(
-        tmp_path,
-        database_path=tmp_path / "test.db",
-        i18n_locales_dir=tmp_path / "i18n" / "locales",
-    )
-
-
-def _make_jpeg_bytes() -> bytes:
-    img = Image.new("RGB", (32, 32), color=(90, 160, 120))
-    buf = BytesIO()
-    img.save(buf, format="JPEG")
-    return buf.getvalue()
-
-
-def _sample_meal(title: str = "Salad") -> MealAnalysisResult:
-    return MealAnalysisResult(
-        summary_title=title,
-        meal_type=MealType.LUNCH,
-        consumed_at_iso="2026-12-15T12:30:00-03:00",
-        recommended_granularity="separated",
-        items=[
-            MealItem(
-                name="Greens",
-                portion_description="100g",
-                calories_kcal=120.0,
-                protein_grams=5.0,
-                carbs_grams=10.0,
-                fat_grams=4.0,
-            )
-        ],
-        hydration=[],
-        confidence_note="",
-    )
+from tests.conftest import (
+    TEST_FERNET_KEY,
+    TEST_LLM_CONFIG,
+    make_test_settings,
+)
+from tests.conftest import make_sample_meal as _sample_meal
+from tests.conftest import make_test_jpeg_bytes as _make_jpeg_bytes
 
 
 class StubBot:
@@ -92,7 +59,9 @@ class StubBot:
 @pytest.mark.asyncio
 async def test_application_enables_concurrent_updates_and_shares_user_locks(tmp_path: Path) -> None:
     """build_telegram_application must enable concurrent_updates=16 and share UserLockManager."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path, database_path=tmp_path / "test.db", i18n_locales_dir=tmp_path / "i18n" / "locales"
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     i18n = I18nService(settings.i18n_locales_dir)
@@ -121,7 +90,9 @@ async def test_cross_user_non_blocking_during_slow_llm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A slow LLM call for User A must not delay User B's /today, handle_text, or callbacks."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path, database_path=tmp_path / "test.db", i18n_locales_dir=tmp_path / "i18n" / "locales"
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -233,7 +204,9 @@ async def test_same_user_serialization_and_photo_lock_before_download(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Same-user updates must execute strictly sequentially, acquiring the lock before photo download."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path, database_path=tmp_path / "test.db", i18n_locales_dir=tmp_path / "i18n" / "locales"
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -329,7 +302,9 @@ async def test_retry_and_callback_deadlock_safety_and_double_tap_consistency(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """cancel_retry/answer_callback never block; retry_now never self-deadlocks; double-tap refreshes user."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path, database_path=tmp_path / "test.db", i18n_locales_dir=tmp_path / "i18n" / "locales"
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -472,7 +447,9 @@ async def test_lock_cleanup_and_offboarding_hygiene(tmp_path: Path) -> None:
     assert locks.active_lock_count() == 0
 
     # /revoke clears barcode_pending and discards idle lock
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path, database_path=tmp_path / "test.db", i18n_locales_dir=tmp_path / "i18n" / "locales"
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -497,7 +474,9 @@ async def test_lock_cleanup_and_offboarding_hygiene(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_sqlite_busy_timeout_and_concurrent_multiuser_writes(tmp_path: Path) -> None:
     """Database._connect must enforce PRAGMA busy_timeout=5000 and handle concurrent multi-user writes."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path, database_path=tmp_path / "test.db", i18n_locales_dir=tmp_path / "i18n" / "locales"
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
 

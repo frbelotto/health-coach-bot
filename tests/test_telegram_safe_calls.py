@@ -11,7 +11,6 @@ from telegram.ext import ApplicationHandlerStop
 
 import app.main as main_module
 from app.ai.models import IntentKind, IntentRoute
-from app.config import Settings
 from app.db import Database
 from app.google_health.client import GoogleHealthClient
 from app.i18n.service import I18nService
@@ -24,18 +23,14 @@ from app.telegram.state import get_or_create_onboarding_state as get_user_onboar
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 
-def _make_settings(tmp_path: Path) -> Settings:
-    return make_test_settings(
+@pytest.mark.asyncio
+async def test_handle_callback_query_continues_when_query_answer_expired(tmp_path: Path) -> None:
+    settings = make_test_settings(
         tmp_path,
         admin_telegram_user_id=555,
         database_path=tmp_path / "test.db",
         i18n_locales_dir=tmp_path / "i18n" / "locales",
     )
-
-
-@pytest.mark.asyncio
-async def test_handle_callback_query_continues_when_query_answer_expired(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
@@ -82,7 +77,12 @@ async def test_handle_text_continues_when_typing_action_raises_network_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path,
+        admin_telegram_user_id=555,
+        database_path=tmp_path / "test.db",
+        i18n_locales_dir=tmp_path / "i18n" / "locales",
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
@@ -134,7 +134,12 @@ async def test_build_telegram_application_registers_error_handler_and_logs_clean
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path,
+        admin_telegram_user_id=555,
+        database_path=tmp_path / "test.db",
+        i18n_locales_dir=tmp_path / "i18n" / "locales",
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
@@ -177,7 +182,12 @@ async def test_build_telegram_application_registers_error_handler_and_logs_clean
 
 @pytest.mark.asyncio
 async def test_onboarding_callback_continues_when_query_answer_expired(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path,
+        admin_telegram_user_id=555,
+        database_path=tmp_path / "test.db",
+        i18n_locales_dir=tmp_path / "i18n" / "locales",
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)

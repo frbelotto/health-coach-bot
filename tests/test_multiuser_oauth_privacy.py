@@ -8,7 +8,6 @@ import httpx2
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import Settings
 from app.db import Database
 from app.google_health.client import GoogleHealthAccountNotLinkedError, GoogleHealthClient
 from app.i18n.service import I18nService
@@ -18,8 +17,10 @@ from app.telegram.features.account import cmd_auth, cmd_delete_data, cmd_disconn
 from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
 
-def _make_settings(tmp_path: Path) -> Settings:
-    return make_test_settings(
+@pytest.mark.asyncio
+async def test_per_user_oauth_isolation_and_funnel_callback(tmp_path: Path) -> None:
+    """Verify /oauth/start is removed and /oauth/callback isolates tokens per user."""
+    settings = make_test_settings(
         tmp_path,
         admin_telegram_user_id=111,
         google_client_id="client-id",
@@ -27,12 +28,6 @@ def _make_settings(tmp_path: Path) -> Settings:
         google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
         database_path=tmp_path / "test.db",
     )
-
-
-@pytest.mark.asyncio
-async def test_per_user_oauth_isolation_and_funnel_callback(tmp_path: Path) -> None:
-    """Verify /oauth/start is removed and /oauth/callback isolates tokens per user."""
-    settings = _make_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(111, username="admin")
@@ -89,7 +84,14 @@ async def test_per_user_oauth_isolation_and_funnel_callback(tmp_path: Path) -> N
 @pytest.mark.asyncio
 async def test_users_get_identity_account_not_linked_revokes_and_skips_db(tmp_path: Path) -> None:
     """Verify ACCOUNT_NOT_LINKED revokes OAuth token, stores nothing, and surfaces redirect_uri."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path,
+        admin_telegram_user_id=111,
+        google_client_id="client-id",
+        google_client_secret="client-secret",
+        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
+        database_path=tmp_path / "test.db",
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(111)
@@ -151,7 +153,14 @@ async def test_privacy_consent_gate_and_disconnect(
     tmp_path: Path,
 ) -> None:
     """Verify /auth requires privacy acceptance first and /disconnect revokes & deletes tokens."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path,
+        admin_telegram_user_id=111,
+        google_client_id="client-id",
+        google_client_secret="client-secret",
+        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
+        database_path=tmp_path / "test.db",
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(111)
@@ -221,7 +230,14 @@ async def test_delete_data_member_vs_admin(
     tmp_path: Path,
 ) -> None:
     """Verify member /delete_data offboards completely while admin /delete_data preserves role."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path,
+        admin_telegram_user_id=111,
+        google_client_id="client-id",
+        google_client_secret="client-secret",
+        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
+        database_path=tmp_path / "test.db",
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(111)
@@ -298,7 +314,14 @@ async def test_oauth_app_security_headers_healthz_error_state_and_xss_escape(
     tmp_path: Path,
 ) -> None:
     """Verify CSP/X-Frame-Options, openapi disabled, /healthz 503, error state consumption, and XSS escape."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path,
+        admin_telegram_user_id=111,
+        google_client_id="client-id",
+        google_client_secret="client-secret",
+        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
+        database_path=tmp_path / "test.db",
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(111)
@@ -336,7 +359,14 @@ async def test_exchange_code_partial_scopes_and_preserves_refresh_issued_at(
 
     from app.oauth_server import GOOGLE_HEALTH_SCOPES
 
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path,
+        admin_telegram_user_id=111,
+        google_client_id="client-id",
+        google_client_secret="client-secret",
+        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
+        database_path=tmp_path / "test.db",
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(111)
@@ -389,7 +419,14 @@ async def test_exchange_code_does_not_revoke_existing_refresh_token_on_unlinked_
     tmp_path: Path,
 ) -> None:
     """When Google omits refresh_token and account is unlinked, revoke only the new access_token."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path,
+        admin_telegram_user_id=111,
+        google_client_id="client-id",
+        google_client_secret="client-secret",
+        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
+        database_path=tmp_path / "test.db",
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(111)

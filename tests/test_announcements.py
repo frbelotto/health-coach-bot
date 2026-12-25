@@ -10,7 +10,6 @@ from unittest.mock import AsyncMock
 import pytest
 from telegram.error import Forbidden, NetworkError, RetryAfter
 
-from app.config import Settings
 from app.db import Database
 from app.i18n.service import I18nService
 from app.telegram.announcements import (
@@ -25,10 +24,6 @@ from app.telegram.features.admin import build_announce_preview_and_keyboard, cmd
 from app.telegram.handlers import handle_text
 from app.telegram.jobs import pending_announcement_dispatcher_job
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
-
-
-def _make_settings(tmp_path: Path) -> Settings:
-    return make_test_settings(tmp_path)
 
 
 def test_business_hours_and_next_window_calculation() -> None:
@@ -58,7 +53,7 @@ async def test_manual_announce_business_hours_queue_cooldown_and_per_locale_tran
     tmp_path: Path,
 ) -> None:
     """Verify immediate send in 09:00-18:00, queueing off-hours, 1x translation, and 24h anti-spam."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -169,7 +164,7 @@ async def test_pending_queue_resilience_forbidden_retryafter_network_error(
     tmp_path: Path,
 ) -> None:
     """Queued dispatcher deletes row on Forbidden, retries RetryAfter, and retains row on NetworkError."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -234,7 +229,7 @@ async def test_admin_announce_commands_callbacks_and_non_admin_guard(
     tmp_path: Path,
 ) -> None:
     """Verify /announce interactive preview, confirm callback, /announce status, and non-admin guard."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -358,7 +353,7 @@ async def test_announce_status_off_hours_count_and_shared_broadcast_lock(
     """Verify off_hours_eligible in /announce status and shared lock reuse in queued dispatcher."""
     from app.telegram.announcements import _BROADCAST_LOCK_KEY
 
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -406,7 +401,7 @@ async def test_announce_length_cap_bad_request_invalid_tz_and_extended_retry_aft
     from app.telegram.announcements import ADMIN_ANNOUNCE_MAX_LENGTH
     from app.telegram.features.admin import build_announce_preview_and_keyboard
 
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)

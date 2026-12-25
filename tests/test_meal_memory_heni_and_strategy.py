@@ -25,7 +25,6 @@ from app.ai.history import (
 )
 from app.ai.models import HydrationItem, MealAnalysisResult, MealItem
 from app.ai.personas import CoachBehaviorConfig
-from app.config import Settings
 from app.db import Database
 from app.google_health.client import GoogleHealthAuthError, GoogleHealthClient
 from app.google_health.models import (
@@ -38,10 +37,6 @@ from app.i18n.service import I18nService
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.formatters import format_meal_preview, format_profile
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
-
-
-def _make_settings(tmp_path: Path) -> Settings:
-    return make_test_settings(tmp_path)
 
 
 def test_compact_7d_nutrition_history_formats_older_and_recent_days() -> None:
@@ -116,7 +111,7 @@ async def test_meal_context_bundle_graceful_oauth_fallback() -> None:
 @pytest.mark.asyncio
 async def test_conditional_coach_tip_persistence_undo_and_chat_injection(tmp_path: Path) -> None:
     """Save coach_tip ONLY when 7d memory is ON; purge on Undo; inject & sanitize in chat."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -290,7 +285,7 @@ async def test_enriched_profile_and_strategy_reality_check_with_and_without_oaut
     tmp_path: Path,
 ) -> None:
     """Verify routine_and_training + active_plan in /profile and Strategy 30d + disconnected fallback."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)

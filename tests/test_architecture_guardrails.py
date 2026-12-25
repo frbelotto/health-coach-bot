@@ -1,0 +1,97 @@
+"""Automated AST and boundary guardrails protecting repository architecture."""
+
+import ast
+import subprocess
+import sys
+from pathlib import Path
+
+APP_ROOT = Path(__file__).resolve().parent.parent / "app"
+
+
+def _module_name_for(path: Path) -> str:
+    rel = path.relative_to(APP_ROOT.parent).with_suffix("").parts
+    return ".".join(rel[:-1] if rel[-1] == "__init__" else rel)
+
+
+def _collect_runtime_app_imports(path: Path) -> set[str]:
+    """Collect all top-level and function-local runtime `app.*` imports, skipping TYPE_CHECKING."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    edges: set[str] = set()
+
+    def visit(node: ast.AST) -> None:
+        if (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id == "TYPE_CHECKING"
+        ):
+            return
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("app."):
+                    edges.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("app"):
+            edges.add(node.module)
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    visit(tree)
+    return edges
+
+
+def test_no_runtime_import_cycles_in_app() -> None:
+    """Assert the runtime import graph under `app/` is strictly acyclic (top-level + local)."""
+    graph: dict[str, set[str]] = {}
+    for py_file in sorted(APP_ROOT.rglob("*.py")):
+        graph[_module_name_for(py_file)] = _collect_runtime_app_imports(py_file)
+
+    cycles: set[tuple[str, ...]] = set()
+    for start in sorted(graph):
+        stack: list[tuple[str, list[str]]] = [(start, [start])]
+        while stack:
+            cur, path = stack.pop()
+            for nxt in graph.get(cur, ()):
+                if nxt == start and len(path) >= 2:
+                    min_idx = min(range(len(path)), key=lambda i: path[i])
+                    cycles.add(tuple(path[min_idx:] + path[:min_idx]))
+                elif nxt in graph and nxt not in path and len(path) < 10:
+                    stack.append((nxt, [*path, nxt]))
+
+    assert not cycles, f"Detected runtime import cycles in app/: {sorted(cycles)}"
+
+
+def test_app_db_does_not_import_pydantic_ai() -> None:
+    """Importing `app.db` in a clean interpreter must not pull in `pydantic_ai`."""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, app.db; "
+                "leaked = [m for m in sys.modules if m == 'pydantic_ai' or m.startswith('pydantic_ai.')]; "
+                "assert not leaked, f'pydantic_ai leaked into app.db: {leaked}'"
+            ),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_oauth_server_has_no_private_http_access_or_slf001() -> None:
+    """`app/oauth_server.py` must use public `gh_client.http_client` without `SLF001`."""
+    source = (APP_ROOT / "oauth_server.py").read_text(encoding="utf-8")
+    assert "SLF001" not in source
+    assert "._http" not in source
+
+
+def test_invite_guide_has_no_private_imports_from_i18n_service() -> None:
+    """`app/i18n/invite_guide.py` must import shared helpers from `_common`, not private symbols from `service`."""
+    tree = ast.parse((APP_ROOT / "i18n" / "invite_guide.py").read_text(encoding="utf-8"))
+    bad_imports: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "app.i18n.service":
+            for alias in node.names:
+                if alias.name.startswith("_"):
+                    bad_imports.append(alias.name)
+    assert not bad_imports, f"Private imports from app.i18n.service: {bad_imports}"

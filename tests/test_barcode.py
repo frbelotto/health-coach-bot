@@ -28,7 +28,6 @@ from app.barcode import (
     format_product_context_for_llm,
     infer_meal_type,
 )
-from app.config import Settings
 from app.db import Database
 from app.google_health.models import MealType
 from app.i18n._common import is_valid_telegram_html as _is_valid_telegram_html
@@ -54,10 +53,6 @@ def _make_blank_png_bytes() -> bytes:
     buf = io.BytesIO()
     Image.new("RGB", (200, 100), color=(255, 255, 255)).save(buf, format="PNG")
     return buf.getvalue()
-
-
-def _make_settings(tmp_path: Path) -> Settings:
-    return make_test_settings(tmp_path, admin_telegram_user_id=555)
 
 
 def _sample_product(*, is_beverage: bool = False) -> BarcodeProduct:
@@ -366,7 +361,7 @@ async def test_barcode_handlers_unauthorized_and_zero_llm_caption_flow(
     tmp_path: Path,
 ) -> None:
     """Photo with /barcode caption decodes locally, skips LLM and disk cache, and opens draft."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
@@ -434,7 +429,7 @@ async def test_barcode_two_step_with_consumption_text_and_image_document(
     tmp_path: Path,
 ) -> None:
     """Two-step /barcode + text passes text-only context (image_bytes=None) and clears pending."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
@@ -506,7 +501,7 @@ async def test_barcode_error_branches_and_expired_pending_fallback(
     tmp_path: Path,
 ) -> None:
     """Verify decode_failed, not_found, incomplete_nutrition, api_error, and expired pending fallback."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
@@ -689,7 +684,7 @@ async def test_barcode_reply_html_safe_falls_back_to_plain_text_on_bad_request(
     tmp_path: Path,
 ) -> None:
     """Fall back to plain text preserving URLs when Telegram rejects malformed HTML."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
@@ -743,7 +738,7 @@ async def test_localized_barcode_pt_br_replies_and_found_preview(
     tmp_path: Path,
 ) -> None:
     """Verify pt-BR localized /barcode replies for NOT_FOUND, INCOMPLETE_NUTRITION, and FOUND."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
@@ -888,7 +883,7 @@ async def test_cancel_clears_barcode_pending(tmp_path: Path) -> None:
     from app.telegram.features.meals import cmd_barcode
     from app.telegram.handlers import cmd_cancel
 
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)

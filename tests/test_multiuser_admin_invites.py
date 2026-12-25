@@ -10,7 +10,6 @@ from pydantic_ai.exceptions import FallbackExceptionGroup, ModelHTTPError
 from telegram import BotCommandScopeChat
 from telegram.error import TelegramError
 
-from app.config import Settings
 from app.db import Database
 from app.i18n.invite_guide import InviteGuideService
 from app.i18n.service import I18nService
@@ -24,10 +23,6 @@ from app.telegram.features.admin import (
 from app.telegram.features.onboarding import handle_onboarding_message
 from app.telegram.retry_queue import RetryQueueService
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
-
-
-def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
-    return make_test_settings(tmp_path, **overrides)
 
 
 def _make_bot_mock() -> SimpleNamespace:
@@ -58,7 +53,7 @@ async def test_admin_bootstrap_is_idempotent_and_preserves_role(tmp_path: Path) 
 
 @pytest.mark.asyncio
 async def test_invite_redemption_notifies_admin_and_lists_in_users(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100, username="admin_user", display_name="Admin")
@@ -157,7 +152,7 @@ async def test_invite_redemption_notifies_admin_and_lists_in_users(tmp_path: Pat
 @pytest.mark.asyncio
 async def test_invite_redemption_works_during_group_minus_one_gate(tmp_path: Path) -> None:
     """When i18n is not yet ready, group -1 onboarding gate must still redeem valid invites."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -187,7 +182,7 @@ async def test_invite_redemption_works_during_group_minus_one_gate(tmp_path: Pat
 
 @pytest.mark.asyncio
 async def test_bot_command_scope_chat_isolates_admin_commands(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     i18n = I18nService(settings.i18n_locales_dir)
     bot = _make_bot_mock()
 
@@ -206,7 +201,7 @@ async def test_bot_command_scope_chat_isolates_admin_commands(tmp_path: Path) ->
 
 @pytest.mark.asyncio
 async def test_revoke_purges_user_retries_media_and_clears_commands(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -288,7 +283,7 @@ async def test_invite_uses_requester_locale_caches_supports_lang_and_no_guide_fl
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100, username="admin_u", display_name="Admin")
@@ -428,7 +423,7 @@ async def _setup_ptbr_admin(
     *,
     with_llm: bool = True,
 ) -> tuple[SimpleNamespace, dict[str, object], InviteGuideService]:
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100, username="admin_u", display_name="Admin")
@@ -575,7 +570,7 @@ async def test_cmd_users_chunks_long_output_and_revoke_clears_synced_hashes(
     """cmd_users splits output exceeding 4096 chars; cmd_revoke drops synced_command_hashes."""
     from app.telegram.features.admin import cmd_revoke, cmd_users
 
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100, username="admin_u", display_name="Admin")

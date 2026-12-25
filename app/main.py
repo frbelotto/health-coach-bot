@@ -4,8 +4,11 @@ import asyncio
 import contextlib
 import html
 import logging
+import os
 import signal
 from collections.abc import Iterator
+
+os.environ.setdefault("PTB_TIMEDELTA", "1")
 
 import uvicorn
 from telegram.error import NetworkError, TimedOut

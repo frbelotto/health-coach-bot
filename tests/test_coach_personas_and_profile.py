@@ -28,7 +28,6 @@ from app.ai.coach import CoachDeps, create_coach_agent, run_coach_chat
 from app.ai.models import MealAnalysisResult, MealItem, MealType
 from app.ai.personas import MAX_CUSTOM_PERSONA_CHARS, CoachBehaviorConfig, CoachPersona
 from app.ai.prompts import build_analyzer_system_prompt, build_coach_system_prompt
-from app.config import Settings
 from app.db import Database
 from app.i18n.service import I18nService
 from app.telegram.callbacks import handle_callback_query
@@ -40,14 +39,10 @@ from app.telegram.state import CUSTOM_PERSONA_STATES_KEY
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 
-def _make_settings(tmp_path: Path) -> Settings:
-    return make_test_settings(tmp_path)
-
-
 @pytest.mark.asyncio
 async def test_idempotent_migration_on_preexisting_encrypted_database(tmp_path: Path) -> None:
     """Existing v0.2.0 encrypted SQLite DB upgrades cleanly with conservative OFF defaults."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db_path = settings.database_path
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -190,7 +185,7 @@ async def test_profile_coach_style_switching_custom_limit_cancel_and_lifecycle(
     tmp_path: Path,
 ) -> None:
     """Verify /profile Your Profile heading, persona switch resets chat, toggles preserve chat, and /profile clear preserves Coach Style."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -341,14 +336,18 @@ async def test_i18n_template_hash_invalidation_and_multi_user_command_sync(
     )
     assert (locales_dir / "pt-BR" / "manifest.json").is_file()
 
-    # Simulate edited commands.json value (same keys, different text) -> must invalidate cache
+    # Simulate stale cached manifest on disk (different commands hash) -> must invalidate cache
+    import json
+
+    manifest_path = locales_dir / "pt-BR" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["commands"] = "different-hash"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     i18n_edited = I18nService(locales_dir)
-    i18n_edited._base_commands["profile"] = "Edited command text"  # noqa: SLF001
-    i18n_edited._template_hashes["commands"] = "different-hash"  # noqa: SLF001
     assert not i18n_edited.has_cached_locale("pt-BR")
 
     # Multi-user command sync: user 1 triggers lazy translation, user 2 hits shared cache -> BOTH sync!
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -387,7 +386,7 @@ async def test_cancel_onboarding_custom_sends_welcome_and_profile_clears_danglin
     """/cancel during onboarding custom style sends /start welcome; /profile and callbacks clear stale states."""
     from app.telegram.announcements import ADMIN_ANNOUNCE_STATES_KEY
 
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -616,7 +615,7 @@ async def test_dynamic_instructions_strip_legacy_system_prompts(tmp_path: Path) 
     assert analyzer_inst is not None
     assert "Toxic Friend" in analyzer_inst and "Gentle Nutritionist" not in analyzer_inst
 
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -671,7 +670,7 @@ async def test_onboarding_custom_persona_state_uses_ttl_and_expires(tmp_path: Pa
     from app.telegram.features.onboarding import handle_onboarding_callback
     from app.telegram.state import purge_expired_ephemeral_states
 
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)

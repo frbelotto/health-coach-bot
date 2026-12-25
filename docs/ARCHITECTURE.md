@@ -31,13 +31,13 @@ flowchart LR
     LLM["BYOK LLM Providers (Allowlist)"]
 
     subgraph Host["VPS / Docker Container (appuser 10001)"]
-        Main["app.main (Asyncio Runner)"]
-        Bot["app.telegram (Admin, Announcements, Onboarding, /llm, Handlers, Callbacks, Jobs, RetryQueue)"]
-        I18n["app.i18n (Lazy Shared Cache, UserI18nView & InviteGuideService)"]
-        AI["app.ai (Explicit Per-Request Factory, Personas, Router, Analyzer, Coach, Errors)"]
-        GH["app.google_health (GoogleHealthClient + ScopedGoogleHealthClient)"]
-        OAuth["app.oauth_server (FastAPI /healthz + /oauth/callback)"]
-        DB[("SQLite WAL (Fernet Encrypted)")]
+        Main["app.main (Asyncio Runner, PTB_TIMEDELTA=1)"]
+        Bot["app.telegram (auth, messaging, state, deps, callbacks, handlers, features/*, jobs, RetryQueue)"]
+        I18n["app.i18n (_common LocalizedCacheBase, I18nService, UserI18nView, InviteGuideService)"]
+        AI["app.ai (factory, context, history, personas, router, analyzer, coach, errors)"]
+        GH["app.google_health (oauth, client + ScopedGoogleHealthProtocol, models, queries)"]
+        OAuth["app.oauth_server (FastAPI /healthz 503 + /oauth/callback)"]
+        DB[("app.db/ Package (SQLite WAL + Fernet)")]
     end
 
     Users -->|"Messages, Photos, Voice, Commands"| TG
@@ -100,7 +100,7 @@ sequenceDiagram
     TG->>I18n: parse_onboarding_input (user FAST model)
     TG-->>User: Confirmation card [Confirm] [Try again]
     User->>TG: Tap [Confirm]
-    TG->>DB: set_user_locale (language_code, iana_timezone)
+    TG->>DB: update_user_locale (language_code, iana_timezone)
     TG->>I18n: ensure_locale() under per-language asyncio.Lock
     I18n-->>TG: Cached /app/locales/<lang>/ + BotCommandScopeChat
 
@@ -239,7 +239,7 @@ Startup `Database._run_schema_migrations()` applies idempotent `PRAGMA table_inf
 ### 5.1 SSRF-Safe Allowlist & Per-Request Isolation (`app/ai/providers.py`, `app/ai/factory.py`)
 - **Fixed Allowlist (`AllowedProvider`):** `google`, `openai`, `anthropic`, `openrouter`, `groq`, and `mistral` with **no custom `base_url`**.
 - **Model Identifier Validation (`sanitize_model_name`):** Enforces `^[A-Za-z0-9._/-]{1,128}$`, strips optional matching `<provider>:` prefixes, and rejects whitespace, control chars, `://`, `..`, `@`, and `http:`/`https:`/`file:` schemes.
-- **Online Key Verification (`validate_provider_api_key`):** Runs a 15-second `max_tokens=8` probe on the provider's `fast_model`. Rejects `401`/`403`/auth markers (`KeyValidationStatus.INVALID_KEY`), while allowing save with a warning on transient `429`/`503`/timeout responses (`KeyValidationStatus.TRANSIENT_WARNING`).
+- **Online Key Verification (`validate_provider_api_key`):** Runs a 15-second `max_tokens=64` probe on the provider's `fast_model` (treating `OutputTokenLimitExceeded` as valid auth). Rejects `401`/`403`/auth markers (`KeyValidationStatus.INVALID_KEY`), while allowing save with a warning on transient `429`/`503`/timeout responses (`KeyValidationStatus.TRANSIENT_WARNING`).
 - **Per-Request Client Construction:** `build_single_model()` and `build_model()` instantiate explicit `Provider(api_key=...)` objects per request without mutating `os.environ`.
 
 ### 5.2 3-Tier `ModelRole` Routing & `FallbackModel`
@@ -254,11 +254,11 @@ Startup `Database._run_schema_migrations()` applies idempotent `PRAGMA table_inf
 - `RetryQueueService` adopts the active `ProgressTracker` bubble (`handoff()`) so transient failures edit the same message into the retry card (zero duplicates), queues failed closures in memory with progressive backoff `(120, 300, 900, 1800, 3600)` seconds (`2m → 5m → 15m → 30m → 60m`) plus `±10%` jitter, and updates the card live on automatic retry start (`ai_retry.retrying_attempt`) and intermediate reschedules (`ai_retry.retry_failed_rescheduled`), bounded by per-user `asyncio.Lock`, global `asyncio.Semaphore(3)`, `5` pending tasks per user, `100` global pending tasks, and `24h` `AWAITING_MANUAL` TTL.
 - Active queued draft refinements are exposed via `protected_draft_ids()` so periodic cleanup does not delete drafts waiting for retry, and `cancel_all_for_user()` cancels queued tasks immediately on `/revoke` and `/delete_data`.
 
-### 5.4 Bounded `concurrent_updates` & Per-User Serialization (`app/main.py`, `app/telegram/concurrency.py`, `app/db.py`)
+### 5.4 Bounded `concurrent_updates` & Per-User Serialization (`app/main.py`, `app/telegram/concurrency.py`, `app/db/`)
 - `build_telegram_application()` enables bounded `.concurrent_updates(16)` so slow LLM or Google Health calls for one user never block update delivery for other users.
-- `UserLockManager` (`app/telegram/concurrency.py`) is shared between `bot_data["user_locks"]`, stateful handlers/callbacks, and `RetryQueueService`, acquiring the per-user lock **before** media downloads (`get_file()`) to bound memory and serialize mutations to `meal_drafts`, `coach_messages`, and ephemeral setup states with automatic idle lock cleanup.
-- **Deadlock safety:** `answer_callback_safe()`, `cancel_retry:`, `retry_now:` outer dispatch (since `execute_task()` acquires the same lock), `/today`, `/start`, `/auth`, `/llm`, read-only `/profile`, and admin commands stay outside the per-user lock.
-- `Database._connect()` sets `PRAGMA busy_timeout=5000` (and `timeout=5.0`) alongside `WAL` mode to prevent `database is locked` errors under concurrent multi-user writes.
+- `UserLockManager` (`app/telegram/concurrency.py`) is the single lock manager shared across `bot_data["user_locks"]`, onboarding, `/llm`, `/profile`, `/announce`, stateful handlers/callbacks, and `RetryQueueService`, acquiring the per-user lock **before** media downloads (`get_file()`) to bound memory and serialize mutations to `meal_drafts`, `coach_messages`, and ephemeral setup states with automatic idle lock cleanup.
+- **Deadlock safety:** `answer_callback_safe()`, `cancel_retry:`, `retry_now:` outer dispatch (since `execute_task()` acquires the same lock), `/today`, `/start`, `/auth`, and non-mutating admin reads stay outside the per-user lock.
+- `Database._connect()` sets `PRAGMA busy_timeout=5000` (and `timeout=5.0`) alongside `PRAGMA journal_mode=WAL` in `init()` and explicit `BEGIN IMMEDIATE` transactions in `redeem_invite_token()` to prevent `database is locked` errors and capacity races under concurrent multi-user writes.
 
 ---
 
@@ -271,7 +271,7 @@ Startup `Database._run_schema_migrations()` applies idempotent `PRAGMA table_inf
   4. Purge expired `oauth_states`.
   5. Purge stale `pending_announcements` older than `7` days.
 - **In-Memory Photo Processing & Legacy Media Safety:** `handle_photo()` keeps resized JPEGs in memory (`media_paths=[]`) while `refine_meal()` preserves `BinaryContent` inside `message_history_json`. `cleanup_media_files()` and `cleanup_user_media_dir()` remain active with `.resolve().is_relative_to(...)` path checks for legacy `media_cache/<user_id>/` cleanup, `/delete_data`, and `/revoke`.
-- **Weekly Summary Dispatcher (`weekly_summary_dispatcher_job`):** Polls every `60s` (first run `15s`) for users who opted in via `/profile` and configured `(day_of_week, hour, minute)` in their `ZoneInfo` (disabled by default for new accounts). Executes under `asyncio.Semaphore(3)` with per-user error isolation and persists `last_weekly_summary_key` (`YYYY-Www`) **only after** Telegram delivery succeeds.
+- **Weekly Summary Dispatcher (`weekly_summary_dispatcher_job`):** Polls every `60s` (first run `15s`) for users who opted in via `/profile` and configured `(day_of_week, hour, minute)` in their `ZoneInfo` (disabled by default for new accounts). Executes under `asyncio.Semaphore(3)` with per-user error isolation and persists `last_weekly_summary_key` (`YYYY-Www`) after delivery or terminal failure (auth error, `Forbidden`, or cancelled/exhausted retry) to prevent 1-minute retry loops.
 - **Manual `/announce` & Business-Hours Queue (`pending_announcement_dispatcher_job`):** Admins trigger broadcasts manually via `/announce` with an instant preview-and-confirm flow (single-use 30m draft, global broadcast lock, per-locale FAST translation on send, `Semaphore(3)` + `0.05s` throttle + `RetryAfter` backoff). Recipients in `09:00–18:00` local time receive immediately; off-hours recipients are queued encrypted in `pending_announcements` and flushed every `15m` (`900s`) once their `09:00` local window opens. A persistent `24h` cooldown (`users.last_announced_at`) + queue dedup prevents repeat spam.
 - **i18n Cache Invalidation & Multi-User Command Sync:** `I18nService` persists a `manifest.json` SHA-256 hash map alongside cached catalogs so any template text edit triggers lazy re-translation, and `resolve_user_i18n()` tracks `bot_data["synced_command_hashes"]` so every user sharing a locale refreshes their `BotCommandScopeChat` menu once per updated template hash.
 - **Conditional Testing Expiry Alert:** `check_oauth_expiry_job` (`6h` interval) is registered and executed **only** when `OAUTH_TESTING_EXPIRY_ALERT=true`.
@@ -285,7 +285,11 @@ Startup `Database._run_schema_migrations()` applies idempotent `PRAGMA table_inf
 - **Tenant-Scoped Queries & Callbacks:** All database reads/mutations, `ScopedGoogleHealthClient`, and callback handlers verify `telegram_user_id` ownership before mutating or returning records.
 - **Mandatory Encryption & Filesystem Permissions:** `Database.__init__` rejects missing/invalid `TOKEN_ENCRYPTION_KEY`; all non-key personal, health, conversation, identity, OAuth token, and BYOK key columns are Fernet-encrypted at rest, `oauth_states.state` is stored as a `SHA-256` hex digest, `PRAGMA secure_delete=ON` zeroes deleted/overwritten pages, and SQLite directories/files are restricted to `0o700`/`0o600` on POSIX hosts. **Trust boundary:** application-managed encryption protects isolated DB files and backups, while host `root` with access to `.env` (`TOKEN_ENCRYPTION_KEY`) retains operational decryption capability.
 - **Secret Handling & Log Hygiene:** `Settings` wraps core secrets in `SecretStr` with `hide_input_in_errors=True`; `/llm` deletes the user's raw key message immediately upon receipt (`message.delete()`); `httpx`, `httpcore`, `httpx2`, and `httpcore2` loggers are clamped to `WARNING`; `/invite` logs omit personal labels; and the global Telegram error handler logs only `update_id` rather than full `Update` payloads.
-- **OAuth & Tailscale Funnel Hardening:** FastAPI binds to `127.0.0.1:8080` on the host with Swagger/ReDoc disabled and only `/oauth/callback` exposed via Tailscale Funnel (`/oauth/start` and `/authcode` removed). [`users.getIdentity`](https://developers.google.com/health/reference/rest/v4/users/getIdentity) verifies account linkage before saving tokens; all rendered HTML escapes dynamic values with `html.escape()` and sets `Cache-Control: no-store`, `Pragma: no-cache`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
+- **OAuth & Tailscale Funnel Hardening:** FastAPI binds to `127.0.0.1:8080` on the host with Swagger/ReDoc disabled and only `/oauth/callback` exposed via Tailscale Funnel (`/oauth/start` and `/authcode` removed; `/healthz` returns `503` when SQLite `check_health()` fails). [`users.getIdentity`](https://developers.google.com/health/reference/rest/v4/users/getIdentity) verifies account linkage before saving tokens; partial scopes are supported gracefully; all rendered HTML escapes dynamic values with `html.escape()` and sets `Cache-Control: no-store`, `Pragma: no-cache`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, and `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'`.
+- **Telegram Delivery Chunking (`>4096` chars):** `send_message_safe()` and `reply_html_safe()` split oversized replies cleanly while `/users` performs line-aware HTML chunking to stay within Telegram's 4096-character limit.
+- **Google Health `dailyRollUp` Windowing:** `GoogleHealthClient.daily_rollup()` automatically chunks ranges exceeding **14 days** for `calories-in-heart-rate-zone`, `heart-rate`, `active-minutes`, and `total-calories`, and **90 days** for all other data types, per the [`dailyRollUp` REST reference](https://developers.google.com/health/reference/rest/v4/users.dataTypes.dataPoints/dailyRollUp).
+- **English-Only `/llm` & `onboarding.json`:** `/llm` setup and initial `onboarding.json` prompts intentionally remain in English because they run **before** the user has configured a BYOK key or completed language selection, keeping onboarding deterministic and zero-LLM.
+- **Parallel VPS Staging:** Staging runs in parallel as an isolated Compose stack with a separate bot token, database volume, encrypted `.env`, and loopback OAuth port so production stays untouched during validation.
 - **Locale Path-Traversal Protection:** `normalize_language_code()` enforces `^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$` and rejects `..`, `/`, `\`, and NUL bytes before resolving `/app/locales/<lang>/`.
 - **Container Hardening:** Runs as unprivileged `USER appuser` (`10001:10001`) with `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, `health-coach-data:/app/data` named volume, and bounded `json-file` log rotation (`10m × 3 = 30 MB` cap).
 - **Coach Style Prompt-Injection & Guardrail Boundaries:** User-supplied `users.coach_custom_prompt` (<= 300 chars, Fernet-encrypted) is wrapped in `<custom_style_preference>` untrusted delimiters and subordinated to `_IMMUTABLE_GUARDRAILS`. Persona switches and coaching toggles are strictly UI-driven (`/profile` → **Coach Style**) and cannot be modified via LLM tools or free-text chat.
@@ -347,5 +351,6 @@ Startup `Database._run_schema_migrations()` applies idempotent `PRAGMA table_inf
 - [Google Health API Setup & Onboarding](https://developers.google.com/health/setup)
 - [Google Health API Scopes](https://developers.google.com/health/scopes)
 - [`users.getIdentity` REST Reference](https://developers.google.com/health/reference/rest/v4/users/getIdentity)
+- [`users.dataTypes.dataPoints.dailyRollUp` REST Reference](https://developers.google.com/health/reference/rest/v4/users.dataTypes.dataPoints/dailyRollUp)
 - [`users.dataTypes.dataPoints.reconcile` REST Reference](https://developers.google.com/health/reference/rest/v4/users.dataTypes.dataPoints/reconcile)
 - [Troubleshooting `400 ACCOUNT_NOT_LINKED`](https://developers.google.com/health/troubleshooting#412-precondition-failed)

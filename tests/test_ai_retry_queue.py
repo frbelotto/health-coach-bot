@@ -3,14 +3,12 @@ from __future__ import annotations
 import json
 import random
 from datetime import UTC, date, datetime, timedelta
-from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from PIL import Image
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAuthenticationError,
@@ -30,9 +28,8 @@ from pydantic_ai.models.function import FunctionModel
 
 from app.ai.errors import AIErrorAction, AIErrorKind, classify_ai_error, format_delay_label
 from app.ai.factory import _should_fallback_on_exception
-from app.ai.models import IntentKind, IntentRoute, MealAnalysisResult, MealItem, MealType
+from app.ai.models import IntentKind, IntentRoute, MealAnalysisResult
 from app.barcode import BarcodeLookupResult, BarcodeLookupStatus, BarcodeProduct
-from app.config import Settings
 from app.db import Database
 from app.google_health.models import WeeklyHealthSummary
 from app.i18n._common import (
@@ -48,45 +45,13 @@ from app.telegram.features.meals import handle_photo
 from app.telegram.handlers import handle_text
 from app.telegram.jobs import cleanup_stale_media_job, weekly_summary_dispatcher_job
 from app.telegram.retry_queue import RetryQueueService, RetryTaskStatus
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
-
-
-def _make_settings(tmp_path: Path) -> Settings:
-    return make_test_settings(
-        tmp_path,
-        telegram_bot_token="123:test",
-        admin_telegram_user_id=555,
-        database_path=tmp_path / "test.db",
-        i18n_locales_dir=tmp_path / "i18n" / "locales",
-    )
-
-
-def _make_jpeg_bytes() -> bytes:
-    img = Image.new("RGB", (64, 64), color=(120, 180, 90))
-    buf = BytesIO()
-    img.save(buf, format="JPEG")
-    return buf.getvalue()
-
-
-def _sample_meal(title: str = "Grilled Chicken") -> MealAnalysisResult:
-    return MealAnalysisResult(
-        summary_title=title,
-        meal_type=MealType.LUNCH,
-        consumed_at_iso="2026-12-07T12:30:00-03:00",
-        recommended_granularity="separated",
-        items=[
-            MealItem(
-                name="Chicken breast",
-                portion_description="150g",
-                calories_kcal=300.0,
-                protein_grams=45.0,
-                carbs_grams=0.0,
-                fat_grams=8.0,
-            )
-        ],
-        hydration=[],
-        confidence_note="",
-    )
+from tests.conftest import (
+    TEST_FERNET_KEY,
+    TEST_LLM_CONFIG,
+    make_test_settings,
+)
+from tests.conftest import make_sample_meal as _sample_meal
+from tests.conftest import make_test_jpeg_bytes as _make_jpeg_bytes
 
 
 class FakeJob:
@@ -136,7 +101,13 @@ class FakeBot:
 
 @pytest.fixture
 async def env_bundle(tmp_path: Path):
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path,
+        telegram_bot_token="123:test",
+        admin_telegram_user_id=555,
+        database_path=tmp_path / "test.db",
+        i18n_locales_dir=tmp_path / "i18n" / "locales",
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)

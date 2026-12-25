@@ -10,7 +10,6 @@ from pydantic_ai.exceptions import ModelHTTPError
 
 from app.ai.errors import ModelUnavailableError
 from app.ai.providers import AllowedProvider, UserLLMConfig
-from app.config import Settings
 from app.db import Database
 from app.google_health.client import GoogleHealthClient
 from app.i18n.service import I18nService
@@ -18,17 +17,6 @@ from app.telegram.jobs import check_oauth_expiry_job, register_jobs, weekly_summ
 from app.telegram.media import cleanup_user_media_dir
 from app.telegram.retry_queue import RetryQueueService
 from tests.conftest import TEST_FERNET_KEY, make_test_settings
-
-
-def _make_settings(tmp_path: Path, *, expiry_alert: bool = False) -> Settings:
-    return make_test_settings(
-        tmp_path,
-        google_client_id="cid",
-        google_client_secret="csec",
-        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
-        oauth_testing_expiry_alert=expiry_alert,
-        database_path=tmp_path / "test.db",
-    )
 
 
 def _llm_cfg() -> UserLLMConfig:
@@ -47,7 +35,14 @@ async def test_multiuser_weekly_dispatcher_schedules_isolation_and_idempotency(
     tmp_path: Path,
 ) -> None:
     """Verify per-user timezones, custom schedules, disabled toggle, error isolation, and PR #16."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path,
+        google_client_id="cid",
+        google_client_secret="csec",
+        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
+        oauth_testing_expiry_alert=False,
+        database_path=tmp_path / "test.db",
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
 
@@ -159,7 +154,14 @@ async def test_multiuser_weekly_dispatcher_schedules_isolation_and_idempotency(
 @pytest.mark.asyncio
 async def test_oauth_expiry_alert_flag_controls_registration_and_execution(tmp_path: Path) -> None:
     """Verify oauth_testing_expiry_alert=False skips job and registration."""
-    settings_off = _make_settings(tmp_path, expiry_alert=False)
+    settings_off = make_test_settings(
+        tmp_path,
+        google_client_id="cid",
+        google_client_secret="csec",
+        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
+        oauth_testing_expiry_alert=False,
+        database_path=tmp_path / "test.db",
+    )
     db = Database(settings_off.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -188,7 +190,14 @@ async def test_oauth_expiry_alert_flag_controls_registration_and_execution(tmp_p
     assert "check_oauth_expiry_job" not in calls_off
     assert "weekly_summary_dispatcher_job" in calls_off
 
-    settings_on = _make_settings(tmp_path, expiry_alert=True)
+    settings_on = make_test_settings(
+        tmp_path,
+        google_client_id="cid",
+        google_client_secret="csec",
+        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
+        oauth_testing_expiry_alert=True,
+        database_path=tmp_path / "test.db",
+    )
     calls_on: list[str] = []
     job_queue_on = SimpleNamespace(run_repeating=lambda fn, **_kw: calls_on.append(fn.__name__))
     register_jobs(SimpleNamespace(job_queue=job_queue_on), settings_on)
@@ -248,7 +257,14 @@ async def test_weekly_summary_terminal_outcomes_and_active_retry_dedup(
 
     from app.google_health.client import GoogleHealthAuthError
 
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path,
+        google_client_id="cid",
+        google_client_secret="csec",
+        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
+        oauth_testing_expiry_alert=False,
+        database_path=tmp_path / "test.db",
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     for uid, is_admin_u in ((100, True), (201, False), (202, False)):
@@ -334,7 +350,14 @@ async def test_cleanup_stale_media_job_protects_inflight_and_isolates_errors(
         WEEKLY_TIME_STATES_KEY,
     )
 
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path,
+        google_client_id="cid",
+        google_client_secret="csec",
+        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
+        oauth_testing_expiry_alert=False,
+        database_path=tmp_path / "test.db",
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)

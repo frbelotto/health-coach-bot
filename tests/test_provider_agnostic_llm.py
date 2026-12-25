@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import SecretStr
@@ -109,6 +108,7 @@ def test_agents_use_expected_model_roles() -> None:
 
 @pytest.mark.asyncio
 async def test_generate_weekly_summary_uses_coach_role_with_preloaded_summary(
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
@@ -127,7 +127,18 @@ async def test_generate_weekly_summary_uses_coach_role_with_preloaded_summary(
     )
     from datetime import date
 
-    fake_agent = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(output="Resumo OK")))
+    from pydantic_ai.models.test import TestModel
+
+    seen_roles: list[ModelRole] = []
+
+    def spy_build_model(
+        llm_config: UserLLMConfig, *, role: ModelRole = ModelRole.DEFAULT
+    ) -> TestModel:
+        seen_roles.append(role)
+        return TestModel(custom_output_text="Resumo OK")
+
+    monkeypatch.setattr("app.ai.coach.build_model", spy_build_model)
     summary = WeeklyHealthSummary(start_date=date(2026, 12, 1), end_date=date(2026, 12, 7))
-    out = await generate_weekly_summary_text(deps, preloaded_summary=summary, agent=fake_agent)
+    out = await generate_weekly_summary_text(deps, preloaded_summary=summary)
     assert out == "Resumo OK"
+    assert seen_roles == [ModelRole.COACH]

@@ -2,19 +2,16 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
-from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from PIL import Image
 from pydantic import ValidationError
 from pydantic_ai import BinaryContent
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 
-from app.ai.models import HydrationItem, MealAnalysisResult, MealItem, MealType
-from app.config import Settings
+from app.ai.models import MealAnalysisResult
 from app.db import Database, hash_oauth_state
 from app.google_health.client import GoogleHealthAPIError
 from app.i18n.service import TEMPLATES_DIR, I18nService
@@ -23,47 +20,14 @@ from app.telegram.features.admin import cmd_revoke
 from app.telegram.features.meals import handle_photo
 from app.telegram.handlers import handle_text
 from app.telegram.jobs import cleanup_stale_media_job
-from app.telegram.retry_queue import RetryQueueService, RetryTaskStatus
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
-
-
-def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
-    defaults: dict[str, object] = {"database_path": tmp_path / "test.db"}
-    defaults.update(overrides)
-    return make_test_settings(tmp_path, **defaults)
-
-
-def _make_jpeg_bytes() -> bytes:
-    img = Image.new("RGB", (64, 64), color=(180, 110, 80))
-    buf = BytesIO()
-    img.save(buf, format="JPEG")
-    return buf.getvalue()
-
-
-def _sample_meal(
-    title: str = "Grilled Salmon",
-    *,
-    with_hydration: bool = False,
-) -> MealAnalysisResult:
-    return MealAnalysisResult(
-        summary_title=title,
-        meal_type=MealType.LUNCH,
-        consumed_at_iso="2026-12-07T12:30:00Z",
-        recommended_granularity="grouped",
-        items=[
-            MealItem(
-                name=title,
-                portion_description="180g",
-                calories_kcal=420.0,
-                carbs_grams=10.0,
-                fat_grams=22.0,
-                protein_grams=44.0,
-            )
-        ],
-        hydration=[HydrationItem(beverage_name="Water", milliliters=350.0)]
-        if with_hydration
-        else [],
-    )
+from app.telegram.retry_queue import RetryQueueService, RetryTask, RetryTaskStatus
+from tests.conftest import (
+    TEST_FERNET_KEY,
+    TEST_LLM_CONFIG,
+    make_test_settings,
+)
+from tests.conftest import make_sample_meal as _sample_meal
+from tests.conftest import make_test_jpeg_bytes as _make_jpeg_bytes
 
 
 @pytest.mark.asyncio
@@ -72,7 +36,7 @@ async def test_handle_photo_writes_zero_media_cache_files_and_preserves_refine_i
     tmp_path: Path,
 ) -> None:
     """handle_photo() writes 0 files to media_cache_dir while refine_meal() keeps BinaryContent."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -174,7 +138,7 @@ async def test_legacy_media_cleanup_preserved_on_job_delete_data_and_revoke(
     tmp_path: Path,
 ) -> None:
     """Residual legacy files in media_cache/ are still cleaned up by job, /delete_data, and /revoke."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -255,7 +219,7 @@ async def test_save_and_cancel_delete_meal_drafts_and_on_delete_set_null_preserv
     tmp_path: Path,
 ) -> None:
     """save/cancel delete meal_drafts immediately; ON DELETE SET NULL keeps logged_entries undoable."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -358,7 +322,9 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
     tmp_path: Path,
 ) -> None:
     """cleanup_stale_media_job purges expired/legacy rows while respecting protected drafts and valid data."""
-    settings = _make_settings(tmp_path, undo_retention_days=7)
+    settings = make_test_settings(
+        tmp_path, database_path=tmp_path / "test.db", undo_retention_days=7
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
@@ -488,13 +454,16 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
 
     # Protect d_prot via RetryQueueService
     retry_queue = RetryQueueService()
-    retry_queue._tasks["t-prot"] = SimpleNamespace(  # noqa: SLF001
+    retry_queue._tasks["t-prot"] = RetryTask(  # noqa: SLF001
+        task_id="t-prot",
+        telegram_user_id=100,
+        chat_id=100,
+        task_label="meal_refine",
+        original_message_id=None,
+        operation=None,
         draft_id=d_prot.id,
         status=RetryTaskStatus.AWAITING_MANUAL,
         updated_at=now,
-        telegram_user_id=100,
-        chat_id=100,
-        status_message_id=None,
     )
 
     await cleanup_stale_media_job(
@@ -551,7 +520,7 @@ async def test_undo_callback_returns_undo_expired_on_missing_undone_or_idor_and_
     tmp_path: Path,
 ) -> None:
     """Undo returns callbacks.undo_expired when 0 entries deleted and recovers cleanly from partial API failure."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)

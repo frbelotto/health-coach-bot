@@ -22,7 +22,7 @@ from app.google_health.queries import (
     get_today_meal_context,
 )
 from app.oauth_server import GOOGLE_HEALTH_SCOPES
-from tests.conftest import TEST_FERNET_KEY, make_test_settings
+from tests.conftest import TEST_FERNET_KEY, make_connected_gh_db, make_test_settings
 
 
 def test_build_nutrition_log_payload_formats_offsets_and_nutrients_in_grams() -> None:
@@ -779,11 +779,12 @@ async def test_daily_rollup_chunks_total_calories_to_14_day_windows_and_no_post_
     """30-day total-calories rollups split into <=14-day chunks; POST writes never retry on 502."""
     from app.google_health.client import GoogleHealthAPIError
 
-    db = Database(tmp_path / "chunk.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(777)
-    await db.save_oauth_tokens(
-        777, access_token="tok", refresh_token="ref", expires_in_seconds=3600, scope="all"
+    _settings, db, gh_client = await make_connected_gh_db(
+        tmp_path,
+        access_token="tok",
+        refresh_token="ref",
+        expires_in_seconds=3600,
+        scope="all",
     )
 
     chunk_spans: list[tuple[str, str]] = []
@@ -811,11 +812,8 @@ async def test_daily_rollup_chunks_total_calories_to_14_day_windows_and_no_post_
 
     tz = ZoneInfo("UTC")
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
-        gh = GoogleHealthClient(
-            make_test_settings(tmp_path, database_path=tmp_path / "chunk.db"),
-            db,
-            http_client=http_client,
-        ).for_user(777)
+        gh_client._http = http_client  # noqa: SLF001
+        gh = gh_client.for_user(777)
         pts = await gh.daily_rollup(
             "total-calories",
             start_local=datetime(2026, 11, 1, 0, 0, tzinfo=tz),
@@ -834,26 +832,19 @@ async def test_create_nutrition_log_handles_null_response_field(tmp_path: Path) 
     """create_nutrition_log raises GoogleHealthAPIError (not AttributeError) when response is null."""
     from app.google_health.client import GoogleHealthAPIError
 
-    db = Database(tmp_path / "null_resp.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(777)
-    await db.save_oauth_tokens(
-        777,
-        access_token="tok",
-        refresh_token="ref",
-        expires_in_seconds=3600,
-        scope="s",
-    )
-
     def handler(_request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(200, json={"done": True, "response": None})
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
-        gh = GoogleHealthClient(
-            make_test_settings(tmp_path, database_path=tmp_path / "null_resp.db"),
-            db,
+        _settings, _db, gh_client = await make_connected_gh_db(
+            tmp_path,
             http_client=http_client,
-        ).for_user(777)
+            access_token="tok",
+            refresh_token="ref",
+            expires_in_seconds=3600,
+            scope="s",
+        )
+        gh = gh_client.for_user(777)
         with pytest.raises(
             GoogleHealthAPIError, match="Unexpected response creating nutrition-log"
         ):

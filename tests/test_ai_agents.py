@@ -25,7 +25,6 @@ from app.ai.history import OMITTED_SNAPSHOT_PLACEHOLDER
 from app.ai.models import IntentKind, MealAnalysisResult, MealItem
 from app.ai.providers import AllowedProvider, UserLLMConfig
 from app.ai.router import classify_intent, create_router_agent
-from app.config import Settings
 from app.db import Database, UserProfileRecord
 from app.google_health.client import GoogleHealthClient
 from app.google_health.models import (
@@ -136,12 +135,6 @@ async def test_coach_agent_persists_short_memory(tmp_path: Path) -> None:
             assert saved is not None
     finally:
         await gh_client.close()
-
-
-def _test_settings(tmp_path: Path, **extra: object) -> Settings:
-    defaults: dict[str, object] = {"database_path": tmp_path / "test.db"}
-    defaults.update(extra)
-    return make_test_settings(tmp_path, **defaults)
 
 
 def test_format_meal_coach_context_builds_profile_and_today_snapshot() -> None:
@@ -285,7 +278,6 @@ async def test_run_coach_chat_preinjects_context_sanitizes_snapshots_and_weekly_
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Verify run_coach_chat pre-injects/strips snapshots and generate_weekly_summary_text runs in 1 call."""
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(12345)
@@ -296,7 +288,9 @@ async def test_run_coach_chat_preinjects_context_sanitizes_snapshots_and_weekly_
         restrictions="",
         notes="Thursday soccer",
     )
-    settings = _test_settings(tmp_path, coach_history_limit=6)
+    settings = make_test_settings(
+        tmp_path, database_path=tmp_path / "test.db", coach_history_limit=6
+    )
     gh_client = GoogleHealthClient(settings, db)
     deps = CoachDeps(
         settings=settings,

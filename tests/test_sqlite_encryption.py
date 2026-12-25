@@ -13,7 +13,6 @@ import pytest
 from cryptography.fernet import Fernet
 
 from app.ai.providers import AllowedProvider, UserLLMConfig
-from app.config import Settings
 from app.db import Database, hash_oauth_state
 from app.i18n.service import I18nService
 from app.main import _handle_telegram_error
@@ -22,18 +21,6 @@ from app.telegram.features.admin import cmd_invite, cmd_revoke, cmd_users
 from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-
-
-def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
-    data_dir = tmp_path / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    defaults: dict[str, object] = {
-        "telegram_bot_token": "123456:TEST_TOKEN",
-        "database_path": data_dir / "health_coach.db",
-        "media_cache_dir": data_dir / "media_cache",
-    }
-    defaults.update(overrides)
-    return make_test_settings(tmp_path, **defaults)
 
 
 def _scan_db_files_for_markers(db_path: Path, markers: list[str]) -> dict[str, list[str]]:
@@ -54,7 +41,12 @@ async def test_raw_sqlite_and_disk_bytes_contain_zero_plaintext_pii_or_health_da
     tmp_path: Path,
 ) -> None:
     """Confirm all personal, health, conversation, and identity fields are encrypted on disk."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path,
+        telegram_bot_token="123456:TEST_TOKEN",
+        database_path=tmp_path / "data" / "health_coach.db",
+        media_cache_dir=tmp_path / "data" / "media_cache",
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
 
@@ -755,7 +747,12 @@ async def test_end_to_end_features_and_log_hygiene_with_encrypted_db(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Verify /users, /invite log hygiene, error handler log hygiene, Undo, /delete_data, and /revoke."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path,
+        telegram_bot_token="123456:TEST_TOKEN",
+        database_path=tmp_path / "data" / "health_coach.db",
+        media_cache_dir=tmp_path / "data" / "media_cache",
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     i18n = I18nService(settings.i18n_locales_dir)

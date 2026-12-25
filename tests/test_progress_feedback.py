@@ -13,7 +13,6 @@ from telegram.constants import ChatAction
 from telegram.error import BadRequest, NetworkError, RetryAfter
 
 from app.barcode import BarcodeLookupResult, BarcodeLookupStatus, BarcodeProduct
-from app.config import Settings
 from app.db import Database
 from app.google_health.models import DailyHealthSummary, WeeklyHealthSummary
 from app.i18n.service import I18nService
@@ -24,43 +23,7 @@ from app.telegram.features.onboarding import resolve_user_i18n
 from app.telegram.messaging import delete_message_safe
 from app.telegram.progress import ProgressTracker, keep_typing
 from app.telegram.retry_queue import RetryQueueService
-from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
-
-
-class RecordingBot:
-    """In-memory Telegram bot stub recording messages, edits, deletions, and chat actions."""
-
-    def __init__(self) -> None:
-        self.sent_messages: list[dict[str, Any]] = []
-        self.edited_messages: list[dict[str, Any]] = []
-        self.deleted_messages: list[dict[str, Any]] = []
-        self.chat_actions: list[dict[str, Any]] = []
-        self._next_id = 500
-
-    async def send_message(self, **kwargs: Any) -> SimpleNamespace:
-        self._next_id += 1
-        rec = {"message_id": self._next_id, **kwargs}
-        self.sent_messages.append(rec)
-        return SimpleNamespace(message_id=self._next_id)
-
-    async def edit_message_text(self, **kwargs: Any) -> None:
-        self.edited_messages.append(kwargs)
-
-    async def delete_message(self, **kwargs: Any) -> None:
-        self.deleted_messages.append(kwargs)
-
-    async def send_chat_action(self, **kwargs: Any) -> None:
-        self.chat_actions.append(kwargs)
-
-
-def _make_settings(tmp_path: Path) -> Settings:
-    return make_test_settings(
-        tmp_path,
-        telegram_bot_token="123:test",
-        admin_telegram_user_id=555,
-        database_path=tmp_path / "test.db",
-        i18n_locales_dir=tmp_path / "i18n" / "locales",
-    )
+from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, RecordingBot, make_test_settings
 
 
 @pytest.mark.asyncio
@@ -201,7 +164,13 @@ async def test_today_and_pure_barcode_use_typing_without_progress_bubble(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Deterministic /today and pure /barcode must keep typing active without sending progress bubbles."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path,
+        telegram_bot_token="123:test",
+        admin_telegram_user_id=555,
+        database_path=tmp_path / "test.db",
+        i18n_locales_dir=tmp_path / "i18n" / "locales",
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     user = await db.ensure_admin_user(555)
@@ -287,7 +256,13 @@ async def test_resolve_user_i18n_shows_and_deletes_bubble_only_on_cache_miss(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """resolve_user_i18n must show/delete a silent bubble on cold locale regeneration and skip on cache hit."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path,
+        telegram_bot_token="123:test",
+        admin_telegram_user_id=555,
+        database_path=tmp_path / "test.db",
+        i18n_locales_dir=tmp_path / "i18n" / "locales",
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
@@ -329,7 +304,13 @@ async def test_prof_strategy_uses_progress_bubble_and_hands_off_on_503(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """prof:strategy must use strategy.running in ProgressTracker and hand it off on 503."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(
+        tmp_path,
+        telegram_bot_token="123:test",
+        admin_telegram_user_id=555,
+        database_path=tmp_path / "test.db",
+        i18n_locales_dir=tmp_path / "i18n" / "locales",
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)

@@ -11,7 +11,6 @@ import httpx2
 import pytest
 from telegram.ext import ApplicationHandlerStop
 
-from app.config import Settings
 from app.db import Database
 from app.google_health.client import GoogleHealthClient
 from app.google_health.models import DailyHealthSummary
@@ -43,12 +42,6 @@ from app.telegram.state import get_or_create_onboarding_state as get_user_onboar
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
 
-def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
-    defaults: dict[str, object] = {"admin_telegram_user_id": 555}
-    defaults.update(overrides)
-    return make_test_settings(tmp_path, **defaults)
-
-
 def _make_catalogs(
     i18n: I18nService,
     prefix: str = "[pt-BR]",
@@ -65,7 +58,7 @@ async def test_3_step_onboarding_flow_and_unauthorized_gate(
     tmp_path: Path,
 ) -> None:
     """Verify unknown rejection, Step 1 (/llm 0-LLM), Step 2 (locale/tz), and Step 3 (/auth prompt)."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
@@ -232,7 +225,7 @@ async def test_lazy_regeneration_after_ephemeral_locales_wiped(
     tmp_path: Path,
 ) -> None:
     """Deleting /app/locales/pt-BR simulates rebuild; next user message regenerates lazily."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
@@ -270,7 +263,7 @@ async def test_lazy_regeneration_after_ephemeral_locales_wiped(
 @pytest.mark.asyncio
 async def test_profile_inline_settings_and_custom_weekly_schedule(tmp_path: Path) -> None:
     """Verify /profile inline toggle, custom weekday, preset hour, HH:MM text, and reset."""
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
@@ -474,7 +467,9 @@ async def test_today_deterministic_and_oauth_callback_localized(
     tmp_path: Path,
 ) -> None:
     """Verify /today uses user's localized view and /oauth/callback sets security headers."""
-    settings = _make_settings(tmp_path, google_client_id="cid", google_client_secret="csec")
+    settings = make_test_settings(
+        tmp_path, admin_telegram_user_id=555, google_client_id="cid", google_client_secret="csec"
+    )
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
@@ -519,8 +514,6 @@ async def test_today_deterministic_and_oauth_callback_localized(
     assert "[pt-BR]" in reply_html.await_args.args[0]
 
     oauth_app = create_oauth_app(settings, db, i18n=i18n)
-    async with httpx2.ASGITransport(app=oauth_app) as _:
-        pass
     transport = httpx2.ASGITransport(app=oauth_app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
         resp = await client.get("/oauth/callback", params={"error": "access_denied"})
@@ -533,7 +526,7 @@ async def test_private_chat_gate_and_unonboarded_callback_block(tmp_path: Path) 
     """Group messages/callbacks and un-onboarded non-onboarding callbacks are blocked."""
     from telegram.constants import ChatType
 
-    settings = _make_settings(tmp_path)
+    settings = make_test_settings(tmp_path, admin_telegram_user_id=555)
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(555)
