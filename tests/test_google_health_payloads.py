@@ -67,143 +67,146 @@ def test_build_hydration_log_payload() -> None:
     assert hl["interval"]["startUtcOffset"] == "-10800s"
 
 
-@pytest.mark.asyncio
-async def test_client_create_delete_and_range_summary(tmp_path: Path) -> None:
-    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(777)
-    await db.save_oauth_tokens(
-        777,
-        access_token="valid-token",
-        refresh_token="refresh-123",
-        expires_in_seconds=3600,
-        scope="test-scope",
-    )
+def _make_core_summary_routes() -> dict[str, dict[str, object]]:
+    return {
+        "/nutrition-log/dataPoints": {
+            "done": True,
+            "response": {"name": "users/me/dataTypes/nutrition-log/dataPoints/dp-1"},
+        },
+        "/nutrition-log/dataPoints:batchDelete": {"done": True, "response": {}},
+        "/nutrition-log/dataPoints:dailyRollUp": {
+            "rollupDataPoints": [
+                {
+                    "civilStartTime": {"date": {"year": 2026, "month": 12, "day": 3}},
+                    "nutritionLog": {
+                        "energy": {"kcalSum": 1850},
+                        "totalCarbohydrate": {"gramsSum": 200},
+                        "totalFat": {"gramsSum": 60},
+                        "nutrients": [{"nutrient": "PROTEIN", "quantity": {"gramsSum": 130}}],
+                    },
+                }
+            ]
+        },
+        "/hydration-log/dataPoints:dailyRollUp": {
+            "rollupDataPoints": [
+                {
+                    "civilStartTime": {"date": {"year": 2026, "month": 12, "day": 3}},
+                    "hydrationLog": {"amountConsumed": {"millilitersSum": 2200}},
+                }
+            ]
+        },
+        "/steps/dataPoints:dailyRollUp": {
+            "rollupDataPoints": [
+                {
+                    "civilStartTime": {"date": {"year": 2026, "month": 12, "day": 3}},
+                    "steps": {"countSum": "8500"},
+                }
+            ]
+        },
+        "/active-energy-burned/dataPoints:dailyRollUp": {"rollupDataPoints": []},
+        "/sleep/dataPoints:reconcile": {
+            "dataPoints": [
+                {
+                    "sleep": {
+                        "interval": {
+                            "startTime": "2026-12-03T02:00:00Z",
+                            "endTime": "2026-12-03T10:00:00Z",
+                        },
+                        "summary": {"minutesAsleep": "440", "minutesInSleepPeriod": "480"},
+                        "metadata": {"mainSleep": True},
+                    }
+                }
+            ]
+        },
+        "/exercise/dataPoints:reconcile": {
+            "dataPoints": [
+                {
+                    "exercise": {
+                        "interval": {
+                            "startTime": "2026-12-03T12:00:00Z",
+                            "endTime": "2026-12-03T12:45:00Z",
+                        },
+                        "exerciseType": "STRENGTH_TRAINING",
+                        "displayName": "Upper Body Hypertrophy",
+                    }
+                }
+            ]
+        },
+    }
 
-    calls: list[tuple[str, str]] = []
 
+def _make_route_handler(
+    routes: dict[str, dict[str, object]],
+    *,
+    calls: list[tuple[str, str]] | None = None,
+    forbidden_suffixes: tuple[str, ...] = (),
+):
     def handler(request: httpx2.Request) -> httpx2.Response:
-        calls.append((request.method, request.url.path))
-        if request.url.path.endswith("/nutrition-log/dataPoints") and request.method == "POST":
-            return httpx2.Response(
-                200,
-                json={
-                    "done": True,
-                    "response": {"name": "users/me/dataTypes/nutrition-log/dataPoints/dp-1"},
-                },
-            )
-        if request.url.path.endswith("/nutrition-log/dataPoints:batchDelete"):
-            return httpx2.Response(200, json={"done": True, "response": {}})
-        if request.url.path.endswith("/nutrition-log/dataPoints:dailyRollUp"):
-            return httpx2.Response(
-                200,
-                json={
-                    "rollupDataPoints": [
-                        {
-                            "civilStartTime": {"date": {"year": 2026, "month": 12, "day": 3}},
-                            "nutritionLog": {
-                                "energy": {"kcalSum": 1850},
-                                "totalCarbohydrate": {"gramsSum": 200},
-                                "totalFat": {"gramsSum": 60},
-                                "nutrients": [
-                                    {"nutrient": "PROTEIN", "quantity": {"gramsSum": 130}}
-                                ],
-                            },
-                        }
-                    ]
-                },
-            )
-        if request.url.path.endswith("/hydration-log/dataPoints:dailyRollUp"):
-            return httpx2.Response(
-                200,
-                json={
-                    "rollupDataPoints": [
-                        {
-                            "civilStartTime": {"date": {"year": 2026, "month": 12, "day": 3}},
-                            "hydrationLog": {"amountConsumed": {"millilitersSum": 2200}},
-                        }
-                    ]
-                },
-            )
-        if request.url.path.endswith("/steps/dataPoints:dailyRollUp"):
-            return httpx2.Response(
-                200,
-                json={
-                    "rollupDataPoints": [
-                        {
-                            "civilStartTime": {"date": {"year": 2026, "month": 12, "day": 3}},
-                            "steps": {"countSum": "8500"},
-                        }
-                    ]
-                },
-            )
-        if request.url.path.endswith("/active-energy-burned/dataPoints:dailyRollUp"):
-            return httpx2.Response(200, json={"rollupDataPoints": []})
-        if request.url.path.endswith("/sleep/dataPoints:reconcile"):
-            return httpx2.Response(
-                200,
-                json={
-                    "dataPoints": [
-                        {
-                            "sleep": {
-                                "interval": {
-                                    "startTime": "2026-12-03T02:00:00Z",
-                                    "endTime": "2026-12-03T10:00:00Z",
-                                },
-                                "summary": {"minutesAsleep": "440", "minutesInSleepPeriod": "480"},
-                                "metadata": {"mainSleep": True},
-                            }
-                        }
-                    ]
-                },
-            )
-        if request.url.path.endswith("/exercise/dataPoints:reconcile"):
-            return httpx2.Response(
-                200,
-                json={
-                    "dataPoints": [
-                        {
-                            "exercise": {
-                                "interval": {
-                                    "startTime": "2026-12-03T12:00:00Z",
-                                    "endTime": "2026-12-03T12:45:00Z",
-                                },
-                                "exerciseType": "STRENGTH_TRAINING",
-                                "displayName": "Upper Body Hypertrophy",
-                            }
-                        }
-                    ]
-                },
-            )
+        if calls is not None:
+            calls.append((request.method, request.url.path))
+        for suffix, payload in routes.items():
+            if request.url.path.endswith(suffix):
+                return httpx2.Response(200, json=payload)
+        if forbidden_suffixes and request.url.path.endswith(forbidden_suffixes):
+            return httpx2.Response(403, json={"error": "insufficient_scope"})
         return httpx2.Response(404, json={"error": "not mocked"})
 
-    transport = httpx2.MockTransport(handler)
-    async with httpx2.AsyncClient(transport=transport) as http_client:
-        settings = make_test_settings(tmp_path, database_path=tmp_path / "test.db")
-        gh = GoogleHealthClient(settings, db, http_client=http_client).for_user(777)
+    return handler
 
+
+@pytest.mark.asyncio
+async def test_client_create_and_batch_delete_nutrition_log(tmp_path: Path) -> None:
+    calls: list[tuple[str, str]] = []
+    routes = _make_core_summary_routes()
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(_make_route_handler(routes, calls=calls))
+    ) as http_client:
+        _settings, _db, gh_client = await make_connected_gh_db(
+            tmp_path,
+            http_client=http_client,
+            access_token="valid-token",
+            refresh_token="refresh-123",
+            expires_in_seconds=3600,
+            scope="test-scope",
+        )
+        gh = gh_client.for_user(777)
         created_name = await gh.create_nutrition_log({"nutritionLog": {}})
         assert created_name == "users/me/dataTypes/nutrition-log/dataPoints/dp-1"
-
         await gh.batch_delete("nutrition-log", [created_name])
 
+    assert ("POST", "/v4/users/me/dataTypes/nutrition-log/dataPoints:batchDelete") in calls
+
+
+@pytest.mark.asyncio
+async def test_range_summary_maps_core_metrics_and_sessions(tmp_path: Path) -> None:
+    routes = _make_core_summary_routes()
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(_make_route_handler(routes))
+    ) as http_client:
+        _settings, _db, gh_client = await make_connected_gh_db(
+            tmp_path,
+            http_client=http_client,
+            access_token="valid-token",
+            refresh_token="refresh-123",
+            expires_in_seconds=3600,
+            scope="test-scope",
+        )
         summary = await get_health_range_summary(
-            gh,
+            gh_client.for_user(777),
             start_date=date(2026, 12, 3),
             end_date=date(2026, 12, 3),
             tz=ZoneInfo("America/Sao_Paulo"),
         )
-        day = summary.days[0]
-        assert day.calories_consumed_kcal == 1850
-        assert day.protein_grams == 130
-        assert day.hydration_ml == 2200
-        assert day.steps == 8500
-        assert day.sleep_sessions[0].total_minutes_asleep == 440
-        assert day.exercises[0].duration_minutes == 45
-        assert day.exercises[0].exercise_type == "Strength Training"
-        assert day.exercises[0].display_name == "Upper Body Hypertrophy"
 
-    assert ("POST", "/v4/users/me/dataTypes/nutrition-log/dataPoints:batchDelete") in calls
+    day = summary.days[0]
+    assert day.calories_consumed_kcal == 1850
+    assert day.protein_grams == 130
+    assert day.hydration_ml == 2200
+    assert day.steps == 8500
+    assert day.sleep_sessions[0].total_minutes_asleep == 440
+    assert day.exercises[0].duration_minutes == 45
+    assert day.exercises[0].exercise_type == "Strength Training"
+    assert day.exercises[0].display_name == "Upper Body Hypertrophy"
 
 
 def test_oauth_scopes_only_nutrition_write_and_five_scopes() -> None:
@@ -289,22 +292,9 @@ async def test_client_pagination_for_daily_rollup_and_reconcile(tmp_path: Path) 
         )
 
 
-@pytest.mark.asyncio
-async def test_full_v4_daily_and_range_aggregation_and_body_snapshot(tmp_path: Path) -> None:
-    """Verify parsing of all Google Health v4 metrics, durations, int64 strings, and BodyMetricsSnapshot."""
-    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(777)
-    await db.save_oauth_tokens(
-        777,
-        access_token="valid-access",
-        refresh_token="refresh-tok",
-        expires_in_seconds=3600,
-        scope="all",
-    )
-
+def _full_v4_routes() -> dict[str, dict[str, object]]:
     dec3 = {"date": {"year": 2026, "month": 12, "day": 3}}
-    routes: dict[str, dict[str, object]] = {
+    return {
         "/nutrition-log/dataPoints:dailyRollUp": {
             "rollupDataPoints": [
                 {
@@ -484,110 +474,143 @@ async def test_full_v4_daily_and_range_aggregation_and_body_snapshot(tmp_path: P
         },
     }
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        for suffix, payload in routes.items():
-            if request.url.path.endswith(suffix):
-                return httpx2.Response(200, json=payload)
-        return httpx2.Response(404, json={"error": "not mocked"})
 
+@pytest.mark.asyncio
+async def test_full_v4_daily_nutrition_activity_and_sleep_summary(tmp_path: Path) -> None:
+    """Verify parsing of v4 nutrition, calories, AZM, sedentary duration, and sleep."""
     tz = ZoneInfo("America/Sao_Paulo")
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
-        gh = GoogleHealthClient(
-            make_test_settings(tmp_path, database_path=tmp_path / "test.db"),
-            db,
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(_make_route_handler(_full_v4_routes()))
+    ) as http_client:
+        _settings, _db, gh_client = await make_connected_gh_db(
+            tmp_path,
             http_client=http_client,
-        ).for_user(777)
-        daily = await get_daily_summary(gh, target_date=date(2026, 12, 3), tz=tz)
-        assert (
-            daily.calories_consumed_kcal,
-            daily.sugar_grams,
-            daily.saturated_fat_grams,
-            daily.sodium_mg,
-        ) == (1900.0, 35.0, 14.0, 1950.0)
-        assert (daily.total_calories_kcal, daily.active_calories_kcal, daily.steps) == (
-            2450.0,
-            540.0,
-            9200,
+            access_token="valid-access",
+            refresh_token="refresh-tok",
+            expires_in_seconds=3600,
+            scope="all",
         )
-        assert daily.calorie_balance_kcal == pytest.approx(-550.0)
-        assert (
-            daily.active_zone_minutes,
-            daily.azm_fat_burn,
-            daily.azm_cardio,
-            daily.azm_peak,
-            daily.sedentary_minutes,
-        ) == (47, 25, 18, 4, 360)
-        assert (
-            daily.sleep_sessions[0].bedtime_local,
-            daily.sleep_sessions[0].wake_time_local,
-            daily.sleep_sessions[0].efficiency_pct,
-        ) == ("23:00", "07:00", 88)
+        daily = await get_daily_summary(
+            gh_client.for_user(777), target_date=date(2026, 12, 3), tz=tz
+        )
 
-        ex = daily.exercises[0]
-        assert (
-            ex.duration_minutes,
-            ex.active_duration_minutes,
-            ex.calories_kcal,
-            ex.distance_km,
-            ex.avg_heart_rate_bpm,
-            ex.active_zone_minutes,
-            ex.notes,
-        ) == (60, 40, 480.0, 5.25, 152, 42, "Jogo intenso")
-        assert len(daily.meals) == 1 and (
-            daily.meals[0].time_label,
-            daily.meals[0].food_name,
-            daily.meals[0].sodium_mg,
-        ) == ("12:30", "Prato Executivo", 900.0)
-        assert (
-            daily.resting_heart_rate_bpm,
-            daily.hrv_ms,
-            daily.weight_kg,
-            daily.body_fat_pct,
-        ) == (58, 46.4, 80.0, 19.4)
-        assert daily.body_snapshot is not None
-        assert (
-            daily.body_snapshot.latest_weight_kg,
-            daily.body_snapshot.weight_7d_avg_kg,
-            daily.body_snapshot.weight_30d_delta_kg,
-        ) == (80.0, 80.0, -2.0)
-        assert (
-            daily.body_snapshot.height_cm,
-            daily.body_snapshot.bmi,
-            daily.body_snapshot.latest_vo2_max,
-            daily.body_snapshot.latest_cardio_fitness_level,
-        ) == (180.0, 24.7, 44.2, "Good")
-
-        weekly = await get_health_range_summary(
-            gh, start_date=date(2026, 12, 2), end_date=date(2026, 12, 3), tz=tz
-        )
-        assert (
-            weekly.avg_total_calories_kcal == 2450.0
-            and weekly.avg_calorie_balance_kcal == pytest.approx(-550.0)
-        )
-        assert (
-            weekly.avg_resting_heart_rate_bpm,
-            weekly.avg_hrv_ms,
-            weekly.avg_active_zone_minutes,
-            weekly.avg_sedentary_minutes,
-        ) == (58.0, 46.4, 23, 180)
+    assert (
+        daily.calories_consumed_kcal,
+        daily.sugar_grams,
+        daily.saturated_fat_grams,
+        daily.sodium_mg,
+    ) == (1900.0, 35.0, 14.0, 1950.0)
+    assert (daily.total_calories_kcal, daily.active_calories_kcal, daily.steps) == (
+        2450.0,
+        540.0,
+        9200,
+    )
+    assert daily.calorie_balance_kcal == pytest.approx(-550.0)
+    assert (
+        daily.active_zone_minutes,
+        daily.azm_fat_burn,
+        daily.azm_cardio,
+        daily.azm_peak,
+        daily.sedentary_minutes,
+    ) == (47, 25, 18, 4, 360)
+    assert (
+        daily.sleep_sessions[0].bedtime_local,
+        daily.sleep_sessions[0].wake_time_local,
+        daily.sleep_sessions[0].efficiency_pct,
+    ) == ("23:00", "07:00", 88)
 
 
 @pytest.mark.asyncio
-async def test_graceful_403_degradation_and_lightweight_meal_context(tmp_path: Path) -> None:
-    """Verify HTTP 403 on optional scope degrades cleanly and get_today_meal_context issues only 4 calls."""
-    db = Database(tmp_path / "test.db", encryption_key=TEST_FERNET_KEY)
-    await db.init()
-    await db.ensure_admin_user(777)
-    await db.save_oauth_tokens(
-        777,
-        access_token="valid-access",
-        refresh_token="refresh-tok",
-        expires_in_seconds=3600,
-        scope="core",
-    )
+async def test_full_v4_daily_exercise_meals_vitals_and_body_snapshot(tmp_path: Path) -> None:
+    """Verify parsing of v4 exercise metrics, meals, vitals, and BodyMetricsSnapshot."""
+    tz = ZoneInfo("America/Sao_Paulo")
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(_make_route_handler(_full_v4_routes()))
+    ) as http_client:
+        _settings, _db, gh_client = await make_connected_gh_db(
+            tmp_path,
+            http_client=http_client,
+            access_token="valid-access",
+            refresh_token="refresh-tok",
+            expires_in_seconds=3600,
+            scope="all",
+        )
+        daily = await get_daily_summary(
+            gh_client.for_user(777), target_date=date(2026, 12, 3), tz=tz
+        )
 
+    ex = daily.exercises[0]
+    assert (
+        ex.duration_minutes,
+        ex.active_duration_minutes,
+        ex.calories_kcal,
+        ex.distance_km,
+        ex.avg_heart_rate_bpm,
+        ex.active_zone_minutes,
+        ex.notes,
+    ) == (60, 40, 480.0, 5.25, 152, 42, "Jogo intenso")
+    assert len(daily.meals) == 1 and (
+        daily.meals[0].time_label,
+        daily.meals[0].food_name,
+        daily.meals[0].sodium_mg,
+    ) == ("12:30", "Prato Executivo", 900.0)
+    assert (
+        daily.resting_heart_rate_bpm,
+        daily.hrv_ms,
+        daily.weight_kg,
+        daily.body_fat_pct,
+    ) == (58, 46.4, 80.0, 19.4)
+    assert daily.body_snapshot is not None
+    assert (
+        daily.body_snapshot.latest_weight_kg,
+        daily.body_snapshot.weight_7d_avg_kg,
+        daily.body_snapshot.weight_30d_delta_kg,
+    ) == (80.0, 80.0, -2.0)
+    assert (
+        daily.body_snapshot.height_cm,
+        daily.body_snapshot.bmi,
+        daily.body_snapshot.latest_vo2_max,
+        daily.body_snapshot.latest_cardio_fitness_level,
+    ) == (180.0, 24.7, 44.2, "Good")
+
+
+@pytest.mark.asyncio
+async def test_full_v4_range_summary_averages(tmp_path: Path) -> None:
+    """Verify weekly range summary averages across all v4 metrics."""
+    tz = ZoneInfo("America/Sao_Paulo")
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(_make_route_handler(_full_v4_routes()))
+    ) as http_client:
+        _settings, _db, gh_client = await make_connected_gh_db(
+            tmp_path,
+            http_client=http_client,
+            access_token="valid-access",
+            refresh_token="refresh-tok",
+            expires_in_seconds=3600,
+            scope="all",
+        )
+        weekly = await get_health_range_summary(
+            gh_client.for_user(777),
+            start_date=date(2026, 12, 2),
+            end_date=date(2026, 12, 3),
+            tz=tz,
+        )
+
+    assert (
+        weekly.avg_total_calories_kcal == 2450.0
+        and weekly.avg_calorie_balance_kcal == pytest.approx(-550.0)
+    )
+    assert (
+        weekly.avg_resting_heart_rate_bpm,
+        weekly.avg_hrv_ms,
+        weekly.avg_active_zone_minutes,
+        weekly.avg_sedentary_minutes,
+    ) == (58.0, 46.4, 23, 180)
+
+
+def _make_core_403_fixture() -> tuple[dict[str, dict[str, object]], tuple[str, ...]]:
     dec3 = {"date": {"year": 2026, "month": 12, "day": 3}}
-    ok_routes = {
+    ok_routes: dict[str, dict[str, object]] = {
         "/nutrition-log/dataPoints:dailyRollUp": {
             "rollupDataPoints": [
                 {"civilStartTime": dec3, "nutritionLog": {"energy": {"kcalSum": 1500}}}
@@ -613,8 +636,14 @@ async def test_graceful_403_degradation_and_lightweight_meal_context(tmp_path: P
         "/daily-heart-rate-variability/dataPoints:reconcile",
         "/daily-vo2-max/dataPoints:reconcile",
     )
-    called_paths: list[str] = []
+    return ok_routes, forbidden_suffixes
 
+
+def _make_ok_or_403_handler(
+    ok_routes: dict[str, dict[str, object]],
+    forbidden_suffixes: tuple[str, ...],
+    called_paths: list[str],
+):
     def handler(request: httpx2.Request) -> httpx2.Response:
         called_paths.append(request.url.path)
         for suffix, payload in ok_routes.items():
@@ -624,38 +653,74 @@ async def test_graceful_403_degradation_and_lightweight_meal_context(tmp_path: P
             return httpx2.Response(403, json={"error": "insufficient_scope"})
         return httpx2.Response(200, json={})
 
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_daily_summary_degrades_gracefully_on_optional_403(tmp_path: Path) -> None:
+    """HTTP 403 on optional scopes degrades cleanly without failing daily summary."""
+    ok_routes, forbidden_suffixes = _make_core_403_fixture()
     tz = ZoneInfo("America/Sao_Paulo")
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
-        gh = GoogleHealthClient(
-            make_test_settings(tmp_path, database_path=tmp_path / "test.db"),
-            db,
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(_make_ok_or_403_handler(ok_routes, forbidden_suffixes, []))
+    ) as http_client:
+        _settings, _db, gh_client = await make_connected_gh_db(
+            tmp_path,
             http_client=http_client,
-        ).for_user(777)
-        daily = await get_daily_summary(gh, target_date=date(2026, 12, 3), tz=tz)
-        assert (
-            daily.calories_consumed_kcal == 1500.0
-            and daily.calorie_balance_kcal == pytest.approx(-700.0)
+            access_token="valid-access",
+            refresh_token="refresh-tok",
+            expires_in_seconds=3600,
+            scope="core",
         )
-        assert (
-            daily.body_snapshot is None
-            and daily.resting_heart_rate_bpm is None
-            and daily.hrv_ms is None
-            and daily.vo2_max is None
+        daily = await get_daily_summary(
+            gh_client.for_user(777), target_date=date(2026, 12, 3), tz=tz
         )
 
-        called_paths.clear()
-        meal_ctx = await get_today_meal_context(gh, target_date=date(2026, 12, 3), tz=tz)
-        assert meal_ctx is not None and (
-            meal_ctx.calories_consumed_kcal,
-            meal_ctx.hydration_ml,
-            meal_ctx.total_calories_kcal,
-        ) == (1500.0, 1800.0, 2200.0)
-        assert meal_ctx.calorie_balance_kcal == pytest.approx(-700.0)
-        assert set(called_paths) == {
-            *("/v4/users/me/dataTypes" + s for s in ok_routes),
-            "/v4/users/me/dataTypes/exercise/dataPoints:reconcile",
-        }
-        assert len(called_paths) == 4
+    assert daily.calories_consumed_kcal == 1500.0 and daily.calorie_balance_kcal == pytest.approx(
+        -700.0
+    )
+    assert (
+        daily.body_snapshot is None
+        and daily.resting_heart_rate_bpm is None
+        and daily.hrv_ms is None
+        and daily.vo2_max is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_today_meal_context_issues_four_calls_and_handles_unauth(tmp_path: Path) -> None:
+    """get_today_meal_context issues only 4 API calls and returns None when unauthenticated."""
+    ok_routes, forbidden_suffixes = _make_core_403_fixture()
+    called_paths: list[str] = []
+    tz = ZoneInfo("America/Sao_Paulo")
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(
+            _make_ok_or_403_handler(ok_routes, forbidden_suffixes, called_paths)
+        )
+    ) as http_client:
+        _settings, _db, gh_client = await make_connected_gh_db(
+            tmp_path,
+            http_client=http_client,
+            access_token="valid-access",
+            refresh_token="refresh-tok",
+            expires_in_seconds=3600,
+            scope="core",
+        )
+        meal_ctx = await get_today_meal_context(
+            gh_client.for_user(777), target_date=date(2026, 12, 3), tz=tz
+        )
+
+    assert meal_ctx is not None and (
+        meal_ctx.calories_consumed_kcal,
+        meal_ctx.hydration_ml,
+        meal_ctx.total_calories_kcal,
+    ) == (1500.0, 1800.0, 2200.0)
+    assert meal_ctx.calorie_balance_kcal == pytest.approx(-700.0)
+    assert set(called_paths) == {
+        *("/v4/users/me/dataTypes" + s for s in ok_routes),
+        "/v4/users/me/dataTypes/exercise/dataPoints:reconcile",
+    }
+    assert len(called_paths) == 4
 
     unauth_db = Database(tmp_path / "unauth.db", encryption_key=TEST_FERNET_KEY)
     await unauth_db.init()
@@ -907,13 +972,6 @@ async def test_request_401_on_final_retry_attempt_still_retries_with_refreshed_t
     from unittest.mock import AsyncMock
 
     monkeypatch.setattr("app.google_health.client.asyncio.sleep", AsyncMock())
-    _settings, _db, gh_client = await make_connected_gh_db(
-        tmp_path,
-        access_token="stale-token",
-        refresh_token="refresh-tok",
-        expires_in_seconds=3600,
-        scope="all",
-    )
 
     api_statuses = iter([503, 503, 401, 200])
     seen_auth_headers: list[str] = []
@@ -934,7 +992,14 @@ async def test_request_401_on_final_retry_attempt_still_retries_with_refreshed_t
 
     tz = ZoneInfo("UTC")
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
-        gh_client._http = http_client
+        _settings, _db, gh_client = await make_connected_gh_db(
+            tmp_path,
+            http_client=http_client,
+            access_token="stale-token",
+            refresh_token="refresh-tok",
+            expires_in_seconds=3600,
+            scope="all",
+        )
         pts = await gh_client.for_user(777).daily_rollup(
             "steps",
             start_local=datetime(2026, 12, 1, 0, 0, tzinfo=tz),

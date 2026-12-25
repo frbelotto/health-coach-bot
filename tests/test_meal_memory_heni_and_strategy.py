@@ -199,32 +199,8 @@ async def test_meal_context_bundle_graceful_oauth_fallback() -> None:
     assert history_7d is None
 
 
-@pytest.mark.asyncio
-async def test_conditional_coach_tip_persistence_undo_and_chat_injection(
-    tmp_path: Path,
-    settings: Settings,
-    i18n: I18nService,
-) -> None:
-    """Save coach_tip ONLY when 7d memory is ON; purge on Undo; inject & sanitize in chat."""
-    db = await make_db(tmp_path, with_llm=True)
-    await db.update_user_locale(
-        100, language_code="en-US", language_name="English", iana_timezone="UTC"
-    )
-
-    gh_client = SimpleNamespace(
-        for_user=lambda *_a: gh_client,
-        create_nutrition_log=AsyncMock(
-            return_value="users/me/dataTypes/nutrition-log/dataPoints/1"
-        ),
-        batch_delete=AsyncMock(),
-        daily_rollup=AsyncMock(return_value=[]),
-        reconcile=AsyncMock(return_value=[]),
-    )
-    ctx = make_context(
-        bot=SimpleNamespace(), settings=settings, db=db, gh_client=gh_client, i18n=i18n
-    )
-
-    meal = MealAnalysisResult(
+def _make_tip_meal() -> MealAnalysisResult:
+    return MealAnalysisResult(
         summary_title="Burger & Fries",
         meal_type=MealType.LUNCH,
         consumed_at_iso="2026-12-14T12:00:00+00:00",
@@ -241,37 +217,74 @@ async def test_conditional_coach_tip_persistence_undo_and_chat_injection(
         coach_tip="Add a side salad and extra protein at dinner.",
     )
 
-    # 1. With history OFF -> coach_tip is NOT stored in logged_entries
-    d1 = await db.create_meal_draft(
+
+def _make_tip_gh_client() -> SimpleNamespace:
+    gh_client = SimpleNamespace(
+        create_nutrition_log=AsyncMock(
+            return_value="users/me/dataTypes/nutrition-log/dataPoints/1"
+        ),
+        batch_delete=AsyncMock(),
+        daily_rollup=AsyncMock(return_value=[]),
+        reconcile=AsyncMock(return_value=[]),
+    )
+    gh_client.for_user = lambda *_a: gh_client
+    return gh_client
+
+
+@pytest.mark.asyncio
+async def test_coach_tip_skipped_when_history_off(
+    tmp_path: Path,
+    settings: Settings,
+    i18n: I18nService,
+) -> None:
+    """coach_tip is NOT stored in logged_entries when 7d memory is disabled."""
+    db = await make_db(tmp_path, with_llm=True)
+    await db.update_user_locale(
+        100, language_code="en-US", language_name="English", iana_timezone="UTC"
+    )
+    ctx = make_context(
+        bot=SimpleNamespace(), settings=settings, db=db, gh_client=_make_tip_gh_client(), i18n=i18n
+    )
+    draft = await db.create_meal_draft(
         telegram_user_id=100,
         chat_id=100,
         granularity_mode="grouped",
-        draft_json=meal.model_dump_json(),
+        draft_json=_make_tip_meal().model_dump_json(),
         message_history_json=None,
     )
-    await handle_callback_query(make_callback_update(f"save:{d1.id}", user_id=100), ctx)
+    await handle_callback_query(make_callback_update(f"save:{draft.id}", user_id=100), ctx)
     assert await db.get_recent_coach_tips(100) == []
 
-    # 2. With history ON -> coach_tip IS stored, injected in chat, and sanitized from coach_messages
+
+@pytest.mark.asyncio
+async def test_coach_tip_persisted_injected_sanitized_and_removed_on_undo(
+    tmp_path: Path,
+    settings: Settings,
+    i18n: I18nService,
+) -> None:
+    """Save coach_tip when 7d memory is ON; inject & sanitize in chat; purge on Undo."""
+    db = await make_db(tmp_path, with_llm=True)
+    await db.update_user_locale(
+        100, language_code="en-US", language_name="English", iana_timezone="UTC"
+    )
     await db.update_user_coach_settings(100, history_feedback_enabled=True)
-    d2 = await db.create_meal_draft(
+    gh_client = _make_tip_gh_client()
+    ctx = make_context(
+        bot=SimpleNamespace(), settings=settings, db=db, gh_client=gh_client, i18n=i18n
+    )
+    draft = await db.create_meal_draft(
         telegram_user_id=100,
         chat_id=100,
         granularity_mode="grouped",
-        draft_json=meal.model_dump_json(),
+        draft_json=_make_tip_meal().model_dump_json(),
         message_history_json=None,
     )
-    save_cb = make_callback_update(f"save:{d2.id}", user_id=100)
+    save_cb = make_callback_update(f"save:{draft.id}", user_id=100)
     await handle_callback_query(save_cb, ctx)
     tips = await db.get_recent_coach_tips(100)
-    assert len(tips) == 1
-    assert "side salad" in tips[0].coach_tip
+    assert len(tips) == 1 and "side salad" in tips[0].coach_tip
+    assert "side salad" in format_meal_coach_context(None, None, recent_tips=tips)
 
-    # Verify context formatting includes recent tips
-    formatted_ctx = format_meal_coach_context(None, None, recent_tips=tips)
-    assert "side salad" in formatted_ctx
-
-    # Verify chat injects RECENT_TIPS_PREFIX and sanitizes it out of stored coach_messages
     user = await db.get_user(100)
     assert user is not None
     deps = CoachDeps(
@@ -288,10 +301,8 @@ async def test_conditional_coach_tip_persistence_undo_and_chat_injection(
     with agent.override(model=TestModel(call_tools=[])):
         await run_coach_chat(deps, text="How am I doing?", agent=agent)
     stored_raw = await db.get_coach_messages_json(100)
-    assert stored_raw is not None
-    assert RECENT_TIPS_PREFIX not in stored_raw
+    assert stored_raw is not None and RECENT_TIPS_PREFIX not in stored_raw
 
-    # 3. Undo removes the logged_entry and its coach_tip
     undo_cb = (
         save_cb.callback_query.edit_message_text.await_args.kwargs["reply_markup"]
         .inline_keyboard[0][0]
@@ -338,14 +349,11 @@ def test_heni_preview_rendering_gains_losses_zero_and_hydration_omission(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_enriched_profile_and_strategy_reality_check_with_and_without_oauth(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_enriched_profile_displays_routine_and_unset_active_plan(
     tmp_path: Path,
-    settings: Settings,
     i18n: I18nService,
-    bot: RecordingBot,
 ) -> None:
-    """Verify routine_and_training + active_plan in /profile and Strategy 30d + disconnected fallback."""
+    """format_profile displays routine_and_training and unset active_plan placeholder."""
     db = await make_db(tmp_path, with_llm=True)
     await db.update_user_locale(
         100, language_code="en-US", language_name="English", iana_timezone="UTC"
@@ -366,7 +374,21 @@ async def test_enriched_profile_and_strategy_reality_check_with_and_without_oaut
     assert "Active Plan" in prof_html
     assert "not set" in prof_html
 
-    # Strategy with 30-day Google Health data
+
+@pytest.mark.asyncio
+async def test_strategy_reality_check_runs_with_and_without_oauth_and_via_callback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings: Settings,
+    i18n: I18nService,
+    bot: RecordingBot,
+) -> None:
+    """Strategy check sanitizes context, handles disconnected OAuth, and runs via prof:strategy."""
+    db = await make_db(tmp_path, with_llm=True)
+    await db.update_user_locale(
+        100, language_code="en-US", language_name="English", iana_timezone="UTC"
+    )
+    user = await db.get_user(100)
     summary_30d = WeeklyHealthSummary(
         start_date=date(2026, 11, 15),
         end_date=date(2026, 12, 14),
@@ -375,9 +397,7 @@ async def test_enriched_profile_and_strategy_reality_check_with_and_without_oaut
         total_exercises=12,
         total_exercise_minutes=360,
         body_snapshot=BodyMetricsSnapshot(
-            latest_weight_kg=84.2,
-            weight_30d_delta_kg=-0.8,
-            latest_body_fat_pct=22.4,
+            latest_weight_kg=84.2, weight_30d_delta_kg=-0.8, latest_body_fat_pct=22.4
         ),
     )
     monkeypatch.setattr(
@@ -402,10 +422,8 @@ async def test_enriched_profile_and_strategy_reality_check_with_and_without_oaut
             reply = await run_strategy_reality_check(deps, agent=agent)
             assert isinstance(reply, str) and reply
             stored = await db.get_coach_messages_json(100)
-            assert stored is not None
-            assert STRATEGY_CONTEXT_PREFIX not in stored
+            assert stored is not None and STRATEGY_CONTEXT_PREFIX not in stored
 
-        # Disconnected Google Health fallback still succeeds gracefully
         monkeypatch.setattr(
             "app.ai.coach.get_health_range_summary",
             AsyncMock(
@@ -416,14 +434,14 @@ async def test_enriched_profile_and_strategy_reality_check_with_and_without_oaut
             reply_no_gh = await run_strategy_reality_check(deps, agent=agent)
             assert isinstance(reply_no_gh, str) and reply_no_gh
 
-        # CallbackQuery prof:strategy with update.message=None routes cleanly via _execute_ai_flow
         monkeypatch.setattr(
             "app.telegram.features.coach.run_strategy_reality_check",
             AsyncMock(return_value="Strategy check complete!"),
         )
-        cb_ctx = make_context(bot=bot, settings=settings, db=db, gh_client=gh_client, i18n=i18n)
         cb_upd = make_callback_update("prof:strategy", user_id=100)
-        await handle_callback_query(cb_upd, cb_ctx)
+        await handle_callback_query(
+            cb_upd, make_context(bot=bot, settings=settings, db=db, gh_client=gh_client, i18n=i18n)
+        )
         assert len(bot.sent_messages) == 1
         assert bot.sent_messages[0]["text"] == i18n.msg("strategy.running")
         assert bot.sent_messages[0]["disable_notification"] is True

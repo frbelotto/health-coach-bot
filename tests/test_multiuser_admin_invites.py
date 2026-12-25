@@ -246,14 +246,13 @@ async def test_expired_invite_cannot_be_redeemed(db: Database) -> None:
     assert await db.get_user(202) is None
 
 
-@pytest.mark.asyncio
-async def test_invite_uses_requester_locale_caches_supports_lang_and_no_guide_flags(
+async def _setup_ptbr_invite_translation_env(
     tmp_path: Path,
     settings: Settings,
     i18n: I18nService,
     bot: RecordingBot,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+) -> tuple[Database, dict[str, object], InviteGuideService, AsyncMock]:
     db = await make_db(tmp_path, admin_id=None)
     await db.ensure_admin_user(100, username="admin_u", display_name="Admin")
     bot, bot_data, invite_guide = await _setup_ptbr_admin_from(
@@ -274,8 +273,22 @@ async def test_invite_uses_requester_locale_caches_supports_lang_and_no_guide_fl
 
     translate_mock = AsyncMock(side_effect=_fake_translate)
     monkeypatch.setattr("app.i18n.invite_guide.translate_invite_guide", translate_mock)
+    return db, bot_data, invite_guide, translate_mock
 
-    # 1. Admin in pt-BR triggers lazy translation once and gets Msg 1 (admin) + Msg 2 (pt-BR guide)
+
+@pytest.mark.asyncio
+async def test_invite_translates_once_caches_and_supports_lang_override(
+    tmp_path: Path,
+    settings: Settings,
+    i18n: I18nService,
+    bot: RecordingBot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """pt-BR invites translate once, reuse cached HTML on subsequent invites, and honor --lang."""
+    _db, bot_data, _invite_guide, translate_mock = await _setup_ptbr_invite_translation_env(
+        tmp_path, settings, i18n, bot, monkeypatch
+    )
+
     upd_pt1 = _make_admin_invite_update()
     await cmd_invite(upd_pt1, make_context(bot=bot, bot_data=bot_data, args=["Maria"]))
     assert translate_mock.await_count == 1
@@ -284,44 +297,48 @@ async def test_invite_uses_requester_locale_caches_supports_lang_and_no_guide_fl
     msg2_pt1 = upd_pt1.message.reply_html.await_args_list[1].args[0]
     url_pt1 = msg1_pt1.split("<code>")[1].split("</code>")[0]
     assert "[pt-BR] Você foi convidado" in msg2_pt1
-    assert url_pt1 in msg2_pt1
-    assert "Maria" not in msg2_pt1
-    assert "1/100" not in msg2_pt1
+    assert url_pt1 in msg2_pt1 and "Maria" not in msg2_pt1 and "1/100" not in msg2_pt1
 
-    # 2. Second invite in pt-BR reuses cached translation (0 extra LLM calls) with new URL
     upd_pt2 = _make_admin_invite_update()
     await cmd_invite(upd_pt2, make_context(bot=bot, bot_data=bot_data, args=["Bob"]))
     assert translate_mock.await_count == 1
     assert upd_pt2.message.reply_html.await_count == 2
-    msg1_pt2 = upd_pt2.message.reply_html.await_args_list[0].args[0]
+    url_pt2 = (
+        upd_pt2.message.reply_html.await_args_list[0].args[0].split("<code>")[1].split("</code>")[0]
+    )
     msg2_pt2 = upd_pt2.message.reply_html.await_args_list[1].args[0]
-    url_pt2 = msg1_pt2.split("<code>")[1].split("</code>")[0]
-    assert url_pt2 != url_pt1
-    assert url_pt2 in msg2_pt2
-    assert "[pt-BR] Você foi convidado" in msg2_pt2
+    assert url_pt2 != url_pt1 and url_pt2 in msg2_pt2 and "[pt-BR] Você foi convidado" in msg2_pt2
 
-    # 3. Override with --lang en-US uses English directly (0 LLM calls)
     upd_en = _make_admin_invite_update()
     await cmd_invite(
-        upd_en,
-        make_context(bot=bot, bot_data=bot_data, args=["--lang", "en-US", "John"]),
+        upd_en, make_context(bot=bot, bot_data=bot_data, args=["--lang", "en-US", "John"])
     )
     assert translate_mock.await_count == 1
     assert upd_en.message.reply_html.await_count == 2
     msg2_en = upd_en.message.reply_html.await_args_list[1].args[0]
-    assert "You're invited to Mini Health Coach!" in msg2_en
-    assert "John" not in msg2_en
+    assert "You're invited to Mini Health Coach!" in msg2_en and "John" not in msg2_en
 
-    # 4. --no-guide skips Msg 2 while creating the invite
+
+@pytest.mark.asyncio
+async def test_invite_no_guide_unsafe_lang_and_unexpected_render_error(
+    tmp_path: Path,
+    settings: Settings,
+    i18n: I18nService,
+    bot: RecordingBot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify --no-guide, path-traversal --lang rejection, and non-fatal guide render errors."""
+    db, bot_data, invite_guide, _translate_mock = await _setup_ptbr_invite_translation_env(
+        tmp_path, settings, i18n, bot, monkeypatch
+    )
+
     upd_skip = _make_admin_invite_update()
     await cmd_invite(
-        upd_skip,
-        make_context(bot=bot, bot_data=bot_data, args=["--no-guide", "Batch", "Invite"]),
+        upd_skip, make_context(bot=bot, bot_data=bot_data, args=["--no-guide", "Batch", "Invite"])
     )
     upd_skip.message.reply_html.assert_awaited_once()
     assert "Batch Invite" in upd_skip.message.reply_html.await_args.args[0]
 
-    # 5. Unsafe --lang rejects before creating any invite token
     pending_before = await db.count_pending_invites()
     upd_bad = _make_admin_invite_update()
     await cmd_invite(
@@ -332,7 +349,6 @@ async def test_invite_uses_requester_locale_caches_supports_lang_and_no_guide_fl
     upd_bad.message.reply_html.assert_awaited_once()
     assert "Usage:" in upd_bad.message.reply_html.await_args.args[0]
 
-    # 6. Unexpected error in render_invite_guide never aborts Msg 1 and sends concise error notice
     monkeypatch.setattr(
         invite_guide,
         "render_invite_guide",
@@ -344,8 +360,7 @@ async def test_invite_uses_requester_locale_caches_supports_lang_and_no_guide_fl
     assert "Resilient" in upd_err.message.reply_html.await_args_list[0].args[0]
     err_notice = upd_err.message.reply_html.await_args_list[1].args[0]
     assert "Admin notice (do not forward)" in err_notice
-    assert "RuntimeError" in err_notice
-    assert "secret-internal-detail" not in err_notice
+    assert "RuntimeError" in err_notice and "secret-internal-detail" not in err_notice
 
 
 def _make_admin_invite_update(*, reply_html: AsyncMock | None = None) -> SimpleNamespace:

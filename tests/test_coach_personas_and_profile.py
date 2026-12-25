@@ -374,11 +374,8 @@ async def test_analyzer_validator_retries_empty_coach_tip_and_skips_water(
 
 
 @pytest.mark.asyncio
-async def test_dynamic_instructions_strip_legacy_system_prompts(
-    tmp_path: Path,
-    settings: Settings,
-) -> None:
-    """Bug 2: refine_meal and run_coach_chat use fresh instructions and drop legacy SystemPromptPart."""
+async def test_refine_meal_strips_legacy_system_prompt_and_uses_fresh_instructions() -> None:
+    """Bug 2: refine_meal uses fresh persona instructions and drops legacy SystemPromptPart."""
     seen_analyzer_msgs: list[object] = []
     seen_analyzer_inst: list[str | None] = []
 
@@ -420,6 +417,13 @@ async def test_dynamic_instructions_strip_legacy_system_prompts(
     assert analyzer_inst is not None
     assert "Toxic Friend" in analyzer_inst and "Gentle Nutritionist" not in analyzer_inst
 
+
+@pytest.mark.asyncio
+async def test_run_coach_chat_strips_legacy_system_prompt_and_persists_clean_history(
+    tmp_path: Path,
+    settings: Settings,
+) -> None:
+    """Bug 2: run_coach_chat uses fresh instructions and strips legacy SystemPromptPart on save."""
     db = await make_db(tmp_path)
     await db.save_coach_messages_json(100, _legacy_history("OLD coach prompt without 7-day memory"))
 
@@ -537,7 +541,7 @@ async def test_profile_and_llm_callbacks_clear_conflicting_text_states(
         ctx = make_context(bot=SimpleNamespace(), bot_data=bot_data)
         update = make_callback_update(callback_data, user_id=100)
         if is_llm:
-            await handle_llm_callback(update, ctx)
+            assert await handle_llm_callback(update, ctx) is True
         else:
             await handle_callback_query(update, ctx)
 

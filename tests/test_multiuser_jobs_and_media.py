@@ -10,6 +10,8 @@ from pydantic_ai.exceptions import ModelHTTPError
 from telegram.error import Forbidden, RetryAfter
 
 from app.ai.errors import ModelUnavailableError
+from app.config import Settings
+from app.db import Database
 from app.google_health.client import GoogleHealthClient
 from app.i18n.service import I18nService
 from app.llm_types import AllowedProvider, UserLLMConfig
@@ -33,75 +35,77 @@ def _llm_cfg() -> UserLLMConfig:
     )
 
 
-@pytest.mark.asyncio
-async def test_multiuser_weekly_dispatcher_schedules_isolation_and_idempotency(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    i18n: I18nService,
+async def _seed_weekly_user(
+    db: Database,
+    uid: int,
+    *,
+    is_admin: bool = False,
+    tz: str = "UTC",
+    enabled: bool = True,
+    day_of_week: int | None = 0,
+    hour: int | None = 9,
+    minute: int | None = 0,
+    with_oauth: bool = True,
 ) -> None:
-    """Verify per-user timezones, custom schedules, disabled toggle, error isolation, and PR #16."""
-    settings = make_test_settings(
+    if is_admin:
+        await db.ensure_admin_user(uid)
+    else:
+        tok, _ = await db.create_invite_token(created_by=100, label=f"u{uid}")
+        await db.redeem_invite_token(tok, telegram_user_id=uid, username=f"u{uid}")
+    await db.update_user_locale(
+        uid, language_code="en-US", language_name="English", iana_timezone=tz
+    )
+    await db.update_user_weekly_summary(
+        uid, enabled=enabled, day_of_week=day_of_week, hour=hour, minute=minute
+    )
+    await db.save_user_llm_config(uid, _llm_cfg())
+    if with_oauth:
+        await db.save_oauth_tokens(
+            uid,
+            access_token=f"a{uid}",
+            refresh_token=f"r{uid}",
+            expires_in_seconds=3600,
+            scope="s",
+        )
+
+
+def _weekly_settings(tmp_path: Path) -> Settings:
+    return make_test_settings(
         tmp_path,
         google_client_id="cid",
         google_client_secret="csec",
         google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
         oauth_testing_expiry_alert=False,
     )
-    db = await make_db(tmp_path, admin_id=100)
-    await db.update_user_locale(
-        100, language_code="en-US", language_name="English", iana_timezone="America/Sao_Paulo"
-    )
-    await db.update_user_weekly_summary(100, enabled=True, day_of_week=0, hour=9, minute=0)
-    await db.save_user_llm_config(100, _llm_cfg())
-    await db.save_oauth_tokens(
-        100, access_token="a100", refresh_token="r100", expires_in_seconds=3600, scope="s"
-    )
 
-    # User 202 (Member): Asia/Tokyo (UTC+9), custom Monday 21:00 -> same UTC moment (12:00 UTC)!
-    raw_tok, _ = await db.create_invite_token(created_by=100, label="u202")
-    await db.redeem_invite_token(raw_tok, telegram_user_id=202, username="u202")
-    await db.update_user_locale(
-        202, language_code="en-US", language_name="English", iana_timezone="Asia/Tokyo"
-    )
-    await db.update_user_weekly_summary(202, enabled=True, day_of_week=0, hour=21, minute=0)
-    await db.save_user_llm_config(202, _llm_cfg())
-    await db.save_oauth_tokens(
-        202, access_token="a202", refresh_token="r202", expires_in_seconds=3600, scope="s"
-    )
 
-    # User 303 (Disabled): same schedule but weekly_summary_enabled=False
-    raw_tok3, _ = await db.create_invite_token(created_by=100, label="u303")
-    await db.redeem_invite_token(raw_tok3, telegram_user_id=303, username="u303")
-    await db.update_user_locale(
-        303, language_code="en-US", language_name="English", iana_timezone="America/Sao_Paulo"
+async def _seed_multiuser_weekly_env(
+    tmp_path: Path, i18n: I18nService
+) -> tuple[Settings, Database, RecordingBot, SimpleNamespace]:
+    settings = _weekly_settings(tmp_path)
+    db = await make_db(tmp_path, admin_id=None)
+    await _seed_weekly_user(db, 100, is_admin=True, tz="America/Sao_Paulo")
+    await _seed_weekly_user(db, 202, tz="Asia/Tokyo", hour=21)
+    await _seed_weekly_user(db, 303, tz="America/Sao_Paulo", enabled=False)
+    await _seed_weekly_user(db, 404, tz="America/Sao_Paulo", with_oauth=False)
+    await _seed_weekly_user(
+        db, 505, tz="America/Sao_Paulo", day_of_week=None, hour=None, minute=None
     )
-    await db.update_user_weekly_summary(303, enabled=False, day_of_week=0, hour=9, minute=0)
-    await db.save_user_llm_config(303, _llm_cfg())
-    await db.save_oauth_tokens(
-        303, access_token="a303", refresh_token="r303", expires_in_seconds=3600, scope="s"
+    bot = RecordingBot()
+    ctx = make_context(
+        bot=bot, settings=settings, db=db, gh_client=GoogleHealthClient(settings, db), i18n=i18n
     )
+    return settings, db, bot, ctx
 
-    # User 404 (Missing OAuth): should be silently skipped
-    raw_tok4, _ = await db.create_invite_token(created_by=100, label="u404")
-    await db.redeem_invite_token(raw_tok4, telegram_user_id=404, username="u404")
-    await db.update_user_locale(
-        404, language_code="en-US", language_name="English", iana_timezone="America/Sao_Paulo"
-    )
-    await db.update_user_weekly_summary(404, enabled=True, day_of_week=0, hour=9, minute=0)
-    await db.save_user_llm_config(404, _llm_cfg())
 
-    # User 505 (Enabled=True but no day/hour/minute configured): must be skipped
-    raw_tok5, _ = await db.create_invite_token(created_by=100, label="u505")
-    await db.redeem_invite_token(raw_tok5, telegram_user_id=505, username="u505")
-    await db.update_user_locale(
-        505, language_code="en-US", language_name="English", iana_timezone="America/Sao_Paulo"
-    )
-    await db.update_user_weekly_summary(505, enabled=True)
-    await db.save_user_llm_config(505, _llm_cfg())
-    await db.save_oauth_tokens(
-        505, access_token="a505", refresh_token="r505", expires_in_seconds=3600, scope="s"
-    )
-
+@pytest.mark.asyncio
+async def test_multiuser_weekly_dispatcher_isolates_failures_and_skips_ineligible(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    i18n: I18nService,
+) -> None:
+    """Verify per-user timezones, disabled/missing-OAuth/incomplete skips, and error isolation."""
+    _settings, db, bot, ctx = await _seed_multiuser_weekly_env(tmp_path, i18n)
     monkeypatch.setattr(
         "app.telegram.features.coach.get_health_range_summary",
         AsyncMock(return_value=SimpleNamespace()),
@@ -114,28 +118,36 @@ async def test_multiuser_weekly_dispatcher_schedules_isolation_and_idempotency(
 
     monkeypatch.setattr("app.telegram.features.coach.generate_weekly_summary_text", fake_generate)
 
-    bot = RecordingBot()
-    gh_client = GoogleHealthClient(settings, db)
-    ctx = make_context(bot=bot, settings=settings, db=db, gh_client=gh_client, i18n=i18n)
-
-    # Monday 2026-12-07 12:05 UTC = 09:05 Sao_Paulo = 21:05 Tokyo
     due_utc = datetime(2026, 12, 7, 12, 5, tzinfo=UTC)
     await weekly_summary_dispatcher_job(ctx, now_utc=due_utc)
     sent_messages = [(m["chat_id"], m["text"]) for m in bot.sent_messages]
 
-    # User 100 failed terminally -> gets 1 error notice AND last_weekly_summary_key marked (no 1-min spam loop)
-    # User 202 succeeded -> gets summary, last_weekly_summary_key marked 2026-W50
-    # Users 303 & 404 skipped
     assert (202, "📊 Weekly Coach Summary\n\nSummary for 202") in sent_messages
     assert any(cid == 100 and "Could not generate" in txt for cid, txt in sent_messages)
     assert all(cid not in (303, 404, 505) for cid, _ in sent_messages)
+    assert (await db.get_user(100)).last_weekly_summary_key == "2026-W50"
+    assert (await db.get_user(202)).last_weekly_summary_key == "2026-W50"
 
-    u100 = await db.get_user(100)
-    u202 = await db.get_user(202)
-    assert u100 is not None and u100.last_weekly_summary_key == "2026-W50"
-    assert u202 is not None and u202.last_weekly_summary_key == "2026-W50"
 
-    # Second run in the same week does NOT resend to 100 or 202
+@pytest.mark.asyncio
+async def test_multiuser_weekly_dispatcher_is_idempotent_within_same_week(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    i18n: I18nService,
+) -> None:
+    """A second weekly dispatcher tick in the same week does not resend to completed users."""
+    _settings, _db, bot, ctx = await _seed_multiuser_weekly_env(tmp_path, i18n)
+    monkeypatch.setattr(
+        "app.telegram.features.coach.get_health_range_summary",
+        AsyncMock(return_value=SimpleNamespace()),
+    )
+    monkeypatch.setattr(
+        "app.telegram.features.coach.generate_weekly_summary_text",
+        AsyncMock(return_value="Summary"),
+    )
+
+    due_utc = datetime(2026, 12, 7, 12, 5, tzinfo=UTC)
+    await weekly_summary_dispatcher_job(ctx, now_utc=due_utc)
     bot.sent_messages.clear()
     await weekly_summary_dispatcher_job(ctx, now_utc=due_utc + timedelta(minutes=1))
     assert all(m["chat_id"] not in (100, 202) for m in bot.sent_messages)
@@ -215,46 +227,23 @@ async def test_retry_invalid_key_message(i18n: I18nService, bot: RecordingBot) -
 
 
 @pytest.mark.asyncio
-async def test_weekly_summary_terminal_outcomes_and_active_retry_dedup(
+async def test_weekly_summary_marks_auth_and_forbidden_errors_complete(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     i18n: I18nService,
 ) -> None:
-    """GoogleHealthAuthError, Forbidden, and retry on_terminal mark the week; active retry waits."""
+    """GoogleHealthAuthError and Forbidden mark the weekly summary key complete immediately."""
     from app.google_health.scoped import GoogleHealthAuthError
 
-    settings = make_test_settings(
-        tmp_path,
-        google_client_id="cid",
-        google_client_secret="csec",
-        google_redirect_uri="https://bot.tail.ts.net/oauth/callback",
-        oauth_testing_expiry_alert=False,
-    )
+    settings = _weekly_settings(tmp_path)
     db = await make_db(tmp_path, admin_id=None)
-    for uid, is_admin_u in ((100, True), (201, False), (202, False)):
-        if is_admin_u:
-            await db.ensure_admin_user(uid)
-        else:
-            tok, _ = await db.create_invite_token(created_by=100, label=f"u{uid}")
-            await db.redeem_invite_token(tok, telegram_user_id=uid)
-        await db.update_user_locale(
-            uid, language_code="en-US", language_name="English", iana_timezone="UTC"
-        )
-        await db.update_user_weekly_summary(uid, enabled=True, day_of_week=0, hour=9, minute=0)
-        await db.save_user_llm_config(uid, _llm_cfg())
-        await db.save_oauth_tokens(
-            uid, access_token=f"a{uid}", refresh_token=f"r{uid}", expires_in_seconds=3600, scope="s"
-        )
+    await _seed_weekly_user(db, 100, is_admin=True)
+    await _seed_weekly_user(db, 201)
 
     async def fake_range(scoped_gh, **_kw):
         if scoped_gh.telegram_user_id == 100:
             raise GoogleHealthAuthError("session_expired")
         return SimpleNamespace()
-
-    async def fake_generate(deps, **_kw):
-        if deps.telegram_user_id == 202:
-            raise ModelUnavailableError("m", "503")
-        return f"Summary {deps.telegram_user_id}"
 
     async def fake_send(**kwargs):
         if kwargs["chat_id"] == 201:
@@ -262,41 +251,67 @@ async def test_weekly_summary_terminal_outcomes_and_active_retry_dedup(
         return SimpleNamespace(message_id=10)
 
     monkeypatch.setattr("app.telegram.features.coach.get_health_range_summary", fake_range)
-    monkeypatch.setattr("app.telegram.features.coach.generate_weekly_summary_text", fake_generate)
-
+    monkeypatch.setattr(
+        "app.telegram.features.coach.generate_weekly_summary_text",
+        AsyncMock(return_value="Summary 201"),
+    )
     bot = SimpleNamespace(
-        send_message=AsyncMock(side_effect=fake_send),
-        edit_message_text=AsyncMock(),
+        send_message=AsyncMock(side_effect=fake_send), edit_message_text=AsyncMock()
     )
-    job_queue = SimpleNamespace(
-        run_once=lambda *a, **kw: SimpleNamespace(schedule_removal=lambda: None)
-    )
-    i18n = I18nService(settings.i18n_locales_dir)
-    gh_client = GoogleHealthClient(settings, db)
-    rq = RetryQueueService(retry_delays=(60,))
-    ctx = SimpleNamespace(
+    ctx = make_context(
         bot=bot,
-        job_queue=job_queue,
-        bot_data={
-            "settings": settings,
-            "db": db,
-            "gh_client": gh_client,
-            "i18n": i18n,
-            "retry_queue": rq,
-        },
+        job_queue=SimpleNamespace(
+            run_once=lambda *a, **kw: SimpleNamespace(schedule_removal=lambda: None)
+        ),
+        settings=settings,
+        db=db,
+        gh_client=GoogleHealthClient(settings, db),
+        i18n=i18n,
+        retry_queue=RetryQueueService(retry_delays=(60,)),
     )
-
-    due_utc = datetime(2026, 12, 7, 9, 5, tzinfo=UTC)
-    await weekly_summary_dispatcher_job(ctx, now_utc=due_utc)
-
-    # 100 (auth error) and 201 (Forbidden) marked complete immediately
+    await weekly_summary_dispatcher_job(ctx, now_utc=datetime(2026, 12, 7, 9, 5, tzinfo=UTC))
     assert (await db.get_user(100)).last_weekly_summary_key == "2026-W50"
     assert (await db.get_user(201)).last_weekly_summary_key == "2026-W50"
-    # 202 (transient 503) stays unmarked while retry is active
+
+
+@pytest.mark.asyncio
+async def test_weekly_summary_waits_for_active_retry_and_marks_on_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    i18n: I18nService,
+) -> None:
+    """Transient 503 leaves week unmarked while retry is active; cancel fires on_terminal."""
+    settings = _weekly_settings(tmp_path)
+    db = await make_db(tmp_path, admin_id=None)
+    await _seed_weekly_user(db, 100, is_admin=True, enabled=False)
+    await _seed_weekly_user(db, 202)
+    monkeypatch.setattr(
+        "app.telegram.features.coach.get_health_range_summary",
+        AsyncMock(return_value=SimpleNamespace()),
+    )
+    monkeypatch.setattr(
+        "app.telegram.features.coach.generate_weekly_summary_text",
+        AsyncMock(side_effect=ModelUnavailableError("m", "503")),
+    )
+    rq = RetryQueueService(retry_delays=(60,))
+    ctx = make_context(
+        bot=SimpleNamespace(
+            send_message=AsyncMock(return_value=SimpleNamespace(message_id=10)),
+            edit_message_text=AsyncMock(),
+        ),
+        job_queue=SimpleNamespace(
+            run_once=lambda *a, **kw: SimpleNamespace(schedule_removal=lambda: None)
+        ),
+        settings=settings,
+        db=db,
+        gh_client=GoogleHealthClient(settings, db),
+        i18n=i18n,
+        retry_queue=rq,
+    )
+    await weekly_summary_dispatcher_job(ctx, now_utc=datetime(2026, 12, 7, 9, 5, tzinfo=UTC))
     assert (await db.get_user(202)).last_weekly_summary_key is None
     assert rq.active_count_for_user(202) == 1
 
-    # Cancelling the retry fires on_terminal -> marks week complete (no re-enqueue loop)
     task_id = next(iter(rq._tasks))
     assert await rq.cancel_task(task_id, 202)
     assert (await db.get_user(202)).last_weekly_summary_key == "2026-W50"

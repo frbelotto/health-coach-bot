@@ -56,23 +56,11 @@ def test_business_hours_and_next_window_calculation() -> None:
     assert not is_within_business_hours("Invalid/Timezone")
 
 
-@pytest.mark.asyncio
-async def test_manual_announce_business_hours_queue_cooldown_and_per_locale_translation(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    settings: Settings,
-    i18n: I18nService,
-    bot: RecordingBot,
-) -> None:
-    """Verify immediate send in 09:00-18:00, queueing off-hours, 1x translation, and 24h anti-spam."""
+async def _seed_announce_members(tmp_path: Path, ref_utc: datetime) -> Database:
     db = await make_db(tmp_path, with_llm=True)
     await db.update_user_locale(
         100, language_code="pt-BR", language_name="Português (Brasil)", iana_timezone="UTC"
     )
-
-    # 201: UTC (14:00 at ref_utc -> business hours!)
-    # 202: America/Los_Angeles (06:00 at ref_utc -> off-hours, queued for 09:00 PST = 17:00 UTC)
-    # 203: UTC, already announced 2 hours ago -> skipped by 24h anti-spam cooldown
     for uid, loc, name, tz_name in (
         (201, "pt-BR", "Português (Brasil)", "UTC"),
         (202, "es-ES", "Español", "America/Los_Angeles"),
@@ -83,10 +71,19 @@ async def test_manual_announce_business_hours_queue_cooldown_and_per_locale_tran
         await db.update_user_locale(
             uid, language_code=loc, language_name=name, iana_timezone=tz_name
         )
-
-    ref_utc = datetime(2026, 12, 14, 14, 0, tzinfo=UTC)
     await db.mark_user_announced(203, announced_at=ref_utc - timedelta(hours=2))
+    return db
 
+
+@pytest.mark.asyncio
+async def test_manual_announce_respects_business_hours_cooldown_and_translates_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    bot: RecordingBot,
+) -> None:
+    """Verify immediate send in 09:00-18:00, queueing off-hours, 1x translation, and 24h cooldown."""
+    ref_utc = datetime(2026, 12, 14, 14, 0, tzinfo=UTC)
+    db = await _seed_announce_members(tmp_path, ref_utc)
     translated_calls: list[str] = []
 
     async def fake_translate(_cfg, *, text: str, language_code: str, **_kwargs) -> str:
@@ -114,14 +111,45 @@ async def test_manual_announce_business_hours_queue_cooldown_and_per_locale_tran
     )
 
     assert sorted(translated_calls) == ["es-ES", "pt-BR"]
-    assert stats.sent == 1
-    assert stats.queued == 1
-    assert stats.skipped_cooldown == 1
+    assert (stats.sent, stats.queued, stats.skipped_cooldown) == (1, 1, 1)
     assert stats.translated_locales == ["pt-BR"]
     assert stats.fallback_locales == ["es-ES"]
     assert sent_payloads == [(201, "[pt-BR] New Coach styles are available!")]
 
-    # Re-running immediately must skip ALL 3 users (201 & 203 cooldown, 202 already queued)
+
+@pytest.mark.asyncio
+async def test_manual_announce_repeat_blocked_and_off_hours_dispatches_at_9am(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    settings: Settings,
+    i18n: I18nService,
+    bot: RecordingBot,
+) -> None:
+    """Repeat blast and preview are blocked by cooldown; queued row delivers at 09:00 local."""
+    ref_utc = datetime(2026, 12, 14, 14, 0, tzinfo=UTC)
+    db = await _seed_announce_members(tmp_path, ref_utc)
+    sent_payloads: list[tuple[int, str]] = []
+
+    async def fake_translate(_cfg, *, text: str, language_code: str, **_kwargs) -> str:
+        if language_code == "es-ES":
+            raise RuntimeError("transient error")
+        return f"[{language_code}] {text}"
+
+    async def fake_send(_bot, *, chat_id: int, text: str, **_kwargs) -> None:
+        sent_payloads.append((chat_id, text))
+
+    monkeypatch.setattr("app.telegram.messaging.send_message_safe", fake_send)
+    monkeypatch.setattr("app.telegram.announcements.asyncio.sleep", AsyncMock())
+
+    await broadcast_admin_announcement(
+        bot,
+        db,
+        admin_user_id=100,
+        raw_text="New Coach styles are available!",
+        bot_data={},
+        now_utc=ref_utc,
+        translator=fake_translate,
+    )
     stats_repeat = await broadcast_admin_announcement(
         bot,
         db,
@@ -134,7 +162,6 @@ async def test_manual_announce_business_hours_queue_cooldown_and_per_locale_tran
     assert stats_repeat.total_eligible == 0
     assert stats_repeat.skipped_cooldown == 3
 
-    # Preview also blocks sending when all recipients are in 24h cooldown
     ctx = make_context(bot=bot, settings=settings, db=db, i18n=i18n)
     preview_html, preview_kb = await build_announce_preview_and_keyboard(
         context=ctx,
@@ -146,7 +173,6 @@ async def test_manual_announce_business_hours_queue_cooldown_and_per_locale_tran
     assert "Anti-spam cooldown active" in preview_html
     assert preview_kb is None
 
-    # Before 09:00 PST (16:00 UTC = 08:00 PST), queued row for 202 is NOT sent yet
     sent_payloads.clear()
     await pending_announcement_dispatcher_job(
         ctx, now_utc=datetime(2026, 12, 14, 16, 0, tzinfo=UTC)
@@ -154,7 +180,6 @@ async def test_manual_announce_business_hours_queue_cooldown_and_per_locale_tran
     assert sent_payloads == []
     assert await db.count_pending_announcements() == 1
 
-    # At 09:00 PST (17:00 UTC), queued row for 202 IS delivered and deleted from SQLite
     await pending_announcement_dispatcher_job(
         ctx, now_utc=datetime(2026, 12, 14, 17, 0, tzinfo=UTC)
     )

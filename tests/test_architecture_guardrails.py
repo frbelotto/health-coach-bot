@@ -156,32 +156,49 @@ def test_six_layer_import_boundaries() -> None:
     assert not violations, "Six-layer import boundary violations:\n" + "\n".join(violations)
 
 
+def _has_private_segment(dotted: str) -> bool:
+    return any(
+        part.startswith("_") and not (part.startswith("__") and part.endswith("__"))
+        for part in dotted.split(".")
+    )
+
+
 def test_no_private_cross_module_imports() -> None:
-    """Forbid `from app.x import _y` across modules (allowing `app.i18n._common` inside `app.i18n.*`)."""
+    """Forbid importing private symbols or `_private` module segments across `app/`."""
     violations: list[str] = []
     for py_file in sorted(APP_ROOT.rglob("*.py")):
         mod = _module_name_for(py_file)
+        package_parts = mod.split(".")[:-1] if py_file.name != "__init__.py" else mod.split(".")
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
-            if not isinstance(node, ast.ImportFrom) or not node.module:
-                continue
-            if node.level > 0:
-                package_parts = (
-                    mod.split(".")[:-1] if py_file.name != "__init__.py" else mod.split(".")
-                )
-                base_parts = package_parts[: len(package_parts) - (node.level - 1)]
-                target = ".".join([*base_parts, node.module])
-            else:
-                target = node.module
-            if not _matches_prefix(target, "app"):
-                continue
-            if target == "app.i18n._common" and _matches_prefix(mod, "app.i18n"):
-                continue
-            for alias in node.names:
-                if alias.name.startswith("_") and not (
-                    alias.name.startswith("__") and alias.name.endswith("__")
-                ):
-                    violations.append(f"{mod}: from {target} import {alias.name}")
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if not _matches_prefix(alias.name, "app"):
+                        continue
+                    if alias.name == "app.i18n._common" and _matches_prefix(mod, "app.i18n"):
+                        continue
+                    if _has_private_segment(alias.name):
+                        violations.append(f"{mod}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    base_parts = package_parts[: len(package_parts) - (node.level - 1)]
+                    target = (
+                        ".".join([*base_parts, node.module])
+                        if node.module
+                        else ".".join(base_parts)
+                    )
+                elif node.module:
+                    target = node.module
+                else:
+                    continue
+                if not _matches_prefix(target, "app"):
+                    continue
+                if target == "app.i18n._common" and _matches_prefix(mod, "app.i18n"):
+                    continue
+                for alias in node.names:
+                    full_target = f"{target}.{alias.name}"
+                    if _has_private_segment(full_target):
+                        violations.append(f"{mod}: from {target} import {alias.name}")
     assert not violations, "Private cross-module imports found:\n" + "\n".join(violations)
 
 

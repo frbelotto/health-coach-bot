@@ -318,17 +318,15 @@ async def test_existing_member_does_not_burn_unused_invite(tmp_path: Path) -> No
 # ------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_cascade_purge_and_cross_tenant_idor_protection(tmp_path: Path) -> None:
+async def _seed_two_tenants_with_data(
+    tmp_path: Path,
+) -> tuple[Settings, Database, int, int, int]:
     settings = make_test_settings(tmp_path)
     db = await make_db(tmp_path, admin_id=100, db_path=settings.database_path)
-
     t_a, _ = await db.create_invite_token(created_by=100)
     t_b, _ = await db.create_invite_token(created_by=100)
     await db.redeem_invite_token(t_a, telegram_user_id=201)
     await db.redeem_invite_token(t_b, telegram_user_id=202)
-
-    # Populate data for both User A (201) and User B (202)
     draft_a = await db.create_meal_draft(
         telegram_user_id=201,
         chat_id=201,
@@ -361,8 +359,12 @@ async def test_cascade_purge_and_cross_tenant_idor_protection(tmp_path: Path) ->
     await db.upsert_user_profile(202, goal="Goal B")
     await db.save_coach_messages_json(201, '[{"msg": "A"}]')
     await db.save_coach_messages_json(202, '[{"msg": "B"}]')
+    return settings, db, draft_a.id, draft_b.id, entry_a.id
 
-    # Cross-user callback IDOR: User B tries toggle/save/cancel/undo against User A's resources
+
+@pytest.mark.asyncio
+async def test_cross_tenant_callback_idor_blocks_mutation(tmp_path: Path) -> None:
+    settings, db, draft_a_id, _draft_b_id, entry_a_id = await _seed_two_tenants_with_data(tmp_path)
     i18n = I18nService(settings.i18n_locales_dir)
     gh_mock = SimpleNamespace(
         create_nutrition_log=AsyncMock(),
@@ -371,37 +373,39 @@ async def test_cascade_purge_and_cross_tenant_idor_protection(tmp_path: Path) ->
     )
     idor_ctx = make_context(settings=settings, db=db, gh_client=gh_mock, i18n=i18n)
     for cb_data in (
-        f"toggle:{draft_a.id}",
-        f"save:{draft_a.id}",
-        f"cancel:{draft_a.id}",
-        f"undo:{entry_a.id}",
+        f"toggle:{draft_a_id}",
+        f"save:{draft_a_id}",
+        f"cancel:{draft_a_id}",
+        f"undo:{entry_a_id}",
     ):
         await handle_callback_query(make_callback_update(cb_data, user_id=202), idor_ctx)
 
     gh_mock.create_nutrition_log.assert_not_awaited()
     gh_mock.create_hydration_log.assert_not_awaited()
     gh_mock.batch_delete.assert_not_awaited()
-    draft_a_after = await db.get_meal_draft(draft_a.id)
+    draft_a_after = await db.get_meal_draft(draft_a_id)
     assert draft_a_after is not None
     assert draft_a_after.status == "active"
     assert draft_a_after.granularity_mode == "separated"
-    entry_a_after = await db.get_logged_entry(entry_a.id)
-    assert entry_a_after is not None
+    assert await db.get_logged_entry(entry_a_id) is not None
 
-    # Purge User A and verify User B's rows remain completely intact
-    deleted = await db.delete_user_completely(201)
-    assert deleted is True
+
+@pytest.mark.asyncio
+async def test_cascade_purge_removes_only_target_tenant_and_blocks_gate(tmp_path: Path) -> None:
+    settings, db, draft_a_id, draft_b_id, _entry_a_id = await _seed_two_tenants_with_data(tmp_path)
+    i18n = I18nService(settings.i18n_locales_dir)
+
+    assert await db.delete_user_completely(201) is True
     assert await db.get_user(201) is None
-    assert await db.get_meal_draft(draft_a.id) is None
+    assert await db.get_meal_draft(draft_a_id) is None
     assert await db.get_user_profile(201) is None
     assert await db.get_coach_messages_json(201) is None
 
     assert await db.get_user(202) is not None
-    assert await db.get_meal_draft(draft_b.id) is not None
+    assert await db.get_meal_draft(draft_b_id) is not None
     assert (await db.get_user_profile(202)).goal == "Goal B"  # type: ignore[union-attr]
     assert await db.get_coach_messages_json(202) == '[{"msg": "B"}]'
 
-    # Revoked User A is rejected even at group -1 gate
     blocked_reply = AsyncMock()
     with pytest.raises(ApplicationHandlerStop):
         await handle_onboarding_message(

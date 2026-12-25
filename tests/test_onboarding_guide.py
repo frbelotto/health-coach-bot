@@ -60,10 +60,7 @@ async def test_english_invite_guide_is_valid_html_escapes_url_and_leaks_no_admin
         assert forbidden not in rendered.html
 
 
-@pytest.mark.asyncio
-async def test_lazy_non_english_translation_lock_disk_cache_and_hash_invalidation(
-    tmp_path: Path,
-) -> None:
+def _make_guide_template_and_translator(tmp_path: Path):
     locales_dir = tmp_path / "locales"
     template_path = tmp_path / "invite_guide.html"
     base_html = (
@@ -73,8 +70,7 @@ async def test_lazy_non_english_translation_lock_disk_cache_and_hash_invalidatio
         "Undo {undo_retention_days}d."
     )
     template_path.write_text(base_html, encoding="utf-8")
-
-    call_count = 0
+    calls = {"count": 0}
 
     async def _translate(
         llm_config,
@@ -83,13 +79,22 @@ async def test_lazy_non_english_translation_lock_disk_cache_and_hash_invalidatio
         language_name: str,
         template: str,
     ) -> str:
-        nonlocal call_count
-        call_count += 1
+        calls["count"] += 1
         await asyncio.sleep(0.02)
         return template.replace("Welcome!", f"[{language_code}] Bem-vindo!").replace(
             "Open", "Abrir"
         )
 
+    return locales_dir, template_path, base_html, calls, _translate
+
+
+@pytest.mark.asyncio
+async def test_lazy_non_english_translation_deduplicates_concurrent_calls_and_caches(
+    tmp_path: Path,
+) -> None:
+    locales_dir, template_path, _base_html, calls, _translate = _make_guide_template_and_translator(
+        tmp_path
+    )
     service = InviteGuideService(locales_dir, template_path=template_path)
     results = await asyncio.gather(
         service.render_invite_guide(
@@ -112,22 +117,18 @@ async def test_lazy_non_english_translation_lock_disk_cache_and_hash_invalidatio
         ),
     )
 
-    assert call_count == 1
-    assert not results[0].is_fallback_english
-    assert results[0].fallback_reason is None
+    assert calls["count"] == 1
+    assert not results[0].is_fallback_english and results[0].fallback_reason is None
     assert "[pt-BR] Bem-vindo!" in results[0].html
-    assert "inv_1" in results[0].html
-    assert "inv_2" in results[1].html
+    assert "inv_1" in results[0].html and "inv_2" in results[1].html
 
     cache_file = locales_dir / "pt-BR" / "invite_guide.json"
     assert cache_file.is_file()
-    stored = json.loads(cache_file.read_text(encoding="utf-8"))
-    assert stored["locale"] == "pt-BR"
+    assert json.loads(cache_file.read_text(encoding="utf-8"))["locale"] == "pt-BR"
 
-    # Fresh service instance reuses disk cache with 0 LLM calls
-    service_restarted = InviteGuideService(locales_dir, template_path=template_path)
-    assert service_restarted.has_cached_guide("pt-BR")
-    cached_msg = await service_restarted.render_invite_guide(
+    restarted = InviteGuideService(locales_dir, template_path=template_path)
+    assert restarted.has_cached_guide("pt-BR")
+    cached_msg = await restarted.render_invite_guide(
         locale="pt-BR",
         invite_url="https://t.me/bot?start=inv_3",
         invite_ttl_days=7,
@@ -135,16 +136,33 @@ async def test_lazy_non_english_translation_lock_disk_cache_and_hash_invalidatio
         llm_config=TEST_LLM_CONFIG,
         translator=_translate,
     )
-    assert call_count == 1
-    assert not cached_msg.is_fallback_english
-    assert "[pt-BR] Bem-vindo!" in cached_msg.html
-    assert "inv_3" in cached_msg.html
+    assert calls["count"] == 1 and not cached_msg.is_fallback_english
+    assert "[pt-BR] Bem-vindo!" in cached_msg.html and "inv_3" in cached_msg.html
 
-    # Editing base template invalidates source_hash and triggers 1 re-translation
+
+@pytest.mark.asyncio
+async def test_lazy_non_english_translation_invalidates_cache_on_template_hash_change(
+    tmp_path: Path,
+) -> None:
+    locales_dir, template_path, base_html, calls, _translate = _make_guide_template_and_translator(
+        tmp_path
+    )
+    service = InviteGuideService(locales_dir, template_path=template_path)
+    await service.render_invite_guide(
+        locale="pt-BR",
+        language_name="Português (Brasil)",
+        invite_url="https://t.me/bot?start=inv_1",
+        invite_ttl_days=7,
+        undo_retention_days=7,
+        llm_config=TEST_LLM_CONFIG,
+        translator=_translate,
+    )
+    assert calls["count"] == 1
+
     template_path.write_text(base_html + "\n<b>Updated</b>", encoding="utf-8")
-    service_updated = InviteGuideService(locales_dir, template_path=template_path)
-    assert not service_updated.has_cached_guide("pt-BR")
-    updated_msg = await service_updated.render_invite_guide(
+    updated = InviteGuideService(locales_dir, template_path=template_path)
+    assert not updated.has_cached_guide("pt-BR")
+    updated_msg = await updated.render_invite_guide(
         locale="pt-BR",
         invite_url="https://t.me/bot?start=inv_4",
         invite_ttl_days=7,
@@ -152,7 +170,7 @@ async def test_lazy_non_english_translation_lock_disk_cache_and_hash_invalidatio
         llm_config=TEST_LLM_CONFIG,
         translator=_translate,
     )
-    assert call_count == 2
+    assert calls["count"] == 2
     assert not updated_msg.is_fallback_english
     assert "<b>Updated</b>" in updated_msg.html
 

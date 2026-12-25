@@ -385,29 +385,20 @@ async def test_quota_manual_retry_callback_and_exhaustion(
 
 
 @pytest.mark.asyncio
-async def test_multi_user_limits_deduplication_ttl_and_cancel_all(
+async def test_retry_queue_deduplicates_per_user_summary_command(
     monkeypatch: pytest.MonkeyPatch,
     env_bundle: SimpleNamespace,
 ) -> None:
-    """Verify per-user command deduplication, cap eviction, 24h TTL purge, and cancel_all_for_user."""
+    """Repeating /summary while queued deduplicates and shows already_queued."""
     sample_weekly = WeeklyHealthSummary(start_date=date(2026, 12, 1), end_date=date(2026, 12, 7))
     monkeypatch.setattr(
         "app.telegram.features.coach.get_health_range_summary",
         AsyncMock(return_value=sample_weekly),
     )
     monkeypatch.setattr(
-        "app.telegram.features.coach.get_health_range_summary",
-        AsyncMock(return_value=sample_weekly),
-    )
-    monkeypatch.setattr(
         "app.telegram.features.coach.generate_weekly_summary_text",
         AsyncMock(side_effect=ModelUnavailableError("m", "503")),
     )
-    monkeypatch.setattr(
-        "app.telegram.features.coach.generate_weekly_summary_text",
-        AsyncMock(side_effect=ModelUnavailableError("m", "503")),
-    )
-
     await cmd_summary(_text_update("/summary", message_id=1), env_bundle.ctx)
     await cmd_summary(_text_update("/summary", message_id=2), env_bundle.ctx)
     assert env_bundle.retry_queue.active_count_for_user(555) == 1
@@ -415,6 +406,18 @@ async def test_multi_user_limits_deduplication_ttl_and_cancel_all(
         "ai_retry.already_queued"
     )
 
+
+async def _fill_five_tasks(monkeypatch: pytest.MonkeyPatch, env_bundle: SimpleNamespace) -> None:
+    sample_weekly = WeeklyHealthSummary(start_date=date(2026, 12, 1), end_date=date(2026, 12, 7))
+    monkeypatch.setattr(
+        "app.telegram.features.coach.get_health_range_summary",
+        AsyncMock(return_value=sample_weekly),
+    )
+    monkeypatch.setattr(
+        "app.telegram.features.coach.generate_weekly_summary_text",
+        AsyncMock(side_effect=ModelUnavailableError("m", "503")),
+    )
+    await cmd_summary(_text_update("/summary", message_id=1), env_bundle.ctx)
     await env_bundle.db.update_user_locale(
         555, language_code="en-US", language_name="English", iana_timezone="UTC"
     )
@@ -429,32 +432,33 @@ async def test_multi_user_limits_deduplication_ttl_and_cancel_all(
         555, enabled=True, day_of_week=6, hour=20, minute=0
     )
     await weekly_summary_dispatcher_job(
-        env_bundle.ctx,
-        now_utc=datetime(2026, 12, 6, 20, 5, tzinfo=UTC),
+        env_bundle.ctx, now_utc=datetime(2026, 12, 6, 20, 5, tzinfo=UTC)
     )
-    await env_bundle.retry_queue.run_with_retry(
-        operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
-        bot=env_bundle.bot,
-        job_queue=env_bundle.job_queue,
-        i18n=env_bundle.i18n,
-        telegram_user_id=555,
-        chat_id=555,
-        task_label="extra_auto",
-    )
-
-    for idx in range(2):
+    for label, exc in (
+        ("extra_auto", ModelUnavailableError("m", "503")),
+        ("manual_0", ModelQuotaExceededError("m", "quota")),
+        ("manual_1", ModelQuotaExceededError("m", "quota")),
+    ):
         await env_bundle.retry_queue.run_with_retry(
-            operation=AsyncMock(side_effect=ModelQuotaExceededError("m", "quota")),
+            operation=AsyncMock(side_effect=exc),
             bot=env_bundle.bot,
             job_queue=env_bundle.job_queue,
             i18n=env_bundle.i18n,
             telegram_user_id=555,
             chat_id=555,
-            task_label=f"manual_{idx}",
+            task_label=label,
         )
+
+
+@pytest.mark.asyncio
+async def test_retry_queue_evicts_oldest_manual_ttl_purges_and_cancels_all_for_user(
+    monkeypatch: pytest.MonkeyPatch,
+    env_bundle: SimpleNamespace,
+) -> None:
+    """Verify cap eviction of oldest AWAITING_MANUAL, 24h TTL purge, and cancel_all_for_user."""
+    await _fill_five_tasks(monkeypatch, env_bundle)
     assert env_bundle.retry_queue.active_count_for_user(555) == 5
 
-    # 6th task evicts oldest AWAITING_MANUAL rather than rejecting
     await env_bundle.retry_queue.run_with_retry(
         operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
         bot=env_bundle.bot,
@@ -717,7 +721,6 @@ async def test_execute_task_acquires_user_lock_before_semaphore(
     import asyncio
 
     rq = RetryQueueService(max_concurrency=3, retry_delays=(60,))
-    user_a_ids: list[str] = []
     for idx in range(3):
         await rq.run_with_retry(
             operation=AsyncMock(side_effect=ModelUnavailableError("m", "503")),
@@ -728,7 +731,7 @@ async def test_execute_task_acquires_user_lock_before_semaphore(
             chat_id=100,
             task_label=f"user_a_{idx}",
         )
-        user_a_ids = [t.task_id for t in rq._tasks.values() if t.telegram_user_id == 100]
+    user_a_ids = [t.task_id for t in rq._tasks.values() if t.telegram_user_id == 100]
 
     b_done = asyncio.Event()
 
@@ -929,6 +932,7 @@ async def test_handle_retry_exception_scheduler_error_falls_back_to_manual(
         )
     assert task.status == RetryTaskStatus.AWAITING_MANUAL
     assert env_bundle.bot.edited_messages[-1]["text"] == expected_manual
+    assert any("Failed to schedule auto-retry" in rec.message for rec in caplog.records)
     assert not any("Next in " in rec.message for rec in caplog.records)
 
     caplog.clear()
@@ -942,6 +946,7 @@ async def test_handle_retry_exception_scheduler_error_falls_back_to_manual(
         )
     assert task.status == RetryTaskStatus.AWAITING_MANUAL
     assert env_bundle.bot.edited_messages[-1]["text"] == expected_manual
+    assert any("Failed to schedule auto-retry" in rec.message for rec in caplog.records)
     assert not any("re-entered auto-retry" in rec.message for rec in caplog.records)
 
 

@@ -44,23 +44,14 @@ def _load_sanitizer_module() -> Any:
     return module
 
 
-@pytest.mark.asyncio
-async def test_sanitize_staging_database_keeps_only_admin_settings_and_scrubs_deleted_ciphertexts(
-    tmp_path: Path,
-) -> None:
-    """Sanitization retains only admin account/settings, empties volatile tables, and scrubs bytes."""
-    sanitizer = _load_sanitizer_module()
-    db_path = tmp_path / "health_coach.db"
+async def _seed_prod_like_database(db_path: Path) -> tuple[int, int, list[str]]:
     db = Database(db_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
 
-    admin_id = 100
-    member_id = 200
+    admin_id, member_id = 100, 200
     member_llm = UserLLMConfig.from_preset(
-        AllowedProvider.OPENAI,
-        "sk-test-member-secret-key-0987654321",
+        AllowedProvider.OPENAI, "sk-test-member-secret-key-0987654321"
     )
-
     await db.ensure_admin_user(admin_id, username="admin_user", display_name="Admin User")
     await db.update_user_weekly_summary(admin_id, enabled=True, day_of_week=6, hour=19, minute=30)
     await db.save_user_llm_config(admin_id, TEST_LLM_CONFIG)
@@ -134,40 +125,33 @@ async def test_sanitize_staging_database_keeps_only_admin_settings_and_scrubs_de
         )
         await db.save_coach_messages_json(uid, f'[{{"role": "user", "content": "{label} chat"}}]')
 
-    # Record distinct member Fernet ciphertexts before sanitization to verify VACUUM scrubbing.
     with contextlib.closing(sqlite3.connect(db_path)) as conn:
         member_ciphertexts = [
             str(
                 conn.execute(
-                    "SELECT username FROM users WHERE telegram_user_id = ?",
-                    (member_id,),
+                    f"SELECT {col} FROM {tbl} WHERE telegram_user_id = ?", (member_id,)
                 ).fetchone()[0]
-            ),
-            str(
-                conn.execute(
-                    "SELECT refresh_token FROM oauth_tokens WHERE telegram_user_id = ?",
-                    (member_id,),
-                ).fetchone()[0]
-            ),
-            str(
-                conn.execute(
-                    "SELECT api_key_encrypted FROM user_llm_config WHERE telegram_user_id = ?",
-                    (member_id,),
-                ).fetchone()[0]
-            ),
-            str(
-                conn.execute(
-                    "SELECT goal FROM user_profile WHERE telegram_user_id = ?",
-                    (member_id,),
-                ).fetchone()[0]
-            ),
+            )
+            for tbl, col in (
+                ("users", "username"),
+                ("oauth_tokens", "refresh_token"),
+                ("user_llm_config", "api_key_encrypted"),
+                ("user_profile", "goal"),
+            )
         ]
     assert all(token.startswith("fernet:") for token in member_ciphertexts)
+    return admin_id, member_id, member_ciphertexts
+
+
+@pytest.mark.asyncio
+async def test_sanitize_staging_database_keeps_only_admin_settings(tmp_path: Path) -> None:
+    """Sanitization retains only the admin account/settings and deletes non-admin records."""
+    sanitizer = _load_sanitizer_module()
+    db_path = tmp_path / "health_coach.db"
+    admin_id, member_id, _ciphertexts = await _seed_prod_like_database(db_path)
 
     result = sanitizer.sanitize_staging_database(db_path, admin_telegram_user_id=admin_id)
     assert result.deleted_users == 1
-    for table in _PURGE_TABLES:
-        assert result.purged_rows[table] >= 1
 
     reopened = Database(db_path, encryption_key=TEST_FERNET_KEY)
     users = await reopened.list_users()
@@ -178,22 +162,31 @@ async def test_sanitize_staging_database_keeps_only_admin_settings_and_scrubs_de
     admin_llm = await reopened.get_user_llm_config(admin_id)
     assert admin_llm is not None
     assert admin_llm.api_key.get_secret_value() == TEST_LLM_CONFIG.api_key.get_secret_value()
-
     admin_oauth = await reopened.get_oauth_tokens(admin_id)
-    assert admin_oauth is not None
-    assert admin_oauth.refresh_token == "admin-refresh-token"
-
+    assert admin_oauth is not None and admin_oauth.refresh_token == "admin-refresh-token"
     admin_profile = await reopened.get_user_profile(admin_id)
-    assert admin_profile is not None
-    assert admin_profile.goal == "Lean bulk"
+    assert admin_profile is not None and admin_profile.goal == "Lean bulk"
 
     assert await reopened.get_user(member_id) is None
     assert await reopened.get_user_llm_config(member_id) is None
     assert await reopened.get_oauth_tokens(member_id) is None
 
+
+@pytest.mark.asyncio
+async def test_sanitize_staging_database_purges_volatile_tables_and_scrubs_ciphertexts(
+    tmp_path: Path,
+) -> None:
+    """Sanitization empties all volatile tables and VACUUM-scrubs deleted Fernet ciphertexts."""
+    sanitizer = _load_sanitizer_module()
+    db_path = tmp_path / "health_coach.db"
+    admin_id, _member_id, member_ciphertexts = await _seed_prod_like_database(db_path)
+
+    result = sanitizer.sanitize_staging_database(db_path, admin_telegram_user_id=admin_id)
+    for table in _PURGE_TABLES:
+        assert result.purged_rows[table] >= 1
+
     with contextlib.closing(sqlite3.connect(db_path)) as conn:
-        user_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        assert user_count == 1
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1
         for table in _PURGE_TABLES:
             assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
 
