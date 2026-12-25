@@ -76,14 +76,15 @@ async def handle_onboarding_callback(update: Update, context: ContextTypes.DEFAU
         await handle_llm_callback(update, context, active_user=user)
         raise ApplicationHandlerStop
 
-    if not user.language_code or not user.iana_timezone:
-        if query.data not in _STEP2_CALLBACK_ACTIONS:
-            await answer_callback_safe(
-                query,
-                "Please finish setup first (/llm, then your language & timezone).",
-                show_alert=True,
-            )
-            raise ApplicationHandlerStop
+    if (
+        not user.language_code or not user.iana_timezone
+    ) and query.data not in _STEP2_CALLBACK_ACTIONS:
+        await answer_callback_safe(
+            query,
+            "Please finish setup first (/llm, then your language & timezone).",
+            show_alert=True,
+        )
+        raise ApplicationHandlerStop
 
     if not query.data.startswith("onb:"):
         await resolve_user_i18n(context, user, update=update)

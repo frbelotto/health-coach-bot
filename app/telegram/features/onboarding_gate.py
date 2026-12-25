@@ -211,9 +211,10 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
         await update.message.reply_text("❌ AI provider setup cancelled. Run /llm anytime.")
         raise ApplicationHandlerStop
 
-    if has_active_llm_setup_state(context.bot_data, uid):
-        if await handle_llm_text_input(update, context):
-            raise ApplicationHandlerStop
+    if has_active_llm_setup_state(context.bot_data, uid) and await handle_llm_text_input(
+        update, context
+    ):
+        raise ApplicationHandlerStop
 
     existing_state = peek_onboarding_state(context.bot_data, uid)
     needs_initial = not user.language_code or not user.iana_timezone

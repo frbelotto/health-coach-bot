@@ -258,7 +258,7 @@ async def test_run_raises_runtime_error_when_updater_is_none(
         main_module, "build_telegram_application", lambda *_args, **_kwargs: fake_app
     )
 
-    with pytest.raises(RuntimeError, match="Telegram updater is not initialized."):
+    with pytest.raises(RuntimeError, match=r"Telegram updater is not initialized\."):
         await main_module.run()
 
     fake_app.__aenter__.assert_not_called()

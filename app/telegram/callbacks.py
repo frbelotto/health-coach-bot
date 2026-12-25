@@ -32,9 +32,7 @@ def _needs_user_lock(action: str, target: str) -> bool:
         return True
     if action == "deldata" and target == "confirm":
         return True
-    if action == "prof":
-        return True
-    return False
+    return action == "prof"
 
 
 async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

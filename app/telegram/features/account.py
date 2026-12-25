@@ -43,9 +43,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
     raw_token = extract_invite_token(context.args)
-    if raw_token is not None:
-        if await handle_invite_redemption(update, context, raw_token):
-            return
+    if raw_token is not None and await handle_invite_redemption(update, context, raw_token):
+        return
     auth = await get_authorized_and_i18n(update, context)
     if auth is None:
         return

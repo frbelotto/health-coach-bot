@@ -18,7 +18,7 @@ from app.telegram.chunking import (
 logger = logging.getLogger(__name__)
 
 
-def parse_retry_after_seconds(retry_after: timedelta | float | int) -> float:
+def parse_retry_after_seconds(retry_after: timedelta | float) -> float:
     """Normalize Telegram ``RetryAfter.retry_after`` (``timedelta`` or number) to seconds."""
     if isinstance(retry_after, timedelta):
         return retry_after.total_seconds()

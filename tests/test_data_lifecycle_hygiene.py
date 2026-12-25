@@ -327,7 +327,7 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
     await db.save_oauth_state("state-valid", 100, ttl_minutes=15)
     await db.save_oauth_state("state-expired", 100, ttl_minutes=15)
 
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         await conn.execute(
             "UPDATE logged_entries SET created_at = ? WHERE id = ?",
             ((now - timedelta(days=2)).isoformat(), e_fresh.id),
@@ -360,7 +360,7 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
 
     # Protect d_prot via RetryQueueService
     retry_queue = RetryQueueService()
-    retry_queue._tasks["t-prot"] = RetryTask(  # noqa: SLF001
+    retry_queue._tasks["t-prot"] = RetryTask(
         task_id="t-prot",
         telegram_user_id=100,
         chat_id=100,
@@ -397,7 +397,7 @@ async def test_periodic_cleanup_purges_drafts_logged_entries_invites_and_oauth_s
     assert await db.get_logged_entry(e_old.id) is None
 
     # Invite tokens, OAuth states & schema assertions
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         logged_cols = {
             str(r["name"])
             for r in await (await conn.execute("PRAGMA table_info(logged_entries)")).fetchall()
@@ -629,7 +629,7 @@ async def test_cleanup_stats_counts_deleted_pending_announcements(tmp_path: Path
     now = datetime.now(UTC)
     stale_ts = (now - timedelta(days=8)).isoformat()
     fresh_ts = (now - timedelta(days=1)).isoformat()
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         await conn.execute(
             """
             INSERT INTO pending_announcements (telegram_user_id, message_text, deliver_after, created_at)

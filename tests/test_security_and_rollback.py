@@ -81,7 +81,7 @@ async def test_expire_deletes_expired_draft_and_history(tmp_path: Path) -> None:
         ttl_minutes=30,
     )
 
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         past = (datetime.now(UTC) - timedelta(minutes=45)).isoformat()
         await conn.execute("UPDATE meal_drafts SET expires_at = ? WHERE id = ?", (past, draft.id))
         await conn.commit()

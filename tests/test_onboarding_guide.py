@@ -195,7 +195,7 @@ async def test_lazy_translation_falls_back_to_english_on_missing_key_error_or_in
     for bad_output in (
         "<b>unclosed {invite_url} {invite_ttl_days} {undo_retention_days}",
         "<b>Hola</b> {invite_ttl_days} {undo_retention_days}",
-        service._base_template + ("x" * 3500),  # noqa: SLF001
+        service._base_template + ("x" * 3500),
     ):
         bad_translator = AsyncMock(return_value=bad_output)
         fallback = await service.render_invite_guide(

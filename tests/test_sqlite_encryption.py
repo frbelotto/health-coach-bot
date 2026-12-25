@@ -133,7 +133,7 @@ async def test_raw_sqlite_and_disk_bytes_contain_zero_plaintext_pii_or_health_da
     )
     await db.save_oauth_state(oauth_state, 200, ttl_minutes=15)
 
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         secure_del_row = await (await conn.execute("PRAGMA secure_delete;")).fetchone()
         assert secure_del_row is not None
         assert int(secure_del_row[0]) == 1
@@ -258,7 +258,7 @@ async def test_oauth_state_sha256_single_use_and_ttl(tmp_path: Path) -> None:
 
     # Expired state is rejected
     await db.save_oauth_state("state-expired", 100, ttl_minutes=15)
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         await conn.execute(
             "UPDATE oauth_states SET expires_at = ? WHERE state = ?",
             (
@@ -280,7 +280,7 @@ async def test_init_idempotency_preserves_existing_ciphertexts(tmp_path: Path) -
     await db.upsert_user_profile(100, goal="Stay healthy")
     await db.save_coach_messages_json(100, '[{"role": "user", "text": "hi"}]')
 
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         u_before = await (
             await conn.execute(
                 "SELECT username, display_name FROM users WHERE telegram_user_id = 100"
@@ -297,7 +297,7 @@ async def test_init_idempotency_preserves_existing_ciphertexts(tmp_path: Path) -
 
     await db.init()
 
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         u_after = await (
             await conn.execute(
                 "SELECT username, display_name FROM users WHERE telegram_user_id = 100"
@@ -365,7 +365,7 @@ async def test_touch_user_identity_and_ensure_admin_user_stability(tmp_path: Pat
     await db.init()
 
     await db.ensure_admin_user(100, username="boss", display_name="Boss")
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         before = await (
             await conn.execute(
                 "SELECT username, display_name, updated_at FROM users WHERE telegram_user_id = 100"
@@ -373,7 +373,7 @@ async def test_touch_user_identity_and_ensure_admin_user_stability(tmp_path: Pat
         ).fetchone()
 
     await db.touch_user_identity(100, username="boss", display_name="Boss")
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         after_same = await (
             await conn.execute(
                 "SELECT username, display_name, updated_at FROM users WHERE telegram_user_id = 100"
@@ -721,5 +721,5 @@ async def test_decrypt_fails_closed_on_unencrypted_value_without_leaking(tmp_pat
     """_decrypt must raise RuntimeError on non-empty unencrypted values without leaking them."""
     db = Database(tmp_path / "fail_closed.db", encryption_key=TEST_FERNET_KEY)
     with pytest.raises(RuntimeError) as exc_info:
-        db._decrypt("secret-plaintext-token")  # noqa: SLF001
+        db._decrypt("secret-plaintext-token")
     assert "secret-plaintext-token" not in str(exc_info.value)

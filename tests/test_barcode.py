@@ -4,7 +4,7 @@ import io
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Self
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
@@ -674,7 +674,7 @@ def test_analyzer_prompt_includes_nutrition_label_and_reference_rules() -> None:
 def test_telegram_html_validation_and_catalog_fallback(tmp_path: Path) -> None:
     """Validate all base HTML templates and verify malformed LLM HTML falls back to English."""
     i18n = I18nService(tmp_path / "locales")
-    for key, base_text in i18n._base_messages.items():  # noqa: SLF001
+    for key, base_text in i18n._base_messages.items():
         assert _is_valid_telegram_html(base_text), f"Base template {key} has invalid Telegram HTML"
 
     assert _is_valid_telegram_html("<a href='https://example.com'>Link</a>") is True
@@ -685,9 +685,9 @@ def test_telegram_html_validation_and_catalog_fallback(tmp_path: Path) -> None:
     assert _is_valid_telegram_html("x < y <b>ok</b>") is False
 
     base_catalog = {
-        "barcode.not_found": i18n._base_messages["barcode.not_found"],  # noqa: SLF001
-        "auth.instructions": i18n._base_messages["auth.instructions"],  # noqa: SLF001
-        "auth.privacy_notice": i18n._base_messages["auth.privacy_notice"],  # noqa: SLF001
+        "barcode.not_found": i18n._base_messages["barcode.not_found"],
+        "auth.instructions": i18n._base_messages["auth.instructions"],
+        "auth.privacy_notice": i18n._base_messages["auth.privacy_notice"],
     }
     corrupted_translated = {
         "barcode.not_found": (
@@ -703,7 +703,7 @@ def test_telegram_html_validation_and_catalog_fallback(tmp_path: Path) -> None:
     assert validated["auth.privacy_notice"] == "🛡️ <b>Privacidade</b>: Seus dados ficam isolados."
 
     broken_href_catalog = {
-        "auth.instructions": i18n._base_messages["auth.instructions"],  # noqa: SLF001
+        "auth.instructions": i18n._base_messages["auth.instructions"],
     }
     broken_href_translated = {
         "auth.instructions": (
@@ -795,9 +795,9 @@ async def test_localized_barcode_pt_br_replies_and_found_preview(
     await db.save_user_llm_config(555, TEST_LLM_CONFIG)
     i18n = I18nService(settings.i18n_locales_dir)
 
-    pt_buttons = {k: f"[pt-BR] {v}" for k, v in i18n._base_buttons.items()}  # noqa: SLF001
-    pt_commands = {k: f"[pt-BR] {v}" for k, v in i18n._base_commands.items()}  # noqa: SLF001
-    pt_messages = {k: f"[pt-BR] {v}" for k, v in i18n._base_messages.items()}  # noqa: SLF001
+    pt_buttons = {k: f"[pt-BR] {v}" for k, v in i18n._base_buttons.items()}
+    pt_commands = {k: f"[pt-BR] {v}" for k, v in i18n._base_commands.items()}
+    pt_messages = {k: f"[pt-BR] {v}" for k, v in i18n._base_messages.items()}
     pt_messages.update(
         {
             "barcode.link_open_product": "Abrir página do produto",
@@ -1051,7 +1051,7 @@ async def test_barcode_photo_forwards_shared_off_http_client_and_main_closes_it(
             self.start = AsyncMock()
             self.stop = AsyncMock()
 
-        async def __aenter__(self) -> _FakeApp:
+        async def __aenter__(self) -> Self:
             return self
 
         async def __aexit__(self, *_exc: object) -> None:
@@ -1152,7 +1152,7 @@ async def test_main_run_closes_clients_on_early_startup_failure_and_gh_close_err
         lambda *_a, **_kw: SimpleNamespace(updater=None),
     )
 
-    with pytest.raises(RuntimeError, match="Telegram updater is not initialized."):
+    with pytest.raises(RuntimeError, match=r"Telegram updater is not initialized\."):
         await main_module.run()
 
     assert len(created_clients) == 2

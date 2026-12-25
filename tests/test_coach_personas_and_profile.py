@@ -204,9 +204,9 @@ async def test_i18n_template_hash_invalidation_and_multi_user_command_sync(
     i18n = I18nService(locales_dir)
 
     pt_catalogs = (
-        {k: f"[pt-BR] {v}" for k, v in i18n._base_buttons.items()},  # noqa: SLF001
-        {k: f"[pt-BR] {v}" for k, v in i18n._base_commands.items()},  # noqa: SLF001
-        {k: f"[pt-BR] {v}" for k, v in i18n._base_messages.items()},  # noqa: SLF001
+        {k: f"[pt-BR] {v}" for k, v in i18n._base_buttons.items()},
+        {k: f"[pt-BR] {v}" for k, v in i18n._base_commands.items()},
+        {k: f"[pt-BR] {v}" for k, v in i18n._base_messages.items()},
     )
     translator = AsyncMock(return_value=pt_catalogs)
     await i18n.ensure_locale(

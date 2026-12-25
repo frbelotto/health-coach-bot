@@ -261,7 +261,7 @@ async def test_expired_invite_cannot_be_redeemed(tmp_path: Path) -> None:
     raw_token, inv = await db.create_invite_token(created_by=100, ttl_days=7)
 
     past = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         await conn.execute(
             "UPDATE invite_tokens SET expires_at = ? WHERE token_hash = ?",
             (past, inv.token_hash),

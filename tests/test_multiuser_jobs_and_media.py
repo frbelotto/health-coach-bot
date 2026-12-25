@@ -168,7 +168,7 @@ async def test_oauth_expiry_alert_flag_controls_registration_and_execution(tmp_p
         100, access_token="a", refresh_token="r", expires_in_seconds=3600, scope="s"
     )
     six_days_ago = (datetime.now(UTC) - timedelta(days=6, hours=1)).isoformat()
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         await conn.execute("UPDATE oauth_tokens SET refresh_issued_at = ?", (six_days_ago,))
         await conn.commit()
 
@@ -228,7 +228,7 @@ async def test_retry_invalid_key_message(tmp_path: Path) -> None:
         chat_id=202,
         task_label="meal_text",
     )
-    task_id = next(iter(rq._tasks))  # noqa: SLF001
+    task_id = next(iter(rq._tasks))
     # Queued retry hits 401 INVALID_API_KEY -> notifies with llm.invalid_key_runtime
     await rq.execute_task(task_id, bot=bot, job_queue=job_queue, i18n=i18n)
     assert "rejected by the provider" in bot.edit_message_text.await_args.kwargs["text"]
@@ -320,7 +320,7 @@ async def test_weekly_summary_terminal_outcomes_and_active_retry_dedup(
     assert rq.active_count_for_user(202) == 1
 
     # Cancelling the retry fires on_terminal -> marks week complete (no re-enqueue loop)
-    task_id = next(iter(rq._tasks))  # noqa: SLF001
+    task_id = next(iter(rq._tasks))
     assert await rq.cancel_task(task_id, 202)
     assert (await db.get_user(202)).last_weekly_summary_key == "2026-W50"
 
@@ -360,7 +360,7 @@ async def test_periodic_cleanup_job_protects_inflight_and_isolates_errors(
     rq = RetryQueueService(retry_delays=(10,), manual_ttl_hours=1)
     on_terminal = AsyncMock()
     old_time = datetime.now(UTC) - timedelta(hours=2)
-    rq._tasks["t-exp"] = RetryTask(  # noqa: SLF001
+    rq._tasks["t-exp"] = RetryTask(
         task_id="t-exp",
         telegram_user_id=100,
         chat_id=100,
@@ -522,8 +522,8 @@ async def test_weekly_summary_retry_refreshes_state_and_aborts_if_disabled_or_un
     await db.delete_user_llm_config(202)
     fetch_spy.reset_mock()
 
-    task_100 = next(t.task_id for t in rq._tasks.values() if t.telegram_user_id == 100)  # noqa: SLF001
-    task_202 = next(t.task_id for t in rq._tasks.values() if t.telegram_user_id == 202)  # noqa: SLF001
+    task_100 = next(t.task_id for t in rq._tasks.values() if t.telegram_user_id == 100)
+    task_202 = next(t.task_id for t in rq._tasks.values() if t.telegram_user_id == 202)
     await rq.execute_task(task_100, bot=bot, job_queue=job_queue, i18n=i18n)
     await rq.execute_task(task_202, bot=bot, job_queue=job_queue, i18n=i18n)
 

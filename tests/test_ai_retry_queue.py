@@ -801,7 +801,7 @@ async def test_execute_task_acquires_user_lock_before_semaphore(
             chat_id=100,
             task_label=f"user_a_{idx}",
         )
-        user_a_ids = [t.task_id for t in rq._tasks.values() if t.telegram_user_id == 100]  # noqa: SLF001
+        user_a_ids = [t.task_id for t in rq._tasks.values() if t.telegram_user_id == 100]
 
     b_done = asyncio.Event()
 
@@ -819,7 +819,7 @@ async def test_execute_task_acquires_user_lock_before_semaphore(
         chat_id=200,
         task_label="user_b_task",
     )
-    user_b_id = next(t.task_id for t in rq._tasks.values() if t.telegram_user_id == 200)  # noqa: SLF001
+    user_b_id = next(t.task_id for t in rq._tasks.values() if t.telegram_user_id == 200)
 
     async with rq.user_locks.acquire(100):
         a_runners = [
@@ -833,7 +833,7 @@ async def test_execute_task_acquires_user_lock_before_semaphore(
             )
             for tid in user_a_ids
         ]
-        while rq.user_locks._waiters.get(100, 0) < 4:  # noqa: SLF001
+        while rq.user_locks._waiters.get(100, 0) < 4:
             await asyncio.sleep(0)
 
         result_b = await asyncio.wait_for(
@@ -877,7 +877,7 @@ async def test_shutdown_and_cancel_all_for_user_cancel_running_task(
         chat_id=555,
         task_label="slow_cancel_all",
     )
-    tid1 = next(iter(rq._tasks))  # noqa: SLF001
+    tid1 = next(iter(rq._tasks))
     runner1 = asyncio.create_task(
         rq.execute_task(
             tid1,
@@ -909,7 +909,7 @@ async def test_shutdown_and_cancel_all_for_user_cancel_running_task(
         chat_id=777,
         task_label="slow_shutdown",
     )
-    tid2 = next(iter(rq._tasks))  # noqa: SLF001
+    tid2 = next(iter(rq._tasks))
     runner2 = asyncio.create_task(
         rq.execute_task(
             tid2,
@@ -941,7 +941,7 @@ async def test_job_queue_none_sends_manual_notice_not_scheduled(
         chat_id=555,
         task_label="auto_no_jq",
     )
-    task_id = next(iter(rq._tasks))  # noqa: SLF001
+    task_id = next(iter(rq._tasks))
     task = rq.get_task(task_id)
     assert task is not None
 
@@ -984,7 +984,7 @@ async def test_handle_retry_exception_scheduler_error_falls_back_to_manual(
         chat_id=555,
         task_label="sched_fail",
     )
-    task_id = next(iter(rq._tasks))  # noqa: SLF001
+    task_id = next(iter(rq._tasks))
     task = rq.get_task(task_id)
     assert task is not None
 
@@ -1042,7 +1042,7 @@ async def test_weekly_aborted_outcome_does_not_show_resolved_message(
         chat_id=555,
         task_label="weekly_summary",
     )
-    task_id = next(iter(rq._tasks))  # noqa: SLF001
+    task_id = next(iter(rq._tasks))
     await rq.execute_task(
         task_id,
         bot=env_bundle.bot,

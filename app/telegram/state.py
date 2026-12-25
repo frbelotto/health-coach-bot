@@ -228,9 +228,12 @@ def cancel_active_user_state(bot_data: dict[str, Any], user_id: int) -> list[tup
             cancelled.append(("custom_persona", ret))
 
     announce_states = bot_data.get(ADMIN_ANNOUNCE_STATES_KEY)
-    if isinstance(announce_states, dict) and user_id in announce_states:
-        if pop_ephemeral_state(announce_states, user_id) is not None:
-            cancelled.append(("admin_announce", True))
+    if (
+        isinstance(announce_states, dict)
+        and user_id in announce_states
+        and pop_ephemeral_state(announce_states, user_id) is not None
+    ):
+        cancelled.append(("admin_announce", True))
 
     time_states = bot_data.get(WEEKLY_TIME_STATES_KEY)
     if isinstance(time_states, dict) and user_id in time_states:

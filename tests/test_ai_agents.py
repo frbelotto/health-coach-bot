@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Self
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
@@ -541,7 +542,7 @@ async def test_run_agent_with_timeout_manages_lifecycle() -> None:
             self.exited = 0
             self.last_call: tuple[tuple[object, ...], dict[str, object]] | None = None
 
-        async def __aenter__(self) -> FakeAgent:
+        async def __aenter__(self) -> Self:
             self.entered += 1
             events.append(("enter", id(self)))
             return self

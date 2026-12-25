@@ -779,7 +779,7 @@ async def test_daily_rollup_chunks_total_calories_to_14_day_windows_and_no_post_
     """30-day total-calories rollups split into <=14-day chunks; POST writes never retry on 502."""
     from app.google_health.scoped import GoogleHealthAPIError
 
-    _settings, db, gh_client = await make_connected_gh_db(
+    _settings, _db, gh_client = await make_connected_gh_db(
         tmp_path,
         access_token="tok",
         refresh_token="ref",
@@ -812,7 +812,7 @@ async def test_daily_rollup_chunks_total_calories_to_14_day_windows_and_no_post_
 
     tz = ZoneInfo("UTC")
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
-        gh_client._http = http_client  # noqa: SLF001
+        gh_client._http = http_client
         gh = gh_client.for_user(777)
         pts = await gh.daily_rollup(
             "total-calories",
@@ -861,8 +861,8 @@ def test_build_session_interval_dst_safe_and_compact_7d_food_dedup() -> None:
     # Fall-back: 2026-11-01 01:50 EDT (-04:00) + 20m -> 06:10Z (01:10 EST -05:00)
     fallback_start = datetime(2026, 11, 1, 1, 50, tzinfo=ny, fold=0)
     iv = build_session_interval(fallback_start, ny, duration_minutes=20)
-    start_dt = datetime.fromisoformat(iv["startTime"].replace("Z", "+00:00"))
-    end_dt = datetime.fromisoformat(iv["endTime"].replace("Z", "+00:00"))
+    start_dt = datetime.fromisoformat(iv["startTime"])
+    end_dt = datetime.fromisoformat(iv["endTime"])
     assert int((end_dt - start_dt).total_seconds()) == 20 * 60
     assert iv["startUtcOffset"] == "-14400s"
     assert iv["endUtcOffset"] == "-18000s"
@@ -934,7 +934,7 @@ async def test_request_401_on_final_retry_attempt_still_retries_with_refreshed_t
 
     tz = ZoneInfo("UTC")
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
-        gh_client._http = http_client  # noqa: SLF001
+        gh_client._http = http_client
         pts = await gh_client.for_user(777).daily_rollup(
             "steps",
             start_local=datetime(2026, 12, 1, 0, 0, tzinfo=tz),
@@ -976,7 +976,7 @@ async def test_client_wraps_invalid_json_in_domain_error(tmp_path: Path) -> None
             stale_record = await db.get_oauth_tokens(777)
             assert stale_record is not None
             with pytest.raises(GoogleHealthAuthError) as auth_exc:
-                await gh_client._refresh_access_token(stale_record)  # noqa: SLF001
+                await gh_client._refresh_access_token(stale_record)
             assert auth_exc.value.error_key == "missing_access_token"
 
             await db.save_oauth_tokens(

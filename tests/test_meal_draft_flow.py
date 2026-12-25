@@ -43,7 +43,7 @@ async def test_fernet_encryption_roundtrip_and_draft_cleanup(tmp_path: Path) -> 
     assert active.id == draft.id
 
     # Simulate expiration by pushing expires_at into the past
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         past = (datetime.now(UTC) - timedelta(minutes=40)).isoformat()
         await conn.execute("UPDATE meal_drafts SET expires_at = ? WHERE id = ?", (past, draft.id))
         await conn.commit()

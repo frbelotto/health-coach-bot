@@ -41,7 +41,7 @@ async def test_oauth_expiry_alert_fires_on_day_6_once(tmp_path: Path) -> None:
 
     # Backdate refresh_issued_at to 6 days ago
     six_days_ago = (datetime.now(UTC) - timedelta(days=6, hours=1)).isoformat()
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         await conn.execute("UPDATE oauth_tokens SET refresh_issued_at = ?", (six_days_ago,))
         await conn.commit()
 
@@ -91,7 +91,7 @@ async def test_oauth_expiry_alert_24h_ttl_forbidden_and_retry_after(
             expires_in_seconds=3600,
             scope="scope1",
         )
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         await conn.execute("UPDATE oauth_tokens SET refresh_issued_at = ?", (six_days_ago,))
         await conn.commit()
 

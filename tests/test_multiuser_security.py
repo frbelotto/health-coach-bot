@@ -84,7 +84,7 @@ async def test_oauth_tokens_never_stored_in_plaintext(tmp_path: Path) -> None:
         scope="scope1",
     )
 
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         cur = await conn.execute(
             "SELECT access_token, refresh_token FROM oauth_tokens WHERE telegram_user_id = 777"
         )
@@ -234,10 +234,10 @@ async def test_invite_token_stores_only_sha256_hash_and_uniform_error_oracle(
     db = Database(settings.database_path, encryption_key=TEST_FERNET_KEY)
     await db.init()
     await db.ensure_admin_user(100)
-    raw_token, inv = await db.create_invite_token(created_by=100, label="Friend", ttl_days=7)
+    raw_token, _inv = await db.create_invite_token(created_by=100, label="Friend", ttl_days=7)
 
     # Raw token must NEVER appear in SQLite
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         cur = await conn.execute("SELECT token_hash FROM invite_tokens")
         stored_hashes = [str(r["token_hash"]) for r in await cur.fetchall()]
     assert stored_hashes == [hash_invite_token(raw_token)]
@@ -271,7 +271,7 @@ async def test_invite_token_stores_only_sha256_hash_and_uniform_error_oracle(
     # Create expired token and try redeeming it
     exp_raw, exp_inv = await db.create_invite_token(created_by=100, ttl_days=7)
     past = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         await conn.execute(
             "UPDATE invite_tokens SET expires_at = ? WHERE token_hash = ?",
             (past, exp_inv.token_hash),
@@ -604,7 +604,7 @@ async def test_concurrent_multi_user_byok_isolation_and_zero_env_mutation(
 
     prov_a = model_a.models[0]._provider  # type: ignore[attr-defined]
     prov_b = model_b.models[0]._provider  # type: ignore[attr-defined]
-    assert prov_a._api_key == "AIzaUserAKey11111111"  # noqa: SLF001
+    assert prov_a._api_key == "AIzaUserAKey11111111"
     assert prov_b.client.api_key == "sk-userB-22222222222"
     assert "GEMINI_API_KEY" not in os.environ
     assert "OPENAI_API_KEY" not in os.environ
@@ -683,7 +683,7 @@ async def test_byok_key_encrypted_at_rest_deleted_from_chat_and_never_logged(
     good_del.assert_awaited_once()
     assert good_key not in caplog.text
 
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         cur = await conn.execute(
             "SELECT api_key_encrypted FROM user_llm_config WHERE telegram_user_id = 100"
         )

@@ -46,9 +46,9 @@ def _make_catalogs(
     i18n: I18nService,
     prefix: str = "[pt-BR]",
 ) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
-    buttons = {k: f"{prefix} {v}" for k, v in i18n._base_buttons.items()}  # noqa: SLF001
-    commands = {k: f"{prefix} {v}" for k, v in i18n._base_commands.items()}  # noqa: SLF001
-    messages = {k: f"{prefix} {v}" for k, v in i18n._base_messages.items()}  # noqa: SLF001
+    buttons = {k: f"{prefix} {v}" for k, v in i18n._base_buttons.items()}
+    commands = {k: f"{prefix} {v}" for k, v in i18n._base_commands.items()}
+    messages = {k: f"{prefix} {v}" for k, v in i18n._base_messages.items()}
     return buttons, commands, messages
 
 
@@ -430,7 +430,7 @@ async def test_two_pass_targeted_repair_and_unescaping(tmp_path: Path) -> None:
     pass1[2]["today.header"] = "📅 <b>Daily Summary ({date})</b>"  # untranslated
     pass1[2]["meal.coach_tip"] = "🧠 <b>Dica:</b>\\n{tip}"
 
-    subset, hints = collect_repair_entries(pass1[2], i18n._base_messages, "messages")  # noqa: SLF001
+    subset, hints = collect_repair_entries(pass1[2], i18n._base_messages, "messages")
     assert "today.header" in subset
     assert "messages.today.header" in hints
     assert _normalize_translation("Linha 1\\nLinha 2", "Line 1\nLine 2") == "Linha 1\nLinha 2"
@@ -607,7 +607,7 @@ async def test_i18n_script_normalization_html_security_and_degraded_guard(tmp_pa
             dict(i18n._base_buttons),
             dict(i18n._base_commands),
             dict(i18n._base_messages),
-        )  # noqa: SLF001
+        )
     )
     with pytest.raises(RuntimeError, match="quality too low"):
         await i18n.ensure_locale(

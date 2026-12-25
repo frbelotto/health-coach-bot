@@ -74,9 +74,17 @@ async def keep_typing(
     """
     send_fn: Callable[[], Awaitable[Any]] | None = None
     if chat_id is not None and callable(getattr(bot, "send_chat_action", None)):
-        send_fn = lambda: bot.send_chat_action(chat_id=chat_id, action=action)  # noqa: E731
+
+        def _send_bot_action() -> Awaitable[Any]:
+            return bot.send_chat_action(chat_id=chat_id, action=action)
+
+        send_fn = _send_bot_action
     elif callable(getattr(chat, "send_action", None)):
-        send_fn = lambda: chat.send_action(action)  # noqa: E731
+
+        def _send_chat_action() -> Awaitable[Any]:
+            return chat.send_action(action)
+
+        send_fn = _send_chat_action
 
     if send_fn is None:
         yield

@@ -427,7 +427,7 @@ async def test_announce_length_cap_bad_request_invalid_tz_and_extended_retry_aft
         await db.update_user_locale(
             uid, language_code="en-US", language_name="English", iana_timezone="UTC"
         )
-    async with db._connect() as conn:  # noqa: SLF001
+    async with db._connect() as conn:
         await conn.execute(
             "UPDATE users SET iana_timezone = ? WHERE telegram_user_id = ?",
             ("Mars/Phobos", 302),

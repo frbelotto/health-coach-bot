@@ -100,7 +100,7 @@ def sanitize_staging_database(db_path: Path, admin_telegram_user_id: int) -> San
             "DELETE FROM users WHERE telegram_user_id != ?",
             (admin_telegram_user_id,),
         )
-        deleted_users = cur.rowcount if cur.rowcount >= 0 else 0
+        deleted_users = max(cur.rowcount, 0)
 
         for table in RETAIN_ADMIN_TABLES:
             if table in existing_tables:
@@ -114,7 +114,7 @@ def sanitize_staging_database(db_path: Path, admin_telegram_user_id: int) -> San
             if table in existing_tables:
                 # Table names come strictly from the module-level PURGE_TABLES constant.
                 purge_cur = conn.execute(f"DELETE FROM {table}")
-                purged_rows[table] = purge_cur.rowcount if purge_cur.rowcount >= 0 else 0
+                purged_rows[table] = max(purge_cur.rowcount, 0)
 
         conn.execute("UPDATE users SET weekly_summary_enabled = 0")
         conn.commit()
