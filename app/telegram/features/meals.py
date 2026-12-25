@@ -23,7 +23,6 @@ from app.ai.coach import run_coach_chat
 from app.ai.context import format_meal_coach_context
 from app.ai.models import IntentKind, MealAnalysisResult
 from app.ai.personas import CoachBehaviorConfig
-from app.ai.providers import UserLLMConfig
 from app.ai.router import classify_intent
 from app.barcode import (
     BarcodeLookupStatus,
@@ -42,6 +41,7 @@ from app.google_health.client import (
 )
 from app.google_health.models import build_hydration_log_payload, build_nutrition_log_payload
 from app.google_health.queries import get_meal_context_bundle, get_today_meal_context
+from app.llm_types import UserLLMConfig
 from app.telegram.concurrency import get_user_locks
 from app.telegram.deps import (
     I18nLike,

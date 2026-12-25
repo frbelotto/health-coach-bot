@@ -8,7 +8,6 @@ from app.db.meals import MealsMixin
 from app.db.messaging import MessagingMixin
 from app.db.models import (
     INVITE_TOKEN_PURGE_DAYS,
-    MAX_CUSTOM_PERSONA_CHARS,
     SQLITE_BUSY_TIMEOUT_MS,
     CleanupStats,
     InviteTokenRecord,
@@ -30,7 +29,6 @@ class Database(UsersMixin, OAuthMixin, MealsMixin, MessagingMixin, DatabaseBase)
 
 __all__ = [
     "INVITE_TOKEN_PURGE_DAYS",
-    "MAX_CUSTOM_PERSONA_CHARS",
     "SQLITE_BUSY_TIMEOUT_MS",
     "CleanupStats",
     "Database",

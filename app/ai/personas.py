@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
 
-from app.db.models import MAX_CUSTOM_PERSONA_CHARS
+from app.llm_types import MAX_CUSTOM_PERSONA_CHARS
 
 if TYPE_CHECKING:
     from app.db import UserRecord

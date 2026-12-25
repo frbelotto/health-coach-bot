@@ -10,18 +10,17 @@ from zoneinfo import ZoneInfo
 
 from pydantic import SecretStr
 
-from app.ai.providers import AllowedProvider, UserLLMConfig
 from app.db.base import DatabaseBase
 from app.db.crypto import hash_invite_token
 from app.db.models import (
     _UNSET,
-    MAX_CUSTOM_PERSONA_CHARS,
     InviteTokenRecord,
     UserProfileRecord,
     UserRecord,
     _iso,
     _utc_now,
 )
+from app.llm_types import MAX_CUSTOM_PERSONA_CHARS, AllowedProvider, UserLLMConfig
 
 
 class UsersMixin(DatabaseBase):

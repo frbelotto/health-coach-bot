@@ -78,6 +78,25 @@ def test_app_db_does_not_import_pydantic_ai() -> None:
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
+def test_app_db_does_not_import_app_ai() -> None:
+    """Importing `app.db` in a clean interpreter must not pull in `app.ai`."""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, app.db; "
+                "leaked = [m for m in sys.modules if m == 'app.ai' or m.startswith('app.ai.')]; "
+                "assert not leaked, f'app.ai leaked into app.db: {leaked}'"
+            ),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
 def test_oauth_server_has_no_private_http_access_or_slf001() -> None:
     """`app/oauth_server.py` must use public `gh_client.http_client` without `SLF001`."""
     source = (APP_ROOT / "oauth_server.py").read_text(encoding="utf-8")

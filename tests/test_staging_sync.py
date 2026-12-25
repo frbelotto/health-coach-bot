@@ -12,8 +12,8 @@ from typing import Any
 
 import pytest
 
-from app.ai.providers import AllowedProvider, UserLLMConfig
 from app.db import Database
+from app.llm_types import AllowedProvider, UserLLMConfig
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG
 
 REPO_ROOT = Path(__file__).resolve().parent.parent

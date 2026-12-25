@@ -9,10 +9,10 @@ import pytest
 from pydantic_ai.exceptions import ModelHTTPError
 
 from app.ai.errors import ModelUnavailableError
-from app.ai.providers import AllowedProvider, UserLLMConfig
 from app.db import Database
 from app.google_health.client import GoogleHealthClient
 from app.i18n.service import I18nService
+from app.llm_types import AllowedProvider, UserLLMConfig
 from app.telegram.jobs import check_oauth_expiry_job, register_jobs, weekly_summary_dispatcher_job
 from app.telegram.retry_queue import RetryQueueService
 from tests.conftest import TEST_FERNET_KEY, make_test_settings

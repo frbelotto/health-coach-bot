@@ -16,7 +16,7 @@ from pydantic_ai import Agent
 
 from app.ai.errors import AIErrorClassification, AIErrorKind, classify_ai_error
 from app.ai.factory import ModelRole, build_model
-from app.ai.providers import UserLLMConfig
+from app.ai.runner import run_agent_with_timeout
 from app.i18n._common import (
     HTML_TAG_STRIP_RE,
     TEMPLATES_DIR,
@@ -30,6 +30,7 @@ from app.i18n._common import (
     normalize_language_code,
     normalize_translation,
 )
+from app.llm_types import UserLLMConfig
 
 logger = logging.getLogger(__name__)
 
@@ -177,13 +178,13 @@ async def translate_invite_guide(
         )
     prompt_parts.append(template)
     prompt = "\n\n".join(prompt_parts)
-    if agent is not None:
-        result = await asyncio.wait_for(agent.run(prompt), timeout=_INVITE_GUIDE_TIMEOUT_SECONDS)
-    else:
-        async with create_invite_guide_translator_agent(llm_config, role=role) as translator:
-            result = await asyncio.wait_for(
-                translator.run(prompt), timeout=_INVITE_GUIDE_TIMEOUT_SECONDS
-            )
+    translator = agent or create_invite_guide_translator_agent(llm_config, role=role)
+    result = await run_agent_with_timeout(
+        translator,
+        prompt,
+        timeout=_INVITE_GUIDE_TIMEOUT_SECONDS,
+        owns_agent=agent is None,
+    )
     return _strip_code_fence(result.output)
 
 

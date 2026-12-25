@@ -15,14 +15,14 @@ from pydantic_ai.models.openrouter import OpenRouterModel
 
 from app.ai.errors import AIErrorKind, classify_ai_error
 from app.ai.factory import build_single_model, validate_provider_api_key
-from app.ai.providers import (
+from app.db import Database
+from app.i18n.service import I18nService
+from app.llm_types import (
     AllowedProvider,
     KeyValidationStatus,
     UserLLMConfig,
     mask_api_key,
 )
-from app.db import Database
-from app.i18n.service import I18nService
 from app.telegram.features.llm_setup import cmd_llm, handle_llm_callback, handle_llm_text_input
 from app.telegram.features.profile import cmd_profile
 from app.telegram.handlers import handle_text
@@ -234,7 +234,7 @@ async def test_llm_full_chat_flow_customize_reset_and_remove(
 
 def test_sanitize_model_name_openrouter_variant_tags() -> None:
     """OpenRouter allows one optional :variant suffix while other providers reject colons."""
-    from app.ai.providers import sanitize_model_name
+    from app.llm_types import sanitize_model_name
 
     assert (
         sanitize_model_name("google/gemini-2.5-flash:free", AllowedProvider.OPENROUTER)

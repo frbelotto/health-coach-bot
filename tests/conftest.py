@@ -13,10 +13,10 @@ from cryptography.fernet import Fernet
 from PIL import Image
 
 from app.ai.models import HydrationItem, MealAnalysisResult, MealItem, MealType
-from app.ai.providers import AllowedProvider, UserLLMConfig
 from app.config import Settings
 from app.db import Database
 from app.google_health.client import GoogleHealthClient
+from app.llm_types import AllowedProvider, UserLLMConfig
 
 TEST_FERNET_KEY: str = Fernet.generate_key().decode("utf-8")
 TEST_LLM_CONFIG: UserLLMConfig = UserLLMConfig.from_preset(

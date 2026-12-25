@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from telegram import BotCommandScopeChat
 from telegram.error import TelegramError
 
-from app.ai.providers import AllowedProvider
+from app.llm_types import AllowedProvider
 
 if TYPE_CHECKING:
     from app.db import Database

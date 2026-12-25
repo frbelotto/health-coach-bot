@@ -13,10 +13,10 @@ from telegram.ext import ContextTypes
 from app.ai.coach import CoachDeps
 from app.ai.errors import AIErrorKind, classify_ai_error
 from app.ai.personas import PRESET_PERSONAS, CoachBehaviorConfig, CoachPersona
-from app.ai.providers import UserLLMConfig
 from app.db import Database, UserRecord
 from app.google_health.client import GoogleHealthClient, ScopedGoogleHealthClient
 from app.i18n.service import I18nService, UserI18nView
+from app.llm_types import UserLLMConfig
 from app.telegram.auth import get_authorized_user
 from app.telegram.messaging import send_message_safe
 from app.telegram.progress import ProgressTracker

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import io
 import logging
 from datetime import datetime
@@ -15,7 +14,8 @@ from app.ai.history import strip_system_prompt_parts
 from app.ai.models import MealAnalysisResult
 from app.ai.personas import CoachBehaviorConfig
 from app.ai.prompts import build_analyzer_system_prompt
-from app.ai.providers import UserLLMConfig
+from app.ai.runner import run_agent_with_timeout
+from app.llm_types import UserLLMConfig
 
 logger = logging.getLogger(__name__)
 _ANALYZER_RETRIES = 2
@@ -100,11 +100,12 @@ async def analyze_new_meal(
     if audio_bytes:
         parts.append(BinaryContent(data=audio_bytes, media_type=audio_media_type))
 
-    if agent is not None:
-        result = await asyncio.wait_for(agent.run(parts), timeout=_ANALYZER_TIMEOUT_SECONDS)
-    else:
-        async with analyzer:
-            result = await asyncio.wait_for(analyzer.run(parts), timeout=_ANALYZER_TIMEOUT_SECONDS)
+    result = await run_agent_with_timeout(
+        analyzer,
+        parts,
+        timeout=_ANALYZER_TIMEOUT_SECONDS,
+        owns_agent=agent is None,
+    )
     history_json = result.all_messages_json().decode("utf-8")
     return result.output, history_json
 
@@ -152,16 +153,12 @@ async def refine_meal(
     if audio_bytes:
         parts.append(BinaryContent(data=audio_bytes, media_type=audio_media_type))
 
-    if agent is not None:
-        result = await asyncio.wait_for(
-            agent.run(parts, message_history=history),
-            timeout=_ANALYZER_TIMEOUT_SECONDS,
-        )
-    else:
-        async with analyzer:
-            result = await asyncio.wait_for(
-                analyzer.run(parts, message_history=history),
-                timeout=_ANALYZER_TIMEOUT_SECONDS,
-            )
+    result = await run_agent_with_timeout(
+        analyzer,
+        parts,
+        timeout=_ANALYZER_TIMEOUT_SECONDS,
+        owns_agent=agent is None,
+        message_history=history,
+    )
     updated_history_json = result.all_messages_json().decode("utf-8")
     return result.output, updated_history_json

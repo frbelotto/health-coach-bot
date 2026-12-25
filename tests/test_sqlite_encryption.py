@@ -12,9 +12,9 @@ import aiosqlite
 import pytest
 from cryptography.fernet import Fernet
 
-from app.ai.providers import AllowedProvider, UserLLMConfig
 from app.db import Database, hash_oauth_state
 from app.i18n.service import I18nService
+from app.llm_types import AllowedProvider, UserLLMConfig
 from app.main import _handle_telegram_error
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.features.admin import cmd_invite, cmd_revoke, cmd_users

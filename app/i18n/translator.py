@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-import asyncio
 import json
 
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 
 from app.ai.factory import ModelRole, build_model
-from app.ai.providers import UserLLMConfig
+from app.ai.runner import run_agent_with_timeout
+from app.llm_types import UserLLMConfig
 
 _PARSE_TIMEOUT_SECONDS = 30.0
 _CATALOG_TIMEOUT_SECONDS = 90.0
@@ -130,11 +130,13 @@ async def parse_onboarding_input(
         context_lines.append(f"Already resolved timezone: {existing_timezone}")
 
     prompt = "\n".join(context_lines)
-    if agent is not None:
-        result = await asyncio.wait_for(agent.run(prompt), timeout=_PARSE_TIMEOUT_SECONDS)
-    else:
-        async with create_onboarding_parser_agent(llm_config) as parser:
-            result = await asyncio.wait_for(parser.run(prompt), timeout=_PARSE_TIMEOUT_SECONDS)
+    parser = agent or create_onboarding_parser_agent(llm_config)
+    result = await run_agent_with_timeout(
+        parser,
+        prompt,
+        timeout=_PARSE_TIMEOUT_SECONDS,
+        owns_agent=agent is None,
+    )
     return result.output
 
 
@@ -184,13 +186,13 @@ async def translate_all_catalogs(
         f"Input catalogs JSON:\n{json.dumps(payload, ensure_ascii=False, indent=2)}"
     )
     prompt = "\n\n".join(prompt_parts)
-    if agent is not None:
-        result = await asyncio.wait_for(agent.run(prompt), timeout=_CATALOG_TIMEOUT_SECONDS)
-    else:
-        async with create_catalog_translator_agent(llm_config, role=role) as translator:
-            result = await asyncio.wait_for(
-                translator.run(prompt), timeout=_CATALOG_TIMEOUT_SECONDS
-            )
+    translator = agent or create_catalog_translator_agent(llm_config, role=role)
+    result = await run_agent_with_timeout(
+        translator,
+        prompt,
+        timeout=_CATALOG_TIMEOUT_SECONDS,
+        owns_agent=agent is None,
+    )
     return result.output.to_dicts()
 
 
@@ -243,11 +245,11 @@ async def translate_announcement_text(
         - Returns plain text without surrounding code fences or extra framing.
     """
     prompt = f"Target language: {language_name} ({language_code})\n\nMessage to translate:\n{text}"
-    if agent is not None:
-        result = await asyncio.wait_for(agent.run(prompt), timeout=_ANNOUNCEMENT_TIMEOUT_SECONDS)
-    else:
-        async with create_announcement_translator_agent(llm_config, role=role) as translator:
-            result = await asyncio.wait_for(
-                translator.run(prompt), timeout=_ANNOUNCEMENT_TIMEOUT_SECONDS
-            )
+    translator = agent or create_announcement_translator_agent(llm_config, role=role)
+    result = await run_agent_with_timeout(
+        translator,
+        prompt,
+        timeout=_ANNOUNCEMENT_TIMEOUT_SECONDS,
+        owns_agent=agent is None,
+    )
     return result.output.strip()

@@ -14,9 +14,9 @@ from telegram.ext import ApplicationHandlerStop
 
 import app.main as main_module
 from app.ai.factory import build_model
-from app.ai.providers import AllowedProvider, KeyValidationStatus, UserLLMConfig
 from app.db import Database, hash_invite_token
 from app.i18n.service import I18nService, normalize_language_code
+from app.llm_types import AllowedProvider, KeyValidationStatus, UserLLMConfig
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.features.account import cmd_start
 from app.telegram.features.admin import cmd_invite, cmd_revoke, cmd_users

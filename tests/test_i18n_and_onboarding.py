@@ -654,7 +654,7 @@ async def test_unauthorized_callback_in_group_minus_one_answers_query(tmp_path: 
 @pytest.mark.asyncio
 async def test_onb_persona_custom_clears_conflicting_states(tmp_path: Path) -> None:
     """Selecting onb:persona_custom clears conflicting llm_setup and admin_announce states."""
-    from app.ai.providers import AllowedProvider
+    from app.llm_types import AllowedProvider
     from app.telegram.state import (
         ADMIN_ANNOUNCE_STATES_KEY,
         CUSTOM_PERSONA_STATES_KEY,

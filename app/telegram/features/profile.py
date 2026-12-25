@@ -10,9 +10,9 @@ from typing import Any
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
-from app.ai.personas import MAX_CUSTOM_PERSONA_CHARS, CoachBehaviorConfig, CoachPersona
-from app.ai.providers import PROVIDER_PRESETS
+from app.ai.personas import CoachBehaviorConfig, CoachPersona
 from app.db import Database, UserRecord
+from app.llm_types import MAX_CUSTOM_PERSONA_CHARS, PROVIDER_PRESETS
 from app.telegram.concurrency import get_user_locks
 from app.telegram.deps import (
     I18nLike,

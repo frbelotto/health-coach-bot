@@ -14,11 +14,11 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from app.ai.analyzer import create_analyzer_agent
 from app.ai.coach import CoachDeps, create_coach_agent, generate_weekly_summary_text
 from app.ai.factory import ModelRole, _should_fallback_on_exception, build_model
-from app.ai.providers import AllowedProvider, UserLLMConfig
 from app.ai.router import create_router_agent
 from app.db import Database
 from app.google_health.models import WeeklyHealthSummary
 from app.i18n.translator import create_catalog_translator_agent, create_onboarding_parser_agent
+from app.llm_types import AllowedProvider, UserLLMConfig
 from tests.conftest import TEST_FERNET_KEY, make_test_settings
 
 

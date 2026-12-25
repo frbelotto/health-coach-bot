@@ -13,7 +13,6 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from telegram import BotCommand
 
 from app.ai.factory import ModelRole
-from app.ai.providers import UserLLMConfig
 from app.i18n._common import (
     TEMPLATES_DIR,
     LocalizedCacheBase,
@@ -27,6 +26,7 @@ from app.i18n._common import (
     normalize_translation,
 )
 from app.i18n.translator import translate_all_catalogs
+from app.llm_types import UserLLMConfig
 
 logger = logging.getLogger(__name__)
 

@@ -12,13 +12,13 @@ from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from app.ai.factory import validate_provider_api_key
-from app.ai.providers import (
+from app.db import Database, UserRecord
+from app.llm_types import (
     PROVIDER_PRESETS,
     AllowedProvider,
     KeyValidationStatus,
     UserLLMConfig,
 )
-from app.db import Database, UserRecord
 from app.telegram.auth import get_authorized_user
 from app.telegram.concurrency import get_user_locks
 from app.telegram.messaging import answer_callback_safe, edit_query_message_safe

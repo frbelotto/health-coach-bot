@@ -23,7 +23,6 @@ from app.ai.context import format_meal_coach_context
 from app.ai.factory import build_model
 from app.ai.history import OMITTED_SNAPSHOT_PLACEHOLDER
 from app.ai.models import IntentKind, MealAnalysisResult, MealItem
-from app.ai.providers import AllowedProvider, UserLLMConfig
 from app.ai.router import classify_intent, create_router_agent
 from app.db import Database, UserProfileRecord
 from app.google_health.client import GoogleHealthClient
@@ -34,6 +33,7 @@ from app.google_health.models import (
     WeeklyHealthSummary,
 )
 from app.i18n.service import I18nService
+from app.llm_types import AllowedProvider, UserLLMConfig
 from app.telegram.formatters import format_meal_preview
 from tests.conftest import TEST_FERNET_KEY, TEST_LLM_CONFIG, make_test_settings
 
@@ -403,7 +403,7 @@ def test_ai_errors_classify_timeout_as_auto_retry_and_sanitize_model_slashes() -
 
     from app.ai.errors import AIErrorAction, AIErrorKind, classify_ai_error
     from app.ai.personas import CoachBehaviorConfig, CoachPersona, build_persona_prompt_block
-    from app.ai.providers import AllowedProvider, sanitize_model_name
+    from app.llm_types import AllowedProvider, sanitize_model_name
 
     for exc in (TimeoutError("timed out"), RunTimedOut("run timed out")):
         cls = classify_ai_error(exc)
@@ -523,3 +523,86 @@ async def test_coach_tools_handle_google_health_api_error_gracefully(
             assert "boom" in tr.content
     finally:
         await gh_client.close()
+
+
+@pytest.mark.asyncio
+async def test_run_agent_with_timeout_manages_lifecycle() -> None:
+    """run_agent_with_timeout enters/exits owned agents and skips context manager for borrowed ones."""
+    import asyncio
+
+    from app.ai.runner import run_agent_with_timeout
+
+    events: list[tuple[str, object]] = []
+
+    class FakeAgent:
+        def __init__(self, *, sleep_seconds: float = 0.0) -> None:
+            self.sleep_seconds = sleep_seconds
+            self.entered = 0
+            self.exited = 0
+            self.last_call: tuple[tuple[object, ...], dict[str, object]] | None = None
+
+        async def __aenter__(self) -> FakeAgent:
+            self.entered += 1
+            events.append(("enter", id(self)))
+            return self
+
+        async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+            self.exited += 1
+            events.append(("exit", exc_type))
+
+        async def run(self, *args: object, **kwargs: object) -> object:
+            self.last_call = (args, kwargs)
+            if self.sleep_seconds:
+                await asyncio.sleep(self.sleep_seconds)
+            return SimpleNamespace(output="ok")
+
+    owned = FakeAgent()
+    owned_result = await run_agent_with_timeout(
+        owned,  # type: ignore[arg-type]
+        "hello",
+        timeout=5.0,
+        owns_agent=True,
+        deps="dep-value",
+        message_history=["hist"],
+        model_settings={"temperature": 0.1},
+    )
+    assert owned_result.output == "ok"
+    assert owned.entered == 1
+    assert owned.exited == 1
+    assert owned.last_call == (
+        ("hello",),
+        {
+            "deps": "dep-value",
+            "message_history": ["hist"],
+            "model_settings": {"temperature": 0.1},
+        },
+    )
+
+    borrowed = FakeAgent()
+    borrowed_result = await run_agent_with_timeout(
+        borrowed,  # type: ignore[arg-type]
+        "world",
+        timeout=5.0,
+        owns_agent=False,
+    )
+    assert borrowed_result.output == "ok"
+    assert borrowed.entered == 0
+    assert borrowed.exited == 0
+    assert borrowed.last_call == (("world",), {})
+
+    slow_owned = FakeAgent(sleep_seconds=0.5)
+    with pytest.raises(TimeoutError):
+        await run_agent_with_timeout(
+            slow_owned,  # type: ignore[arg-type]
+            "slow",
+            timeout=0.01,
+            owns_agent=True,
+        )
+    assert slow_owned.entered == 1
+    assert slow_owned.exited == 1
+    assert events == [
+        ("enter", id(owned)),
+        ("exit", None),
+        ("enter", id(slow_owned)),
+        ("exit", TimeoutError),
+    ]

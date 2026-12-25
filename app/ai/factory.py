@@ -24,7 +24,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.openrouter import OpenRouterProvider
 
 from app.ai.errors import AIErrorKind, classify_ai_error
-from app.ai.providers import (
+from app.llm_types import (
     AllowedProvider,
     KeyValidationResult,
     KeyValidationStatus,

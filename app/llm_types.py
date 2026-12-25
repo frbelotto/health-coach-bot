@@ -1,3 +1,9 @@
+"""Layer-0 shared BYOK LLM configuration types and persona length constants.
+
+Pure Pydantic + stdlib leaf module with zero ``pydantic_ai`` or ``app.*`` imports
+so both ``app.db`` and ``app.ai`` can depend on it without coupling to each other.
+"""
+
 from __future__ import annotations
 
 import re
@@ -5,6 +11,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+
+MAX_CUSTOM_PERSONA_CHARS = 300
 
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 _OPENROUTER_VARIANT_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
