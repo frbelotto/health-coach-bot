@@ -245,6 +245,7 @@ async def analyze_and_send_meal_draft(
     audio_bytes: bytes | None = None,
     audio_media_type: str = "audio/ogg",
     is_retry: bool = False,
+    flow_name_override: str | None = None,
 ) -> None:
     """Shared pipeline: build meal context -> analyze_new_meal -> create/send draft preview."""
     active_coach = CoachBehaviorConfig.from_user(active_user)
@@ -260,6 +261,7 @@ async def analyze_and_send_meal_draft(
         iana_timezone=active_i18n.iana_timezone,
         user_profile_context=meal_context,
         coach_config=active_coach,
+        flow_name_override=flow_name_override,
     )
     await send_new_draft_preview(
         update=update,

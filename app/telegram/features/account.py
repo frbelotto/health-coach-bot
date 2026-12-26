@@ -11,7 +11,12 @@ from app.config import Settings
 from app.db import Database, UserRecord
 from app.google_health.oauth import build_authorization_url, revoke_google_token
 from app.telegram.auth import extract_invite_token, handle_invite_redemption
-from app.telegram.deps import I18nLike, authorized_user_context, get_authorized_and_i18n
+from app.telegram.deps import (
+    I18nLike,
+    authorized_user_context,
+    get_authorized_and_i18n,
+    user_observability_context,
+)
 from app.telegram.messaging import edit_query_message_safe
 from app.telegram.state import purge_user_runtime_and_external_state
 
@@ -50,7 +55,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     user, i18n = auth
     db: Database = context.bot_data["db"]
-    await update.message.reply_html(await build_start_welcome_html(db, i18n, user.telegram_user_id))
+    async with user_observability_context(user.telegram_user_id, context):
+        await update.message.reply_html(
+            await build_start_welcome_html(db, i18n, user.telegram_user_id)
+        )
 
 
 async def cmd_auth(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -60,23 +68,30 @@ async def cmd_auth(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if auth is None or not update.message:
         return
     user, i18n = auth
-    if user.privacy_accepted_at is None:
-        keyboard = InlineKeyboardMarkup(
-            [[InlineKeyboardButton(i18n.button("privacy_accept"), callback_data="privacy:accept")]]
-        )
+    async with user_observability_context(user.telegram_user_id, context):
+        if user.privacy_accepted_at is None:
+            keyboard = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            i18n.button("privacy_accept"), callback_data="privacy:accept"
+                        )
+                    ]
+                ]
+            )
+            await update.message.reply_html(
+                i18n.msg("auth.privacy_notice"),
+                reply_markup=keyboard,
+                disable_web_page_preview=True,
+            )
+            return
+
+        db: Database = context.bot_data["db"]
+        google_url = await build_authorization_url(settings, db, user.telegram_user_id)
         await update.message.reply_html(
-            i18n.msg("auth.privacy_notice"),
-            reply_markup=keyboard,
+            i18n.msg("auth.instructions", google_url=html.escape(google_url)),
             disable_web_page_preview=True,
         )
-        return
-
-    db: Database = context.bot_data["db"]
-    google_url = await build_authorization_url(settings, db, user.telegram_user_id)
-    await update.message.reply_html(
-        i18n.msg("auth.instructions", google_url=html.escape(google_url)),
-        disable_web_page_preview=True,
-    )
 
 
 async def cmd_disconnect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -108,24 +123,25 @@ async def cmd_delete_data(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if auth is None or not update.message:
         return
     user, i18n = auth
-    prompt_key = (
-        "delete_data.confirm_admin" if user.role == "admin" else "delete_data.confirm_member"
-    )
-    keyboard = InlineKeyboardMarkup(
-        [
+    async with user_observability_context(user.telegram_user_id, context):
+        prompt_key = (
+            "delete_data.confirm_admin" if user.role == "admin" else "delete_data.confirm_member"
+        )
+        keyboard = InlineKeyboardMarkup(
             [
-                InlineKeyboardButton(
-                    i18n.button("delete_data_confirm"),
-                    callback_data="deldata:confirm",
-                ),
-                InlineKeyboardButton(
-                    i18n.button("delete_data_cancel"),
-                    callback_data="deldata:cancel",
-                ),
+                [
+                    InlineKeyboardButton(
+                        i18n.button("delete_data_confirm"),
+                        callback_data="deldata:confirm",
+                    ),
+                    InlineKeyboardButton(
+                        i18n.button("delete_data_cancel"),
+                        callback_data="deldata:cancel",
+                    ),
+                ]
             ]
-        ]
-    )
-    await update.message.reply_html(i18n.msg(prompt_key), reply_markup=keyboard)
+        )
+        await update.message.reply_html(i18n.msg(prompt_key), reply_markup=keyboard)
 
 
 async def offboard_user(

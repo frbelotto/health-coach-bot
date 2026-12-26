@@ -882,6 +882,8 @@ def test_telegram_app_registers_expected_commands_and_onboarding_gate(tmp_path: 
         "users",
         "revoke",
         "announce",
+        "stats",
+        "feedback",
     } == registered_commands
     assert -1 in app.handlers
     assert len(app.handlers[-1]) == 2

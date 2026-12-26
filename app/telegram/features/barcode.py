@@ -2,6 +2,7 @@
 
 import html
 import re
+import time
 from datetime import datetime
 from typing import Any
 
@@ -17,10 +18,12 @@ from app.barcode.decoder import decode_barcode_async
 from app.config import Settings
 from app.db import Database, UserRecord
 from app.i18n.service import I18nLike
+from app.observability import TelemetryEventType, TelemetryStatus
 from app.telegram.deps import (
     authorized_user_context,
     effective_chat_id,
     execute_ai_flow,
+    get_observability_hub,
     get_user_llm_config_or_prompt,
     refresh_for_retry,
 )
@@ -93,9 +96,26 @@ async def process_barcode_photo(
         return
     bot = getattr(context, "bot", None)
     chat_id = effective_chat_id(update)
+    hub = get_observability_hub(getattr(context, "bot_data", None))
+    started = time.monotonic()
     async with keep_typing(bot, chat_id, chat=update.message.chat):
         barcode = await decode_barcode_async(raw_bytes)
         if not barcode:
+            if hub is not None:
+                hub.record_interaction(
+                    user_id=user.telegram_user_id,
+                    flow=str(TelemetryEventType.BARCODE_LOOKUP),
+                    status=str(TelemetryStatus.ERROR),
+                    error_kind="decode_failed",
+                    user_input_excerpt="[barcode_photo]",
+                )
+                await hub.emit_telemetry(
+                    telegram_user_id=user.telegram_user_id,
+                    event_type=TelemetryEventType.BARCODE_LOOKUP,
+                    status=TelemetryStatus.ERROR,
+                    latency_ms=round((time.monotonic() - started) * 1000),
+                    error_kind="decode_failed",
+                )
             await update.message.reply_text(i18n.msg("barcode.decode_failed"))
             return
         lookup = await fetch_openfoodfacts_product(
@@ -104,6 +124,24 @@ async def process_barcode_photo(
             language=i18n.language_code,
             fallback_product_name=i18n.msg("barcode.unknown_product", barcode=barcode),
             http_client=context.bot_data.get("off_http_client"),
+        )
+    latency_ms = round((time.monotonic() - started) * 1000)
+    lookup_ok = lookup.status == BarcodeLookupStatus.FOUND and lookup.product is not None
+    if hub is not None:
+        hub.record_interaction(
+            user_id=user.telegram_user_id,
+            flow=str(TelemetryEventType.BARCODE_LOOKUP),
+            status=str(TelemetryStatus.OK if lookup_ok else TelemetryStatus.ERROR),
+            error_kind=None if lookup_ok else str(lookup.status),
+            user_input_excerpt=f"barcode={barcode}",
+            bot_output_excerpt=lookup.product_name or str(lookup.status),
+        )
+        await hub.emit_telemetry(
+            telegram_user_id=user.telegram_user_id,
+            event_type=TelemetryEventType.BARCODE_LOOKUP,
+            status=TelemetryStatus.OK if lookup_ok else TelemetryStatus.ERROR,
+            latency_ms=latency_ms,
+            error_kind=None if lookup_ok else str(lookup.status),
         )
     if lookup.status == BarcodeLookupStatus.NOT_FOUND:
         await reply_html_safe(
@@ -178,6 +216,7 @@ async def process_barcode_photo(
                 now_local=now_local,
                 caption_or_text=product_context,
                 is_retry=is_retry,
+                flow_name_override=TelemetryEventType.BARCODE_SCALE,
             )
 
         await execute_ai_flow(

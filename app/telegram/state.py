@@ -33,6 +33,9 @@ WEEKLY_TIME_STATES_KEY = "weekly_time_states"
 CUSTOM_PERSONA_STATES_KEY = "custom_persona_states"
 ADMIN_ANNOUNCE_STATES_KEY = "admin_announce_states"
 ADMIN_ANNOUNCE_DRAFTS_KEY = "admin_announce_drafts"
+FEEDBACK_STATES_KEY = "feedback_states"
+FEEDBACK_DRAFTS_KEY = "feedback_drafts"
+FEEDBACK_COOLDOWN_KEY = "feedback_cooldowns"
 BARCODE_PENDING_KEY = "barcode_pending"
 IN_FLIGHT_DRAFT_IDS_KEY = "in_flight_draft_ids"
 FINALIZED_CALLBACKS_KEY = "finalized_callback_actions"
@@ -42,6 +45,8 @@ EPHEMERAL_STATE_TTL = timedelta(minutes=10)
 BARCODE_PENDING_TTL = timedelta(minutes=5)
 LLM_SETUP_STATE_TTL = timedelta(minutes=15)
 ANNOUNCE_STATE_TTL = timedelta(minutes=10)
+FEEDBACK_STATE_TTL = timedelta(minutes=10)
+FEEDBACK_DRAFT_TTL = timedelta(minutes=20)
 _MAX_FINALIZED_CALLBACKS = 500
 
 _TTL_TEXT_STATE_KEYS = (
@@ -49,6 +54,7 @@ _TTL_TEXT_STATE_KEYS = (
     CUSTOM_PERSONA_STATES_KEY,
     BARCODE_PENDING_KEY,
     ADMIN_ANNOUNCE_STATES_KEY,
+    FEEDBACK_STATES_KEY,
     LLM_SETUP_STATES_KEY,
 )
 
@@ -58,6 +64,8 @@ _ALL_PER_USER_STATE_KEYS = (
     WEEKLY_TIME_STATES_KEY,
     CUSTOM_PERSONA_STATES_KEY,
     ADMIN_ANNOUNCE_STATES_KEY,
+    FEEDBACK_STATES_KEY,
+    FEEDBACK_COOLDOWN_KEY,
     BARCODE_PENDING_KEY,
     SYNCED_COMMAND_HASHES_KEY,
 )
@@ -88,6 +96,24 @@ class LlmSetupState:
     stage: Literal["awaiting_key", "editing_tier"]
     provider: AllowedProvider
     tier: Literal["default", "fast", "coach", "fallbacks"] | None = None
+
+
+@dataclass(slots=True)
+class FeedbackDraft:
+    """Ephemeral, single-use ``/feedback`` confirmation snapshot held in RAM."""
+
+    draft_id: str
+    telegram_user_id: int
+    feedback_text: str
+    bundle_bytes: bytes
+    filename: str
+    buffers_empty: bool
+    expires_at: datetime
+
+    @property
+    def is_expired(self) -> bool:
+        """Return True once the feedback confirmation draft has passed its TTL."""
+        return datetime.now(UTC) > self.expires_at
 
 
 def set_ephemeral_state(
@@ -205,6 +231,7 @@ def clear_conflicting_text_states(
         CUSTOM_PERSONA_STATES_KEY,
         WEEKLY_TIME_STATES_KEY,
         ADMIN_ANNOUNCE_STATES_KEY,
+        FEEDBACK_STATES_KEY,
         LLM_SETUP_STATES_KEY,
     ):
         if state_key == keep:
@@ -234,6 +261,14 @@ def cancel_active_user_state(bot_data: dict[str, Any], user_id: int) -> list[tup
         and pop_ephemeral_state(announce_states, user_id) is not None
     ):
         cancelled.append(("admin_announce", True))
+
+    feedback_states = bot_data.get(FEEDBACK_STATES_KEY)
+    if (
+        isinstance(feedback_states, dict)
+        and user_id in feedback_states
+        and pop_ephemeral_state(feedback_states, user_id) is not None
+    ):
+        cancelled.append(("feedback", True))
 
     time_states = bot_data.get(WEEKLY_TIME_STATES_KEY)
     if isinstance(time_states, dict) and user_id in time_states:
@@ -279,6 +314,14 @@ def purge_expired_ephemeral_states(bot_data: dict[str, Any]) -> None:
         ]
         for did in expired_drafts:
             drafts_map.pop(did, None)
+
+    fb_drafts = bot_data.get(FEEDBACK_DRAFTS_KEY)
+    if isinstance(fb_drafts, dict):
+        expired_fb = [
+            did for did, draft in fb_drafts.items() if getattr(draft, "is_expired", False)
+        ]
+        for did in expired_fb:
+            fb_drafts.pop(did, None)
 
 
 def get_in_flight_drafts(bot_data: dict[str, Any]) -> set[int]:
@@ -337,6 +380,14 @@ def clear_user_runtime_states(bot_data: dict[str, Any] | None, user_id: int) -> 
         for did in owned_ids:
             drafts_map.pop(did, None)
 
+    fb_drafts = bot_data.get(FEEDBACK_DRAFTS_KEY)
+    if isinstance(fb_drafts, dict):
+        owned_fb = [
+            did for did, d in fb_drafts.items() if getattr(d, "telegram_user_id", None) == user_id
+        ]
+        for did in owned_fb:
+            fb_drafts.pop(did, None)
+
 
 async def purge_user_runtime_and_external_state(
     *,
@@ -371,6 +422,10 @@ async def purge_user_runtime_and_external_state(
         discard_fn = getattr(gh_client, "discard_refresh_lock", None)
         if callable(discard_fn):
             discard_fn(user_id)
+        diagnostics = bot_data.get("diagnostics")
+        clear_diag_fn = getattr(diagnostics, "clear_user", None)
+        if callable(clear_diag_fn):
+            clear_diag_fn(user_id)
 
     clear_user_runtime_states(bot_data, user_id)
 

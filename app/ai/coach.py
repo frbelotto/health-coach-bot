@@ -35,6 +35,7 @@ from app.google_health.scoped import (
     ScopedGoogleHealthProtocol,
 )
 from app.llm_types import UserLLMConfig
+from app.observability import TelemetryEventType
 
 _COACH_TIMEOUT_SECONDS = 120.0
 _SUMMARY_TIMEOUT_SECONDS = 90.0
@@ -152,6 +153,8 @@ async def _run_coach_turn(
     parts: list[str | BinaryContent],
     *,
     agent: Agent[CoachDeps, str] | None = None,
+    flow_name: TelemetryEventType | str = TelemetryEventType.COACH_CHAT,
+    user_input_excerpt: str | None = None,
 ) -> str:
     """Execute a single Coach agent turn with loaded history and persist sanitized memory."""
     coach = agent or create_coach_agent(
@@ -167,6 +170,10 @@ async def _run_coach_turn(
         owns_agent=agent is None,
         deps=deps,
         message_history=history,
+        flow_name=flow_name,
+        provider=deps.llm_config.provider.value,
+        model_name=deps.llm_config.coach_model,
+        user_input_excerpt=user_input_excerpt,
     )
     trimmed = trim_history(result.all_messages(), deps.settings.coach_history_limit)
     sanitized = sanitize_history_for_storage(trimmed)
@@ -220,7 +227,19 @@ async def run_coach_chat(
     if audio_bytes:
         parts.append(BinaryContent(data=audio_bytes, media_type=audio_media_type))
 
-    return await _run_coach_turn(deps, parts, agent=agent)
+    chat_tags: list[str] = []
+    if audio_bytes:
+        chat_tags.append("[audio]")
+    if text:
+        chat_tags.append(text)
+
+    return await _run_coach_turn(
+        deps,
+        parts,
+        agent=agent,
+        flow_name=TelemetryEventType.COACH_CHAT,
+        user_input_excerpt=" ".join(chat_tags) or None,
+    )
 
 
 async def run_strategy_reality_check(
@@ -262,7 +281,13 @@ async def run_strategy_reality_check(
         ),
     ]
 
-    return await _run_coach_turn(deps, parts, agent=agent)
+    return await _run_coach_turn(
+        deps,
+        parts,
+        agent=agent,
+        flow_name=TelemetryEventType.STRATEGY_PLAN,
+        user_input_excerpt="[strategy_reality_check]",
+    )
 
 
 async def generate_weekly_summary_text(
@@ -312,5 +337,9 @@ async def generate_weekly_summary_text(
         prompt,
         timeout=_SUMMARY_TIMEOUT_SECONDS,
         owns_agent=agent is None,
+        flow_name=TelemetryEventType.WEEKLY_SUMMARY,
+        provider=deps.llm_config.provider.value,
+        model_name=deps.llm_config.coach_model,
+        user_input_excerpt=f"weekly_summary:{start_d.isoformat()}..{end_d.isoformat()}",
     )
     return result.output

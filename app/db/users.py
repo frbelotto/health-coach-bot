@@ -139,6 +139,7 @@ class UsersMixin(DatabaseBase):
                 "oauth_tokens",
                 "oauth_states",
                 "pending_announcements",
+                "telemetry_events",
             ):
                 await conn.execute(
                     f"DELETE FROM {table} WHERE telegram_user_id = ?",

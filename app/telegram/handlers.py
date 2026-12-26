@@ -26,6 +26,7 @@ from app.telegram.features.barcode import (
     pop_active_barcode_pending,
     process_barcode_photo,
 )
+from app.telegram.features.feedback import handle_feedback_text_capture
 from app.telegram.features.meals import (
     analyze_and_send_meal_draft,
     download_media_bytes,
@@ -62,6 +63,8 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                     )
             elif flow == "admin_announce":
                 await update.message.reply_text("❌ Admin broadcast input cancelled.")
+            elif flow == "feedback":
+                await update.message.reply_text(i18n.msg("feedback.cancelled"))
             elif flow == "weekly_time":
                 await update.message.reply_text(i18n.msg("profile.weekly_time_cancelled"))
             elif flow == "barcode":
@@ -291,6 +294,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             settings=settings,
             db=db,
             user=user,
+            text=text,
+        ):
+            return
+
+        if await handle_feedback_text_capture(
+            update=update,
+            context=context,
+            db=db,
+            user=user,
+            i18n=i18n,
             text=text,
         ):
             return

@@ -127,7 +127,8 @@ Tap **🎯 Strategy & Plan** in `/profile` to run an on-demand 30-day reality ch
   3. Tap a **preset hour** (e.g., `09:00`, `20:00`) or send an exact **`HH:MM`** time (e.g., `08:30` or `21:15`) in chat.
   4. Your schedule is saved in your local timezone and automatically enabled. You can pause or resume it anytime using the **Weekly Summary: ON/OFF** toggle without losing your chosen day and time.
 - **Clear Personal Profile:** Run `/profile clear` (or `/profile reset`) to erase your saved personal profile fields (`Goal`, `Preferences`, `Restrictions`, `Routine & Training`, `Active Plan`, `Notes`) while preserving your **Coach Style** settings.
-- **Cancel Active Flows (`/cancel`):** Send `/cancel` directly (it is intentionally omitted from Telegram's `/` command menu) to abort an in-progress custom Coach Style prompt, weekly summary time entry, pending `/barcode` photo scan, `/llm` key/tier setup, language & timezone reconfiguration, or admin `/announce` text input anytime.
+- **Cancel Active Flows (`/cancel`):** Send `/cancel` directly (it is intentionally omitted from Telegram's `/` command menu) to abort an in-progress custom Coach Style prompt, weekly summary time entry, pending `/barcode` photo scan, `/llm` key/tier setup, language & timezone reconfiguration, `/feedback` draft input, or admin `/announce` text input anytime.
+- **Report Bugs or Suggestions (`/feedback`):** Run `/feedback <description>` (or `/feedback` interactively, even during onboarding). Before anything is sent, the bot shows a clear confirmation card with **Confirm & Send** / **Cancel** buttons explaining that your message is delivered to the admin together with recent technical logs and recent text-only bot interactions (excluding photos, voice notes, and API keys).
 
 ---
 
@@ -155,4 +156,4 @@ You are always in control of your data:
 
 ---
 
-> **For Group Administrators:** VPS deployment, Tailscale Funnel configuration, and administrator commands (`/invite`, `/users`, `/revoke`, `/announce`) are documented in the **[Setup & Deployment Guide](SETUP_GUIDE.md)**. Parallel staging setup, DB synchronization, and optional `systemd` auto-deploy are in the **[Staging & Auto-Deploy Guide](STAGING_GUIDE.md)**.
+> **For Group Administrators:** VPS deployment, Tailscale Funnel configuration, and administrator commands (`/invite`, `/users`, `/revoke`, `/announce`, `/stats [7d|30d]`) are documented in the **[Setup & Deployment Guide](SETUP_GUIDE.md)**. Parallel staging setup, DB synchronization, and optional `systemd` auto-deploy are in the **[Staging & Auto-Deploy Guide](STAGING_GUIDE.md)**.

@@ -134,6 +134,27 @@ CREATE TABLE IF NOT EXISTS pending_announcements (
 
 CREATE INDEX IF NOT EXISTS idx_pending_announcements_due
     ON pending_announcements (deliver_after ASC);
+
+CREATE TABLE IF NOT EXISTS telemetry_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    telegram_user_id INTEGER,
+    event_type TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ok', 'error', 'retry_queued', 'fallback')),
+    latency_ms INTEGER,
+    provider TEXT,
+    model_name TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    error_kind TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (telegram_user_id) REFERENCES users(telegram_user_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_telemetry_events_created_type
+    ON telemetry_events (created_at, event_type);
+
+CREATE INDEX IF NOT EXISTS idx_telemetry_events_user_created
+    ON telemetry_events (telegram_user_id, created_at);
 """
 
 

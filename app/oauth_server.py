@@ -24,6 +24,7 @@ from app.google_health.scoped import (
     GoogleHealthAuthError,
 )
 from app.i18n.service import I18nService, i18n_for_user
+from app.observability import suppress_diagnostics
 
 logger = logging.getLogger(__name__)
 
@@ -314,6 +315,15 @@ def create_oauth_app(
         code: Annotated[str | None, Query()] = None,
         state: Annotated[str | None, Query()] = None,
         error: Annotated[str | None, Query()] = None,
+    ) -> HTMLResponse:
+        with suppress_diagnostics():
+            return await _handle_oauth_callback(code=code, state=state, error=error)
+
+    async def _handle_oauth_callback(
+        *,
+        code: str | None,
+        state: str | None,
+        error: str | None,
     ) -> HTMLResponse:
         page_title = active_i18n.msg("oauth_page.title")
 

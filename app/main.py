@@ -5,9 +5,11 @@ import logging
 import os
 import signal
 from collections.abc import Iterator
+from datetime import UTC, datetime
 
 os.environ.setdefault("PTB_TIMEDELTA", "1")
 
+import aiosqlite
 import httpx2
 import uvicorn
 from telegram.error import NetworkError, TimedOut
@@ -25,7 +27,15 @@ from app.db import Database
 from app.google_health.client import GoogleHealthClient
 from app.i18n.invite_guide import InviteGuideService
 from app.i18n.service import I18nService, i18n_for_user
+from app.logfire_setup import configure_logfire, instrument_fastapi_app
 from app.oauth_server import create_oauth_app
+from app.observability import (
+    DiagnosticsService,
+    ObservabilityHub,
+    UserLogBufferHandler,
+    register_runtime_secrets,
+)
+from app.telegram.alerts import AdminAlertService
 from app.telegram.callbacks import handle_callback_query
 from app.telegram.concurrency import (
     TELEGRAM_CONCURRENT_UPDATES,
@@ -34,9 +44,11 @@ from app.telegram.concurrency import (
 )
 from app.telegram.features.account import cmd_auth, cmd_delete_data, cmd_disconnect, cmd_start
 from app.telegram.features.admin_announce import cmd_announce
+from app.telegram.features.admin_stats import cmd_stats
 from app.telegram.features.admin_users import cmd_invite, cmd_revoke, cmd_users
 from app.telegram.features.barcode import cmd_barcode, handle_image_document
 from app.telegram.features.coach import cmd_summary, cmd_today
+from app.telegram.features.feedback import cmd_feedback
 from app.telegram.features.llm_setup import cmd_llm
 from app.telegram.features.onboarding import handle_onboarding_callback
 from app.telegram.features.onboarding_gate import handle_onboarding_message
@@ -95,6 +107,37 @@ async def _handle_telegram_error(update: object, context: ContextTypes.DEFAULT_T
         update_id,
         exc_info=err,
     )
+    if err is not None:
+        bot_data = getattr(context, "bot_data", None)
+        alerts = bot_data.get("admin_alerts") if isinstance(bot_data, dict) else None
+        if isinstance(alerts, AdminAlertService):
+            await alerts.send_critical_error_alert(
+                source="telegram_error_handler",
+                exc=err,
+                update_id=update_id if isinstance(update_id, int) else None,
+            )
+
+
+def _attach_log_buffer_handler(diagnostics: DiagnosticsService) -> None:
+    """Attach a single ``UserLogBufferHandler`` to the root logger idempotently."""
+    root = logging.getLogger()
+    for existing in list(root.handlers):
+        if isinstance(existing, UserLogBufferHandler):
+            existing.diagnostics = diagnostics
+            return
+    root.addHandler(UserLogBufferHandler(diagnostics))
+
+
+def _make_telemetry_recorder(db: Database):
+    """Build a fail-safe runtime recorder catching only expected SQLite errors."""
+
+    async def _record(**kwargs: object) -> None:
+        try:
+            await db.record_telemetry_event(**kwargs)  # type: ignore[arg-type]
+        except aiosqlite.Error as exc:
+            logger.warning("Failed to record telemetry event: %s", exc.__class__.__name__)
+
+    return _record
 
 
 def build_telegram_application(
@@ -112,6 +155,11 @@ def build_telegram_application(
         .build()
     )
     user_locks = UserLockManager()
+    diagnostics = DiagnosticsService()
+    hub = ObservabilityHub(
+        diagnostics=diagnostics,
+        telemetry_recorder=_make_telemetry_recorder(db),
+    )
     app.bot_data["settings"] = settings
     app.bot_data["db"] = db
     app.bot_data["gh_client"] = gh_client
@@ -120,7 +168,15 @@ def build_telegram_application(
     app.bot_data["i18n"] = i18n
     app.bot_data["invite_guide"] = InviteGuideService(settings.i18n_locales_dir)
     app.bot_data[USER_LOCKS_KEY] = user_locks
-    app.bot_data["retry_queue"] = RetryQueueService(user_locks=user_locks)
+    app.bot_data["diagnostics"] = diagnostics
+    app.bot_data["observability"] = hub
+    app.bot_data["admin_alerts"] = AdminAlertService(settings, app.bot)
+    app.bot_data["started_at"] = datetime.now(UTC)
+    app.bot_data["logfire_enabled"] = False
+    app.bot_data["retry_queue"] = RetryQueueService(
+        user_locks=user_locks,
+        observability_hub=hub,
+    )
 
     # Group -1: blocking initial onboarding and post-rebuild locale regeneration gate
     app.add_handler(MessageHandler(filters.ALL, handle_onboarding_message), group=-1)
@@ -140,6 +196,8 @@ def build_telegram_application(
     app.add_handler(CommandHandler("users", cmd_users))
     app.add_handler(CommandHandler("revoke", cmd_revoke))
     app.add_handler(CommandHandler("announce", cmd_announce))
+    app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("feedback", cmd_feedback))
 
     app.add_handler(CallbackQueryHandler(handle_callback_query))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
@@ -155,8 +213,17 @@ def build_telegram_application(
 async def run() -> None:
     """Validate startup configuration and run the Telegram bot alongside the OAuth server."""
     settings = get_settings()
+    register_runtime_secrets(
+        (
+            settings.telegram_bot_token.get_secret_value(),
+            settings.google_client_secret.get_secret_value(),
+            settings.token_encryption_key.get_secret_value(),
+            settings.logfire_token.get_secret_value() if settings.logfire_token else None,
+        )
+    )
 
     i18n = I18nService(settings.i18n_locales_dir)
+    logfire_enabled = configure_logfire(settings)
 
     try:
         db = Database(settings.database_path, settings.token_encryption_key.get_secret_value())
@@ -182,6 +249,11 @@ async def run() -> None:
             i18n,
             off_http_client=off_http_client,
         )
+        tg_bot_data = getattr(tg_app, "bot_data", None)
+        if isinstance(tg_bot_data, dict):
+            tg_bot_data["logfire_enabled"] = logfire_enabled
+            if isinstance(tg_bot_data.get("diagnostics"), DiagnosticsService):
+                _attach_log_buffer_handler(tg_bot_data["diagnostics"])
 
         async def _on_oauth_complete(
             telegram_user_id: int,
@@ -236,6 +308,7 @@ async def run() -> None:
             on_oauth_complete=_on_oauth_complete,
             healthcheck=_healthcheck,
         )
+        instrument_fastapi_app(oauth_app, enabled=logfire_enabled)
 
         uvicorn_config = uvicorn.Config(
             oauth_app,
@@ -271,6 +344,19 @@ async def run() -> None:
                     drop_pending_updates=True,
                     bootstrap_retries=3,
                 )
+                admin_alerts = (
+                    tg_bot_data.get("admin_alerts") if isinstance(tg_bot_data, dict) else None
+                )
+                if isinstance(admin_alerts, AdminAlertService):
+                    await admin_alerts.send_startup_alert(
+                        db_ok=await db.check_health(),
+                        logfire_enabled=bool(
+                            tg_bot_data.get("logfire_enabled", False)
+                            if isinstance(tg_bot_data, dict)
+                            else False
+                        ),
+                        google_preset_migration=db.last_google_preset_migration,
+                    )
                 await oauth_server.serve()
             finally:
                 logger.info("Shutting down Mini Health Coach...")

@@ -20,6 +20,7 @@ from app.i18n.service import (
     normalize_language_code,
 )
 from app.i18n.translator import parse_onboarding_input
+from app.observability import bind_user_context, suppress_diagnostics
 from app.telegram.auth import (
     extract_invite_token,
     get_authorized_user,
@@ -28,14 +29,17 @@ from app.telegram.auth import (
     sync_user_commands,
 )
 from app.telegram.concurrency import get_user_locks
-from app.telegram.deps import resolve_reply_target
+from app.telegram.deps import get_observability_hub, resolve_reply_target
+from app.telegram.features.feedback import handle_feedback_text_capture
 from app.telegram.features.llm_setup import handle_llm_text_input
 from app.telegram.features.llm_views import build_provider_selection_keyboard
 from app.telegram.progress import ProgressTracker, keep_typing
 from app.telegram.state import (
+    FEEDBACK_STATES_KEY,
     SYNCED_COMMAND_HASHES_KEY,
     clear_llm_setup_state,
     clear_onboarding_state,
+    get_ephemeral_state,
     get_or_create_onboarding_state,
     has_active_llm_setup_state,
     peek_onboarding_state,
@@ -201,20 +205,46 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
         raise ApplicationHandlerStop
 
     uid = user.telegram_user_id
+    hub = get_observability_hub(getattr(context, "bot_data", None))
 
     if _is_slash_command(msg_text, "llm"):
         return
 
+    if _is_slash_command(msg_text, "feedback"):
+        return
+
     if _is_slash_command(msg_text, "cancel") and has_active_llm_setup_state(context.bot_data, uid):
-        async with get_user_locks(context.bot_data).acquire(uid):
-            clear_llm_setup_state(context.bot_data, uid)
+        with suppress_diagnostics():
+            async with get_user_locks(context.bot_data).acquire(uid):
+                clear_llm_setup_state(context.bot_data, uid)
         await update.message.reply_text("❌ AI provider setup cancelled. Run /llm anytime.")
         raise ApplicationHandlerStop
 
-    if has_active_llm_setup_state(context.bot_data, uid) and await handle_llm_text_input(
-        update, context
-    ):
-        raise ApplicationHandlerStop
+    if has_active_llm_setup_state(context.bot_data, uid):
+        with suppress_diagnostics():
+            if await handle_llm_text_input(update, context):
+                raise ApplicationHandlerStop
+
+    fb_states = context.bot_data.get(FEEDBACK_STATES_KEY)
+    has_feedback_state = (
+        isinstance(fb_states, dict) and get_ephemeral_state(fb_states, uid) is not None
+    )
+    if has_feedback_state:
+        if _is_slash_command(msg_text, "cancel"):
+            return
+        if not msg_text.startswith("/"):
+            with bind_user_context(uid, hub=hub):
+                async with get_user_locks(context.bot_data).acquire(uid):
+                    view = i18n_for_user(i18n, user)
+                    if await handle_feedback_text_capture(
+                        update=update,
+                        context=context,
+                        db=db,
+                        user=user,
+                        i18n=view,
+                        text=msg_text,
+                    ):
+                        raise ApplicationHandlerStop
 
     existing_state = peek_onboarding_state(context.bot_data, uid)
     needs_initial = not user.language_code or not user.iana_timezone
@@ -225,7 +255,8 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
     )
 
     if not needs_initial and not is_reconfiguring:
-        await resolve_user_i18n(context, user, update=update)
+        with bind_user_context(uid, hub=hub):
+            await resolve_user_i18n(context, user, update=update)
         return
 
     # Step 1: BYOK LLM Setup (English UI, 0 LLM calls)
@@ -274,14 +305,15 @@ async def handle_onboarding_message(update: Update, context: ContextTypes.DEFAUL
         bot = getattr(context, "bot", None)
         chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
         try:
-            async with keep_typing(bot, chat_id, chat=update.message.chat):
-                parsed = await parse_onboarding_input(
-                    llm_config,
-                    msg_text,
-                    existing_language_code=state.language_code,
-                    existing_language_name=state.language_name,
-                    existing_timezone=state.iana_timezone,
-                )
+            with bind_user_context(uid, hub=hub):
+                async with keep_typing(bot, chat_id, chat=update.message.chat):
+                    parsed = await parse_onboarding_input(
+                        llm_config,
+                        msg_text,
+                        existing_language_code=state.language_code,
+                        existing_language_name=state.language_name,
+                        existing_timezone=state.iana_timezone,
+                    )
         except Exception:
             logger.exception("Error parsing onboarding input")
             await update.message.reply_text(i18n.onboarding("parse_error"))

@@ -142,3 +142,52 @@ class CleanupStats:
     deleted_invite_tokens: int
     deleted_oauth_states: int
     deleted_pending_announcements: int = 0
+    deleted_telemetry_events: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class OnboardingFunnelStats:
+    """Aggregate onboarding progression counts across registered users."""
+
+    registered_users: int
+    llm_configured_users: int
+    google_health_connected_users: int
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveUsersStats:
+    """Unique active user counts derived from telemetry events."""
+
+    active_24h: int
+    active_7d: int
+    active_30d: int
+
+
+@dataclass(frozen=True, slots=True)
+class FlowTelemetryStats:
+    """Per-event-type latency, reliability, and token usage aggregates."""
+
+    event_type: str
+    total_count: int
+    ok_count: int
+    error_count: int
+    retry_queued_count: int
+    fallback_count: int
+    p50_latency_ms: int | None
+    p95_latency_ms: int | None
+    avg_input_tokens: float | None
+    avg_output_tokens: float | None
+    timeout_count: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class TelemetryWindowStats:
+    """Consolidated telemetry snapshot for an admin ``/stats`` reporting window."""
+
+    days: int
+    feature_counts: dict[str, int]
+    flows: tuple[FlowTelemetryStats, ...]
+    retry_queued: int
+    retry_recovered: int
+    retry_failed: int
+    fallback_triggers: int

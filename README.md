@@ -14,6 +14,7 @@ A private, **invite-only multi-user BYOK** (Bring Your Own Key) health assistant
 - **Personalized Coach Styles, 7-Day Memory, HENI & Strategy (`/profile`):** Users view **Your Profile** (`Goal`, `Preferences`, `Restrictions`, `Routine & Training`, `Active Plan`, `Notes`), choose **Coach Style** (5 curated personas + encrypted Custom mode, opt-in **7-Day Meal & Tip Memory**, and opt-in **HENI Life Impact**), and trigger an on-demand 30-day **Strategy & Plan** reality check.
 - **Customizable Weekly Summary & Data Autonomy:** Users customize their weekly summary ON/OFF toggle, weekday, and `HH:MM` time in `/profile` (in their own `ZoneInfo`), disconnect Google Health via `/disconnect`, or permanently erase their data via `/delete_data`.
 - **Manual Admin `/announce` with Business Hours & Anti-Spam:** Admins can preview, confirm, and broadcast per-locale translated operational notices via `/announce` (delivering immediately during `09:00–18:00` local time, queueing off-hours users in SQLite for `09:00` local, and enforcing a 24h per-user anti-spam cooldown).
+- **Observability, `/stats` & `/feedback`:** Metadata-only SQLite telemetry powers the admin `/stats [7d|30d]` dashboard (onboarding funnel, DAU/WAU/MAU, p50/p95 latencies, token averages, retry/fallback rates, and runtime health), paired with rate-limited startup/critical Telegram alerts, opt-in Pydantic Logfire (`LOGFIRE_TOKEN`, zero content/binary export, OAuth `code`/`state` scrubbing), and a user `/feedback` command delivering an explicit-confirmation summary plus RAM-only redacted `.json` diagnostics.
 
 ## Tech Stack
 
@@ -25,6 +26,7 @@ A private, **invite-only multi-user BYOK** (Bring Your Own Key) health assistant
 | **OAuth Server** | FastAPI + Uvicorn (bound to `127.0.0.1:8080`, `/oauth/callback` exposed via Tailscale Funnel) |
 | **HTTP Client** | `httpx2` (tenant-scoped Google Health API v4, OAuth2, & Open Food Facts API v2 client) |
 | **Persistence & Security** | SQLite (WAL mode, `ON DELETE CASCADE`, `PRAGMA secure_delete=ON`, mandatory column-level Fernet encryption via `TOKEN_ENCRYPTION_KEY`) |
+| **Observability** | Metadata-only `telemetry_events` (SQLite), RAM-only per-user diagnostic ring buffers (`app/observability/`), proactive admin alerts, opt-in Pydantic Logfire (`LOGFIRE_TOKEN`) |
 | **Image & Barcode** | Pillow (EXIF transpose & JPEG optimization), `zxing-cpp` (local EAN/UPC decoding) |
 
 ## Telegram Commands
@@ -36,7 +38,8 @@ A private, **invite-only multi-user BYOK** (Bring Your Own Key) health assistant
 | `/today` | All users | Deterministic daily nutrition, hydration, activity, sleep, workouts & body summary | No |
 | `/summary` | All users | On-demand 7-day Coach health summary (single tool-free request) | Yes |
 | `/profile` | All users | View Your Profile, Coach Style, Strategy & Plan, weekly schedule, & `/llm` | No (Strategy uses 1 Coach call on tap) |
-| `/cancel` | All users (direct command, not in `/` menu) | Cancel an active setup or capture flow (custom persona, weekly time, `/barcode`, `/llm`, locale reconfiguration, or `/announce`) | No |
+| `/cancel` | All users (direct command, not in `/` menu) | Cancel an active setup or capture flow (custom persona, weekly time, `/barcode`, `/llm`, locale reconfiguration, `/feedback`, or `/announce`) | No |
+| `/feedback [message]` | All users (also during onboarding) | Report a bug or suggestion with explicit 2-button confirmation and RAM-only redacted diagnostic `.json` attachment | No |
 | `/llm` | All users | Configure, customize tiers, or remove your BYOK AI provider & API key | No |
 | `/auth` | All users | Accept privacy notice and generate a 1-tap Google Health OAuth link | No |
 | `/disconnect` | All users | Revoke and delete your Google Health OAuth tokens | No |
@@ -45,6 +48,7 @@ A private, **invite-only multi-user BYOK** (Bring Your Own Key) health assistant
 | `/users` | Admin only | List authorized users, roles, locales, and active capacity (`X/100`) | No |
 | `/revoke <id>` | Admin only | Revoke a member, revoke their Google token, cancel retries, & purge all data | No |
 | `/announce [text \| status]` | Admin only | Preview, confirm, and broadcast an operational notice (or inspect business-hours queue status) | Optional (1 call per target locale on send) |
+| `/stats [7d \| 30d]` | Admin only | Inspect metadata-only telemetry dashboard (funnel, active users, feature usage, p50/p95 latencies, tokens, runtime health) | No |
 
 ## Required Model Capabilities (BYOK `/llm`)
 
@@ -96,8 +100,8 @@ When you connect an allowlisted provider (`google`, `openai`, `anthropic`, `open
 
 ## Documentation
 
-- **[User Guide](docs/USER_GUIDE.md)** — End-user manual covering invite onboarding, `/llm` BYOK setup, `/auth`, meal/barcode logging, `/today`, `/summary`, `/profile` (Coach Style personas, 7-Day Memory, HENI, Strategy & Plan, weekly scheduling), `/disconnect`, and `/delete_data`.
-- **[Setup & Deployment Guide](docs/SETUP_GUIDE.md)** — Step-by-step VPS, Tailscale Funnel, Google Cloud OAuth 2.0 (`In Production` <= 100 users), Docker Compose, admin operations (`/invite`, `/users`, `/revoke`, `/announce`), and backup/restore instructions.
+- **[User Guide](docs/USER_GUIDE.md)** — End-user manual covering invite onboarding, `/llm` BYOK setup, `/auth`, meal/barcode logging, `/today`, `/summary`, `/profile` (Coach Style personas, 7-Day Memory, HENI, Strategy & Plan, weekly scheduling), `/feedback`, `/disconnect`, and `/delete_data`.
+- **[Setup & Deployment Guide](docs/SETUP_GUIDE.md)** — Step-by-step VPS, Tailscale Funnel, Google Cloud OAuth 2.0 (`In Production` <= 100 users), Docker Compose, admin operations (`/invite`, `/users`, `/revoke`, `/announce`, `/stats`), optional `LOGFIRE_TOKEN`, and backup/restore instructions.
 - **[Staging & Auto-Deploy Guide](docs/STAGING_GUIDE.md)** — Isolated parallel VPS staging stack (`git worktree`, `docker-compose.staging.yml`), sanitized DB snapshots (`scripts/sync_staging_db.sh`), and optional `systemd` timer auto-deploy with Telegram notifications.
 - **[Architecture](docs/ARCHITECTURE.md)** — Multi-tenant design, sequence diagrams, SQLite schema, security boundaries, and ADRs.
 - **[Security Policy](SECURITY.md)** — Threat model, BYOK isolation controls, operator checklist, and vulnerability reporting.

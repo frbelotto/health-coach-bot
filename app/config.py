@@ -17,6 +17,13 @@ def _strip_non_empty_secret(value: SecretStr) -> SecretStr:
     return SecretStr(cleaned)
 
 
+def _strip_optional_secret(value: SecretStr | None) -> SecretStr | None:
+    if value is None:
+        return None
+    cleaned = value.get_secret_value().strip()
+    return SecretStr(cleaned) if cleaned else None
+
+
 def _validate_fernet_key(value: SecretStr) -> SecretStr:
     cleaned = value.get_secret_value().strip()
     if not cleaned:
@@ -69,6 +76,7 @@ def _validate_user_agent(value: str) -> str:
 
 NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 NonEmptySecretStr = Annotated[SecretStr, AfterValidator(_strip_non_empty_secret)]
+OptionalSecretStr = Annotated[SecretStr | None, AfterValidator(_strip_optional_secret)]
 FernetKey = Annotated[SecretStr, AfterValidator(_validate_fernet_key)]
 RedirectUriStr = Annotated[str, AfterValidator(_validate_google_redirect_uri)]
 UserAgentStr = Annotated[str, AfterValidator(_validate_user_agent)]
@@ -145,6 +153,34 @@ class Settings(BaseSettings):
     openfoodfacts_user_agent: UserAgentStr = Field(
         default=f"MiniHealthCoach/{__version__} (https://github.com/frbelotto/health-coach-bot)",
         description="User-Agent header sent to Open Food Facts API v2",
+    )
+
+    # Telemetry, Alerts, Feedback & Optional Logfire Observability
+    telemetry_retention_days: int = Field(
+        default=90,
+        ge=7,
+        le=365,
+        description="Retention window in days for metadata-only telemetry_events rows",
+    )
+    admin_alerts_enabled: bool = Field(
+        default=True,
+        description="Enable proactive Telegram alerts to admin on startup and critical errors",
+    )
+    admin_alert_cooldown_seconds: int = Field(
+        default=300,
+        ge=30,
+        le=3600,
+        description="Per-signature cooldown window in seconds for critical admin alerts",
+    )
+    feedback_cooldown_seconds: int = Field(
+        default=300,
+        ge=0,
+        le=3600,
+        description="Per-user cooldown in seconds between confirmed /feedback submissions",
+    )
+    logfire_token: OptionalSecretStr = Field(
+        default=None,
+        description="Optional Pydantic Logfire token; leaves external tracing completely inert when unset",
     )
 
 

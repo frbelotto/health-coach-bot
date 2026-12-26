@@ -215,8 +215,9 @@ class MealsMixin(DatabaseBase):
         protected_draft_ids: set[int] | None = None,
         undo_retention_days: int = 7,
         invite_retention_days: int = INVITE_TOKEN_PURGE_DAYS,
+        telemetry_retention_days: int = 90,
     ) -> CleanupStats:
-        """Purge expired/finalized drafts, stale undo entries, old invites, and expired OAuth states."""
+        """Purge expired/finalized drafts, stale undo entries, old invites, OAuth states, and telemetry."""
         now_dt = utc_now()
         now_iso = iso(now_dt)
         async with self._connect() as conn:
@@ -246,6 +247,11 @@ class MealsMixin(DatabaseBase):
                 (stale_announce_cutoff,),
             )
             deleted_pending_announcements = cur.rowcount
+            deleted_telemetry = await self._purge_telemetry_events_in_conn(
+                conn,
+                now_dt=now_dt,
+                retention_days=telemetry_retention_days,
+            )
             await conn.commit()
         return CleanupStats(
             deleted_drafts=deleted_drafts,
@@ -253,6 +259,7 @@ class MealsMixin(DatabaseBase):
             deleted_invite_tokens=deleted_invites,
             deleted_oauth_states=deleted_states,
             deleted_pending_announcements=deleted_pending_announcements,
+            deleted_telemetry_events=deleted_telemetry,
         )
 
     async def create_logged_entry(
