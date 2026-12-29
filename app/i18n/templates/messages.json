@@ -18,7 +18,7 @@
   "meal.item_macros": "{calories} kcal | P: {protein}g | C: {carbs}g | F: {fat}g",
   "meal.totals": "📊 <b>Total:</b> {calories} kcal • Protein: {protein}g • Carbs: {carbs}g • Fat: {fat}g",
   "meal.hydration_header": "💧 <b>Hydration:</b>",
-  "meal.refine_hint": "✏️ <i>Send text or voice to adjust (e.g., 'only ate half', 'lunch at 12:30') or confirm below:</i>",
+  "meal.refine_hint": "✏️ <i>Send or reply with text/voice to adjust (e.g., 'only ate half', 'lunch at 12:30') or confirm below:</i>",
   "meal.preview_updated": "✏️ Preview updated above.",
   "meal.saved_header": "✅ <b>Saved to Google Health!</b>\n🍽️ {title}",
   "meal.saved_nutrition_one": " — {calories} kcal ({count} entry)",

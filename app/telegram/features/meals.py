@@ -209,7 +209,7 @@ async def send_new_draft_preview(
         draft_json=analysis.model_dump_json(),
         message_history_json=history_json,
         ttl_minutes=settings.draft_ttl_minutes,
-        expire_previous=not is_retry,
+        expire_previous=False,
     )
     preview_text = format_meal_preview(
         analysis,
