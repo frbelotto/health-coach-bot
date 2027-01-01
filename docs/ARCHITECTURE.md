@@ -198,14 +198,14 @@ sequenceDiagram
     end
     TG->>AI: compact_7d_nutrition_history + analyze_new_meal (BinaryContent + profile + context + CoachBehaviorConfig)
     AI-->>TG: MealAnalysisResult (nutrients, coach_tip, optional HENI life_impact_minutes) + history
-    TG->>DB: create_meal_draft (status='active')
+    TG->>DB: create_meal_draft (status='active', expire_previous=False, default 24h TTL)
     TG-->>User: Preview + coach_tip + optional HENI + [Save] [Group/Split] [Cancel]
 
-    opt Iterative Refinement
-        User->>TG: Send text or voice adjustment
+    opt Iterative Refinement (30m auto-refine or Reply to preview within TTL)
+        User->>TG: Send or reply with text/voice adjustment
         TG->>AI: refine_meal (message_history_json + CoachBehaviorConfig)
         AI-->>TG: Updated MealAnalysisResult + message_history_json
-        TG->>DB: update_meal_draft
+        TG->>DB: update_meal_draft (refreshes expires_at and updated_at)
         TG-->>User: Updated preview
     end
 
@@ -315,7 +315,7 @@ Startup `Database.init()` calls `init_schema_and_verify_key()` (`app/db/schema.p
 ## 6. Per-User Background Jobs & Data Lifecycle Hygiene
 
 - **Periodic Data Lifecycle Cleanup (`periodic_cleanup_job`):** Scheduled every `300s` (first run `60s` after startup). Purges expired `AWAITING_MANUAL` retry tasks in memory, then executes `Database.run_periodic_cleanup()` in a **single SQLite transaction** to:
-  1. Delete expired active `meal_drafts` (respecting `RetryQueueService.protected_draft_ids()`) plus any legacy `saved`/`cancelled`/`expired` rows.
+  1. Delete expired active `meal_drafts` (`DRAFT_TTL_MINUTES`, default `1440` / 24h, range `5..10080`; multiple unconfirmed drafts stay active concurrently while free-form auto-refine is limited to `DRAFT_AUTO_REFINE_MINUTES`, default `30`, and reply-to-preview works until expiration; respecting `RetryQueueService.protected_draft_ids()`) plus any legacy `saved`/`cancelled`/`expired` rows.
   2. Delete `logged_entries` older than `UNDO_RETENTION_DAYS` (default `7`, range `1..90`).
   3. Purge expired or already-used `invite_tokens` older than `30` days (`INVITE_TOKEN_PURGE_DAYS`).
   4. Purge expired `oauth_states`.

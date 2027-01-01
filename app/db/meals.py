@@ -30,8 +30,8 @@ class MealsMixin(DatabaseBase):
         granularity_mode: str,
         draft_json: str,
         message_history_json: str | None,
-        ttl_minutes: int = 30,
-        expire_previous: bool = True,
+        ttl_minutes: int = 1440,
+        expire_previous: bool = False,
     ) -> MealDraftRecord:
         now = utc_now()
         expires_at = now + timedelta(minutes=ttl_minutes)
@@ -78,16 +78,52 @@ class MealsMixin(DatabaseBase):
             row = await cur.fetchone()
             return self._row_to_draft(row) if row else None
 
-    async def get_active_meal_draft(self, telegram_user_id: int) -> MealDraftRecord | None:
+    async def get_active_meal_draft(
+        self,
+        telegram_user_id: int,
+        *,
+        max_age_minutes: int | None = None,
+    ) -> MealDraftRecord | None:
+        now_dt = utc_now()
+        now = iso(now_dt)
+        params: list[Any] = [telegram_user_id, now]
+        age_clause = ""
+        if max_age_minutes is not None:
+            cutoff = iso(now_dt - timedelta(minutes=max_age_minutes))
+            age_clause = " AND updated_at > ?"
+            params.append(cutoff)
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                f"""
+                SELECT * FROM meal_drafts
+                WHERE telegram_user_id = ? AND status = 'active' AND expires_at > ?{age_clause}
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                params,
+            )
+            row = await cur.fetchone()
+            return self._row_to_draft(row) if row else None
+
+    async def get_active_meal_draft_by_preview_message(
+        self,
+        telegram_user_id: int,
+        chat_id: int,
+        preview_message_id: int,
+    ) -> MealDraftRecord | None:
+        """Return an active, unexpired draft matching the user's chat and preview message ID."""
         now = iso(utc_now())
         async with self._connect() as conn:
             cur = await conn.execute(
                 """
                 SELECT * FROM meal_drafts
-                WHERE telegram_user_id = ? AND status = 'active' AND expires_at > ?
-                ORDER BY updated_at DESC LIMIT 1
+                WHERE telegram_user_id = ?
+                  AND chat_id = ?
+                  AND preview_message_id = ?
+                  AND status = 'active'
+                  AND expires_at > ?
+                ORDER BY id DESC LIMIT 1
                 """,
-                (telegram_user_id, now),
+                (telegram_user_id, chat_id, preview_message_id, now),
             )
             row = await cur.fetchone()
             return self._row_to_draft(row) if row else None

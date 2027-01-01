@@ -218,3 +218,25 @@ def test_no_signal_uvicorn_server_does_not_re_raise_signals() -> None:
     server = main_module._NoSignalUvicornServer(cfg)
     with server.capture_signals():
         assert server.should_exit is False
+
+
+def test_draft_ttl_and_auto_refine_bounds() -> None:
+    """Validate Settings.draft_ttl_minutes and draft_auto_refine_minutes defaults and bounds."""
+    defaults = make_test_settings()
+    assert defaults.draft_ttl_minutes == 1440
+    assert defaults.draft_auto_refine_minutes == 30
+
+    for valid_ttl in (5, 10080):
+        assert make_test_settings(draft_ttl_minutes=valid_ttl).draft_ttl_minutes == valid_ttl
+    for bad_ttl in (4, 0, -1, 10081):
+        with pytest.raises(ValidationError):
+            make_test_settings(draft_ttl_minutes=bad_ttl)
+
+    for valid_auto in (1, 180):
+        assert (
+            make_test_settings(draft_auto_refine_minutes=valid_auto).draft_auto_refine_minutes
+            == valid_auto
+        )
+    for bad_auto in (0, -1, 181):
+        with pytest.raises(ValidationError):
+            make_test_settings(draft_auto_refine_minutes=bad_auto)

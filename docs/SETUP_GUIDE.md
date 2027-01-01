@@ -147,7 +147,8 @@ python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).de
 | `MAX_USERS` | No | `100` | Hard cap on registered users (`1..100`). |
 | `INVITE_TTL_DAYS` | No | `7` | Expiration window in days for `/invite` links (`1..30`). |
 | `OAUTH_TESTING_EXPIRY_ALERT` | No | `false` | Enable 6-day OAuth renewal alerts (only needed in Google Cloud *Testing* mode). |
-| `DRAFT_TTL_MINUTES` | No | `30` | Expiration window for unconfirmed meal drafts (`5..180`). |
+| `DRAFT_TTL_MINUTES` | No | `1440` | Expiration window in minutes for unconfirmed meal drafts (`5..10080`, 24h default, up to 7 days). |
+| `DRAFT_AUTO_REFINE_MINUTES` | No | `30` | Window in minutes during which free-form text/voice messages auto-refine the latest active draft (`1..180`). Replying directly to any open preview message still refines it anytime within `DRAFT_TTL_MINUTES`. |
 | `UNDO_RETENTION_DAYS` | No | `7` | Retention window in days for post-save Undo entries (`1..90`). |
 | `COACH_HISTORY_LIMIT` | No | `14` | Per-user Coach short-term memory message limit (`2..40`). |
 | `OPENFOODFACTS_USER_AGENT` | No | `MiniHealthCoach/<version> (...)` | Descriptive `User-Agent` sent to Open Food Facts API v2 (uses `app.__version__`). |

@@ -140,7 +140,18 @@ class Settings(BaseSettings):
         description="Hard cap on active users (Google Health API unverified 100-user limit)",
     )
 
-    draft_ttl_minutes: int = Field(default=30, ge=5, le=180)
+    draft_ttl_minutes: int = Field(
+        default=1440,
+        ge=5,
+        le=10080,
+        description="Expiration window in minutes for unconfirmed meal drafts before periodic cleanup",
+    )
+    draft_auto_refine_minutes: int = Field(
+        default=30,
+        ge=1,
+        le=180,
+        description="Window in minutes during which free-form text/voice messages automatically refine the latest active meal draft",
+    )
     undo_retention_days: int = Field(
         default=7,
         ge=1,

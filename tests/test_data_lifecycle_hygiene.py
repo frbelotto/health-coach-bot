@@ -11,12 +11,13 @@ from pydantic import ValidationError
 from pydantic_ai import BinaryContent
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 
-from app.ai.models import MealAnalysisResult
+from app.ai.models import IntentKind, IntentRoute, MealAnalysisResult
 from app.config import Settings
 from app.db import Database, hash_oauth_state
 from app.google_health.scoped import GoogleHealthAPIError
 from app.i18n.service import TEMPLATES_DIR, I18nService
 from app.telegram.callbacks import handle_callback_query
+from app.telegram.features.meals import send_new_draft_preview
 from app.telegram.handlers import handle_photo, handle_text
 from app.telegram.jobs import periodic_cleanup_job
 from app.telegram.retry import RetryQueueService, RetryTask, RetryTaskStatus
@@ -483,13 +484,14 @@ async def test_protected_draft_ids_protects_expired_status_drafts(db: Database) 
         draft_json="{}",
         message_history_json="[]",
     )
-    # Creating a second draft marks the first draft status='expired'.
+    # Explicitly expiring the previous draft marks the first draft status='expired'.
     second = await db.create_meal_draft(
         telegram_user_id=100,
         chat_id=100,
         granularity_mode="grouped",
         draft_json="{}",
         message_history_json="[]",
+        expire_previous=True,
     )
     assert (await db.get_meal_draft(first.id)).status == "expired"  # type: ignore[union-attr]
 
@@ -526,3 +528,307 @@ async def test_cleanup_stats_counts_deleted_pending_announcements(db: Database) 
     stats = await db.run_periodic_cleanup()
     assert stats.deleted_pending_announcements == 1
     assert await db.count_pending_announcements() == 1
+
+
+@pytest.mark.asyncio
+async def test_multiple_meal_drafts_remain_active_and_saveable_for_24h(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    i18n: I18nService,
+) -> None:
+    """Consecutive meal previews stay active for 24h without expiring earlier drafts."""
+    settings = make_test_settings(tmp_path)
+    db = await make_db(tmp_path, with_llm=True)
+    view = i18n.for_user("en-US", language_name="English", iana_timezone="UTC")
+    gh_client = SimpleNamespace(
+        create_nutrition_log=AsyncMock(
+            return_value="users/me/dataTypes/nutrition-log/dataPoints/dp-24h-1"
+        ),
+        create_hydration_log=AsyncMock(),
+        batch_delete=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        "app.telegram.features.meal_callbacks.get_today_meal_context",
+        AsyncMock(return_value=None),
+    )
+    ctx = make_context(
+        bot=SimpleNamespace(),
+        settings=settings,
+        db=db,
+        gh_client=gh_client,
+        i18n=i18n,
+    )
+
+    u1 = make_update(
+        user_id=100,
+        message_id=10,
+        reply_html=AsyncMock(return_value=SimpleNamespace(message_id=501)),
+    )
+    u2 = make_update(
+        user_id=100,
+        message_id=11,
+        reply_html=AsyncMock(return_value=SimpleNamespace(message_id=502)),
+    )
+    await send_new_draft_preview(
+        update=u1,
+        context=ctx,
+        settings=settings,
+        db=db,
+        i18n=view,
+        analysis=_sample_meal("Breakfast"),
+        history_json="[]",
+    )
+    await send_new_draft_preview(
+        update=u2,
+        context=ctx,
+        settings=settings,
+        db=db,
+        i18n=view,
+        analysis=_sample_meal("Lunch"),
+        history_json="[]",
+    )
+
+    async with db._connect() as conn:
+        rows = await (await conn.execute("SELECT id FROM meal_drafts ORDER BY id ASC")).fetchall()
+    assert len(rows) == 2
+    d1_id, d2_id = int(rows[0]["id"]), int(rows[1]["id"])
+
+    now = datetime.now(UTC)
+    d1 = await db.get_meal_draft(d1_id)
+    d2 = await db.get_meal_draft(d2_id)
+    assert d1 is not None and d1.status == "active" and d1.expires_at > now + timedelta(hours=23)
+    assert d2 is not None and d2.status == "active" and d2.expires_at > now + timedelta(hours=23)
+
+    # Simulate draft 1 sitting open for 20 hours (still within 24h TTL).
+    async with db._connect() as conn:
+        await conn.execute(
+            "UPDATE meal_drafts SET created_at = ?, updated_at = ?, expires_at = ? WHERE id = ?",
+            (
+                (now - timedelta(hours=20)).isoformat(),
+                (now - timedelta(hours=20)).isoformat(),
+                (now + timedelta(hours=4)).isoformat(),
+                d1_id,
+            ),
+        )
+        await conn.commit()
+
+    await periodic_cleanup_job(ctx)
+    assert await db.get_meal_draft(d1_id) is not None
+    assert await db.get_meal_draft(d2_id) is not None
+
+    await handle_callback_query(make_callback_update(f"save:{d1_id}", user_id=100), ctx)
+    assert await db.get_meal_draft(d1_id) is None
+    d2_remaining = await db.get_meal_draft(d2_id)
+    assert d2_remaining is not None and d2_remaining.status == "active"
+
+    async with db._connect() as conn:
+        await conn.execute(
+            "UPDATE meal_drafts SET expires_at = ? WHERE id = ?",
+            ((now - timedelta(minutes=1)).isoformat(), d2_id),
+        )
+        await conn.commit()
+
+    await periodic_cleanup_job(ctx)
+    assert await db.get_meal_draft(d2_id) is None
+
+
+@pytest.mark.asyncio
+async def test_stale_draft_skips_auto_refine_but_allows_reply_to_preview(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    i18n: I18nService,
+) -> None:
+    """Free-form text bypasses drafts older than auto-refine window, while reply still refines."""
+    settings = make_test_settings(tmp_path)
+    db = await make_db(tmp_path, with_llm=True)
+    now = datetime.now(UTC)
+
+    draft = await db.create_meal_draft(
+        telegram_user_id=100,
+        chat_id=100,
+        granularity_mode="grouped",
+        draft_json=_sample_meal("Delayed Lunch").model_dump_json(),
+        message_history_json="[]",
+        ttl_minutes=settings.draft_ttl_minutes,
+    )
+    await db.update_meal_draft(draft.id, preview_message_id=501)
+    async with db._connect() as conn:
+        await conn.execute(
+            "UPDATE meal_drafts SET updated_at = ?, expires_at = ? WHERE id = ?",
+            (
+                (now - timedelta(hours=2)).isoformat(),
+                (now + timedelta(hours=22)).isoformat(),
+                draft.id,
+            ),
+        )
+        await conn.commit()
+
+    refine_mock = AsyncMock(return_value=(_sample_meal("Half Delayed Lunch"), "[]"))
+    classify_mock = AsyncMock(return_value=IntentRoute(intent=IntentKind.COACH_CHAT))
+    coach_mock = AsyncMock(return_value="Coach answer")
+    monkeypatch.setattr("app.telegram.features.meals.refine_meal", refine_mock)
+    monkeypatch.setattr("app.telegram.handlers.classify_intent", classify_mock)
+    monkeypatch.setattr("app.telegram.handlers.run_coach_chat", coach_mock)
+    monkeypatch.setattr(
+        "app.telegram.features.meals.get_today_meal_context",
+        AsyncMock(return_value=None),
+    )
+
+    ctx = make_context(
+        bot=SimpleNamespace(edit_message_text=AsyncMock(return_value=True)),
+        settings=settings,
+        db=db,
+        gh_client=SimpleNamespace(),
+        i18n=i18n,
+    )
+
+    await handle_text(make_update("How was my sleep?", user_id=100, message_id=20), ctx)
+    refine_mock.assert_not_awaited()
+    classify_mock.assert_awaited_once()
+    coach_mock.assert_awaited_once()
+
+    await handle_text(
+        make_update(
+            "only ate half",
+            user_id=100,
+            message_id=21,
+            reply_to_message=SimpleNamespace(message_id=501),
+        ),
+        ctx,
+    )
+    refine_mock.assert_awaited_once()
+    classify_mock.assert_awaited_once()
+    refreshed = await db.get_meal_draft(draft.id)
+    assert refreshed is not None and refreshed.expires_at > now + timedelta(hours=23)
+
+
+@pytest.mark.asyncio
+async def test_reply_to_older_preview_targets_exact_draft_and_isolates_users(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    i18n: I18nService,
+) -> None:
+    """Replying to an older preview refines that exact draft and enforces user/chat isolation."""
+    settings = make_test_settings(tmp_path)
+    db = await make_db(tmp_path, with_llm=True)
+    now = datetime.now(UTC)
+
+    d1 = await db.create_meal_draft(
+        telegram_user_id=100,
+        chat_id=100,
+        granularity_mode="grouped",
+        draft_json=_sample_meal("Older Breakfast").model_dump_json(),
+        message_history_json="[]",
+        ttl_minutes=settings.draft_ttl_minutes,
+    )
+    await db.update_meal_draft(d1.id, preview_message_id=501)
+    async with db._connect() as conn:
+        await conn.execute(
+            "UPDATE meal_drafts SET updated_at = ?, expires_at = ? WHERE id = ?",
+            (
+                (now - timedelta(hours=2)).isoformat(),
+                (now + timedelta(hours=22)).isoformat(),
+                d1.id,
+            ),
+        )
+        await conn.commit()
+
+    d2 = await db.create_meal_draft(
+        telegram_user_id=100,
+        chat_id=100,
+        granularity_mode="grouped",
+        draft_json=_sample_meal("Recent Lunch").model_dump_json(),
+        message_history_json="[]",
+        ttl_minutes=settings.draft_ttl_minutes,
+    )
+    await db.update_meal_draft(d2.id, preview_message_id=510)
+
+    captured_titles: list[str] = []
+
+    async def fake_refine(*_args: object, **kwargs: object) -> tuple[MealAnalysisResult, str]:
+        current = kwargs["current_draft"]
+        assert isinstance(current, MealAnalysisResult)
+        captured_titles.append(current.summary_title)
+        return _sample_meal("Adjusted Breakfast"), "[]"
+
+    monkeypatch.setattr("app.telegram.features.meals.refine_meal", fake_refine)
+    monkeypatch.setattr(
+        "app.telegram.features.meals.get_today_meal_context",
+        AsyncMock(return_value=None),
+    )
+
+    ctx = make_context(
+        bot=SimpleNamespace(edit_message_text=AsyncMock(return_value=True)),
+        settings=settings,
+        db=db,
+        gh_client=SimpleNamespace(),
+        i18n=i18n,
+    )
+    await handle_text(
+        make_update(
+            "actually half portion",
+            user_id=100,
+            message_id=30,
+            reply_to_message=SimpleNamespace(message_id=501),
+        ),
+        ctx,
+    )
+
+    assert captured_titles == ["Older Breakfast"]
+    d1_after = await db.get_meal_draft(d1.id)
+    d2_after = await db.get_meal_draft(d2.id)
+    assert d1_after is not None and (
+        MealAnalysisResult.model_validate_json(d1_after.draft_json).summary_title
+        == "Adjusted Breakfast"
+    )
+    assert d2_after is not None and (
+        MealAnalysisResult.model_validate_json(d2_after.draft_json).summary_title == "Recent Lunch"
+    )
+
+    tok, _ = await db.create_invite_token(created_by=100)
+    await db.redeem_invite_token(tok, telegram_user_id=202)
+    assert await db.get_active_meal_draft_by_preview_message(202, 202, 501) is None
+    assert await db.get_active_meal_draft_by_preview_message(100, 999, 501) is None
+
+
+@pytest.mark.asyncio
+async def test_get_active_meal_draft_respects_expires_at_and_max_age_minutes(db: Database) -> None:
+    """get_active_meal_draft enforces both expires_at and optional max_age_minutes."""
+    now = datetime.now(UTC)
+
+    expired = await db.create_meal_draft(
+        telegram_user_id=100,
+        chat_id=100,
+        granularity_mode="grouped",
+        draft_json="{}",
+        message_history_json="[]",
+    )
+    async with db._connect() as conn:
+        await conn.execute(
+            "UPDATE meal_drafts SET updated_at = ?, expires_at = ? WHERE id = ?",
+            (now.isoformat(), (now - timedelta(minutes=1)).isoformat(), expired.id),
+        )
+        await conn.commit()
+    assert await db.get_active_meal_draft(100, max_age_minutes=30) is None
+
+    stale = await db.create_meal_draft(
+        telegram_user_id=100,
+        chat_id=100,
+        granularity_mode="grouped",
+        draft_json="{}",
+        message_history_json="[]",
+    )
+    async with db._connect() as conn:
+        await conn.execute(
+            "UPDATE meal_drafts SET updated_at = ?, expires_at = ? WHERE id = ?",
+            (
+                (now - timedelta(minutes=31)).isoformat(),
+                (now + timedelta(hours=20)).isoformat(),
+                stale.id,
+            ),
+        )
+        await conn.commit()
+
+    assert await db.get_active_meal_draft(100, max_age_minutes=30) is None
+    active_any_age = await db.get_active_meal_draft(100)
+    assert active_any_age is not None and active_any_age.id == stale.id

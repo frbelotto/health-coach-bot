@@ -10,11 +10,12 @@ from app.ai.coach import run_coach_chat
 from app.ai.models import IntentKind
 from app.ai.router import classify_intent
 from app.config import Settings
-from app.db import Database, UserRecord
+from app.db import Database, MealDraftRecord, UserRecord
 from app.i18n.service import I18nLike
 from app.telegram.deps import (
     authorized_user_context,
     build_coach_deps,
+    effective_chat_id,
     execute_ai_flow,
     get_user_llm_config_or_prompt,
     refresh_for_retry,
@@ -73,6 +74,30 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 await update.message.reply_text("❌ AI provider setup cancelled. Run /llm anytime.")
 
 
+async def _resolve_draft_for_refinement(
+    *,
+    update: Update,
+    db: Database,
+    user_id: int,
+    auto_refine_minutes: int,
+) -> MealDraftRecord | None:
+    """Resolve an active meal draft via explicit reply-to-preview or the recent auto-refine window."""
+    replied_msg = getattr(update.message, "reply_to_message", None)
+    replied_msg_id = getattr(replied_msg, "message_id", None)
+    chat_id = effective_chat_id(update)
+    if (
+        isinstance(replied_msg_id, int)
+        and not isinstance(replied_msg_id, bool)
+        and chat_id is not None
+    ):
+        replied_draft = await db.get_active_meal_draft_by_preview_message(
+            user_id, chat_id, replied_msg_id
+        )
+        if replied_draft is not None:
+            return replied_draft
+    return await db.get_active_meal_draft(user_id, max_age_minutes=auto_refine_minutes)
+
+
 async def handle_meal_or_coach_input(
     *,
     update: Update,
@@ -95,7 +120,12 @@ async def handle_meal_or_coach_input(
     if llm_config is None:
         return
 
-    active_draft = await db.get_active_meal_draft(user_id)
+    active_draft = await _resolve_draft_for_refinement(
+        update=update,
+        db=db,
+        user_id=user_id,
+        auto_refine_minutes=settings.draft_auto_refine_minutes,
+    )
     if active_draft:
         await execute_ai_flow(
             update,
